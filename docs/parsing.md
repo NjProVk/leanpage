@@ -1,0 +1,214 @@
+# Reading the page: links, metadata, tables, Markdown, specs
+
+A response carries the page's HTML in `response.text`. These helpers turn it into plain
+Python values:
+
+```python
+response = session.get("https://example.com/article")
+
+response.links()            # ["https://example.com/", "https://example.com/shop", ...]
+response.meta               # {"title": ..., "description": ..., "og": {...}, ...}
+response.json_ld()          # [{"@type": "Product", ...}, ...]
+response.tables()           # [[["Fruit", "Price"], ["Pear", "1.20"]], ...]
+response.markdown()         # "# Pears & apples\n\nFruit is **good** for you. ..."
+```
+
+They read `text` and `url`, so they work the same in every mode that returns a body: in
+fast and full mode on the document after its scripts ran, in raw mode on the HTML the server
+sent. A response that is not HTML (JSON, plain text, an image) or has no body (status mode)
+gives empty results: `[]`, `""`, and a `meta` with nothing in it. They never raise for that.
+
+`Document`, which `page.snapshot()` and the plain-HTTP mode of `Browser` return, has the
+same methods. Each helper is also a function in `leanpage.extract` that takes an HTML
+string, for HTML you got elsewhere:
+
+```python
+from leanpage.extract import links, markdown
+
+markdown(html, "https://example.com/article")
+```
+
+The helpers use only the standard library. `extract_html`, below, needs `selectolax`:
+`pip install "leanpage[parse]"`.
+
+## links(internal=None)
+
+The page's `<a href>` links, as absolute http(s) addresses, in document order:
+
+- Relative links are resolved against `<base href>` if the page has one, else against the
+  page's address.
+- The fragment (`#...`) is removed, and each address is listed once.
+- `mailto:`, `javascript:`, `tel:` and empty links are left out, as are other schemes
+  (`ftp:`, `data:`) and links inside `<template>`, comments and scripts.
+- Addresses are normalised the way a browser's `a.href` is: lower-case host, no default
+  port, `/` for an empty path, spaces and non-ASCII characters percent-encoded.
+
+`internal=True` keeps the links to the page's own host; `internal=False` keeps the others.
+The host is compared exactly: `www.example.com` and `example.com` are different hosts.
+
+```python
+response.links(internal=True)     # crawl within the site
+response.links(internal=False)    # where the site points to
+```
+
+## meta
+
+A dict with these keys:
+
+| Key | From |
+| --- | --- |
+| `title` | `<title>`, entities decoded, whitespace collapsed |
+| `description` | `<meta name="description">` |
+| `canonical` | `<link rel="canonical">`, absolute |
+| `lang` | `<html lang>` |
+| `robots` | `<meta name="robots">` |
+| `og` | `<meta property="og:...">`, without the prefix: `{"title": ..., "image": ...}` |
+| `twitter` | `<meta name="twitter:...">`, without the prefix: `{"card": ...}` |
+
+A value the page does not have, or has empty, is `None`; `og` and `twitter` are then empty
+dicts. When a property appears twice, the first one counts. Addresses (`canonical`,
+`og["image"]`, `og["url"]`, `twitter["image"]` and the like) are absolute. The title is the
+first `<title>` outside an SVG, so `meta["title"]` is usually `response.title`; for an
+empty title it is `None` where `response.title` is `""`.
+
+## json_ld()
+
+Every `<script type="application/ld+json">`, parsed, in document order. A script that holds
+a JSON array contributes its items, so the result is a flat list. A script that is not valid
+JSON is skipped. Raw line breaks inside JSON strings, which some sites emit, are accepted.
+
+```python
+products = [item for item in response.json_ld() if item.get("@type") == "Product"]
+```
+
+## tables()
+
+Every `<table>` in document order, as a list of rows, each a list of cell texts (`<th>` and
+`<td>` alike). Cell text has its whitespace collapsed; line breaks and blocks inside a cell
+become spaces. Rows come in the order a browser shows them: `<thead>`, the body, `<tfoot>`.
+`colspan` and `rowspan` are not expanded: a row lists the cells it has.
+
+A table inside a cell is an entry of its own, after the table that holds it, and its text is
+not part of that cell.
+
+```python
+header, *rows = response.tables()[0]
+prices = {row[0]: float(row[1]) for row in rows}
+```
+
+## markdown(main=True)
+
+The page as Markdown: headings, paragraphs, bold and italic, links and images with absolute
+addresses, ordered and unordered lists (nested lists indented), block quotes, code (`<pre>`
+as fenced blocks, with the language from a `language-*` class; inline code in backticks),
+tables in GitHub style, rules and line breaks.
+
+Left out: scripts, styles, `<noscript>`, `<template>`, SVG, the `<head>`, frames, form
+fields, media elements, and elements a browser would not show (`hidden`,
+`style="display: none"`).
+
+With `main=True`, the default, only the main content is kept:
+
+1. If the page has a `<main>` (or an element with `role="main"`), only that.
+2. Otherwise, if it has `<article>` elements, those, except articles inside other articles,
+   `<nav>`, `<aside>` or the page's header and footer.
+3. Otherwise the whole page without `<nav>`, `<aside>` and the page's own `<header>` and
+   `<footer>`. A header or footer inside a `<section>` belongs to that section and is kept.
+
+`main=False` renders the whole page.
+
+Whitespace is collapsed as a browser collapses it, there is at most one blank line between
+blocks, and the same HTML always gives the same text. Characters that Markdown would read
+as markup (`*`, a `#` at the start of a line, `1.` that would start a list) are escaped.
+A table that holds other tables is page layout: its cells are rendered as content, one after
+the other, rather than as a grid. A 2 MB page takes about half a second.
+
+## Specs: pick fields from a page
+
+A spec describes the data you want as a dict of field name to rule. The result has the same
+shape:
+
+```python
+spec = {
+    "title": "h1",
+    "image": "img.hero@src",
+    "tags": [".tag"],
+    "products": [{"_": ".product", "name": "h2", "price": ".price", "url": "a@href"}],
+}
+```
+
+```python
+{
+    "title": "Fruit",
+    "image": "https://example.com/img/hero.png",
+    "tags": ["fresh", "local"],
+    "products": [
+        {"name": "Pear", "price": "1.20", "url": "https://example.com/pear"},
+        {"name": "Apple", "price": "0.80", "url": "https://example.com/apple"},
+    ],
+}
+```
+
+### Rules
+
+| Rule | Gives |
+| --- | --- |
+| `"css"` | The text of the first match, or `None` |
+| `"css@text"` | The same |
+| `"css@attr"` | The attribute of the first match, or `None` if it has none |
+| `"css@href"`, `"css@src"` | The attribute as an absolute address |
+| `"css@html"` | The inner HTML of the first match |
+| `["css"]`, `["css@attr"]` | A list, one value per match; `[]` when nothing matches |
+| `{"_": "css", "field": rule, ...}` | One dict for the first match, its fields read inside it; `None` when nothing matches |
+| `[{"_": "css", "field": rule, ...}]` | A list of such dicts, one per match |
+
+- Text is the element's `textContent` with runs of whitespace made one space and the ends
+  trimmed. As with `textContent`, `<br>` adds no space and the text of scripts inside the
+  element counts.
+- An empty selector means the scope element itself: `{"_": ".product", "id": "@data-id"}`
+  reads the `data-id` of each product, and `""` its text. At the top, the scope is the
+  `<html>` element, so `"@lang"` is the page's language.
+- A bare attribute (`<input disabled>`) has the value `""`.
+- An `@` inside brackets or quotes is part of the selector: `"a[href^='mailto:x@y']@href"`.
+- The rules nest to any depth. A spec with a `"_"` key at the top is a scope too: the result
+  is the dict for its first match, or `None`.
+- Selectors inside a scope work like `element.querySelector`: they find elements below the
+  scope, never the scope itself, but the selector is matched against the whole document.
+  So in `{"_": ".product", "name": ".product h2"}` the scope itself can be the `.product`.
+
+Anything else (a number, a list of two rules, a dict without `"_"` inside a spec, `"a@"`)
+raises `ValueError` naming the field, as in `spec['products'][0]['price']: ...`.
+
+### In the page or in Python
+
+The same spec runs in two places, with the same result on the same document:
+
+```python
+from leanpage.extract import compile_spec, extract_html
+
+# In the page: JavaScript, evaluated in the browser.
+response = session.get(url, evaluate=compile_spec(spec))
+response.result
+
+# In Python: on HTML you already have.
+extract_html(response.text, spec, response.url)
+```
+
+`compile_spec(spec)` returns a JavaScript expression. Evaluated in the page (in its main
+world, by value, as `evaluate=` does), it reads the live DOM, so it sees what scripts have
+changed and needs no extra package. An invalid selector raises `JavaScriptError` with the
+message `Invalid CSS selector: ...`.
+
+`extract_html(html, spec, base_url)` does the same in Python with selectolax. It works on
+any HTML string: a raw-mode response, a saved page, a `Document`, HTML from another client.
+`base_url` is the page's address, for `@href` and `@src` (a `<base href>` in the HTML is
+followed). An invalid selector raises `ValueError`.
+
+Use `compile_spec` when you load the page anyway and want the data with it: nothing is
+parsed twice. Use `extract_html` when you have HTML without a browser, when you want to try
+several specs on one response without loading the page again, or for HTML that is kept for
+later. In `extract_html`, `:scope` is not supported.
+
+Both read text the same way; addresses agree for ordinary URLs. The browser's URL parser
+handles rare forms (backslashes, unusual characters in a host) that Python resolves
+differently.

@@ -50,6 +50,11 @@ def title_of(text: str, content_type: str = "") -> str | None:
     return " ".join(html.unescape(found.group(1)).split())
 
 
+def is_html(content_type: str) -> bool:
+    """Whether a media type ("text/html", without parameters) is HTML; none counts as HTML."""
+    return not content_type or "html" in content_type
+
+
 def decode(body: bytes, content_type: str = "") -> str:
     """Text of a raw response body, decoded as `charset_of` says."""
     return body.decode(charset_of(body, content_type), errors="replace")
@@ -84,6 +89,9 @@ class Response:
 
     Names used by other HTTP clients work too: `status` (aiohttp), `reason_phrase`
     (httpx), `is_success`, `is_redirect`, `is_error`, `content_type`.
+
+    Parsing helpers read `text`: `links()`, `meta`, `json_ld()`, `tables()`, `markdown()`
+    (see `leanpage.extract`). They find nothing in a response that is not HTML.
     """
 
     __slots__ = (
@@ -221,6 +229,44 @@ class Response:
     def css_first(self, selector: str):
         """The first matching element, or None."""
         return self._parsed().css_first(selector)
+
+    def _html_text(self) -> str:
+        """`text` if it is an HTML document, else "": the helpers below then find nothing."""
+        return self.text if is_html(self.content_type) else ""
+
+    def links(self, internal: bool | None = None) -> list[str]:
+        """Absolute http(s) addresses of the page's links, each once, without fragments.
+
+        `internal=True` keeps links to this page's host, `internal=False` links elsewhere.
+        """
+        from .extract import links
+
+        return links(self._html_text(), self.url, internal)
+
+    @property
+    def meta(self) -> dict:
+        """title, description, canonical, lang, robots, og and twitter; see `extract.meta`."""
+        from .extract import meta
+
+        return meta(self._html_text(), self.url)
+
+    def json_ld(self) -> list:
+        """The page's JSON-LD blocks, parsed; an array in a block contributes its items."""
+        from .extract import json_ld
+
+        return json_ld(self._html_text())
+
+    def tables(self) -> list[list[list[str]]]:
+        """Every table as rows of cell texts."""
+        from .extract import tables
+
+        return tables(self._html_text())
+
+    def markdown(self, main: bool = True) -> str:
+        """The page as Markdown; `main=True` keeps only its main content."""
+        from .extract import markdown
+
+        return markdown(self._html_text(), self.url, main)
 
     def __repr__(self) -> str:
         return f"<Response [{self.status_code}]>"
