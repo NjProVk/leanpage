@@ -3,21 +3,35 @@
 ## Linux in five lines
 
 ```bash
-sudo apt update
-sudo apt install ./google-chrome-stable_current_amd64.deb    # or: sudo apt install chromium
 python3 -m venv .venv && . .venv/bin/activate
 pip install leanpage
+leanpage install --with-deps    # a current Chrome, and the libraries it needs
 leanpage doctor
 ```
 
-Installing the browser through the package manager matters: it brings the system libraries
-Chromium needs. A browser unpacked from an archive usually fails with a missing `.so` file.
+`leanpage install` downloads Google's "Chrome for Testing" (the regular Chrome, packaged for
+automation) for this machine into `~/.cache/leanpage/browsers` of the user who runs it, and
+that user's sessions use the newest one there before any browser of the system. So run it
+as the user your service runs as, not with `sudo`. When system libraries Chrome needs are
+missing, `--with-deps` prints the one `sudo apt-get satisfy ...` command that installs them,
+from the list Google ships with Chrome (Debian and Ubuntu); as root it runs it. More in
+[cli.md](cli.md#leanpage-install).
+
+A browser from the system's packages works just as well and updates with the system:
+
+```bash
+sudo apt install ./google-chrome-stable_current_amd64.deb    # or: sudo apt install chromium
+```
+
+An outdated browser is a mark of its own: sites see the version. When the browser is more than
+about six versions behind current Chrome, the first session logs a warning, and
+`leanpage doctor` lists it as a problem.
 
 `leanpage doctor` prints a report and exits with 0 when the machine is ready:
 
 ```json
 {
-  "leanpage": "0.2.1",
+  "leanpage": "0.3.0",
   "python": "3.12.3",
   "platform": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.39",
   "max_pages": 8,

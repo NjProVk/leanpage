@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from . import __version__
+from .install import missing_libraries, outdated
 
 EXIT_OK, EXIT_BAD_ANSWER, EXIT_FAILED, EXIT_INTERRUPTED = 0, 1, 2, 130
 
@@ -53,6 +54,14 @@ def _parser() -> argparse.ArgumentParser:
                      help="run JavaScript in the page; print its JSON result instead of HTML")  # fmt: skip
     get.add_argument("--selector", metavar="CSS",
                      help='print the text of matching elements as JSON (needs "leanpage[parse]")')  # fmt: skip
+
+    install = commands.add_parser("install", help="download a current Chrome for leanpage")
+    install.add_argument("version", nargs="?", default="stable",
+                         help='"stable" (default), "beta", a major version or an exact one')  # fmt: skip
+    install.add_argument("--force", action="store_true", help="download again even if present")
+    install.add_argument("--with-deps", action="store_true",
+                         help="Linux: also install the system libraries Chrome needs (root)")  # fmt: skip
+    install.add_argument("--list", action="store_true", help="only list what is installed")
 
     doctor = commands.add_parser("doctor", help="check that this machine can render pages")
     doctor.add_argument("--no-launch", action="store_true", help="do not start Chromium")
@@ -168,7 +177,11 @@ async def _launch() -> dict:
     try:
         cdp = await engine.connect()
         version = await cdp.send("Browser.getVersion")
-        return {"launch": "ok", "browser_version": version.get("product", "").split("/")[-1]}
+        return {
+            "launch": "ok",
+            "browser_version": version.get("product", "").split("/")[-1],
+            "user_agent": version.get("userAgent", ""),
+        }
     finally:
         await engine._stop()
 
@@ -233,6 +246,16 @@ def _doctor(args) -> int:
         except Exception as error:
             report["launch"] = "failed"
             problems.append(f"{type(error).__name__}: {error}")
+            missing = missing_libraries(Path(report["browser"]))
+            if missing:
+                problems.append(
+                    "Missing system libraries: "
+                    + ", ".join(missing)
+                    + ". `leanpage install --with-deps` installs them (as root)."
+                )
+        warning = outdated(report.pop("user_agent", ""))
+        if warning:
+            problems.append(warning)
     report["ready"] = not problems and (args.no_launch or report.get("launch") == "ok")
     report["problems"] = problems
     print(json.dumps(report, indent=2))
@@ -316,6 +339,28 @@ def _browser(args) -> int:
         return EXIT_BAD_ANSWER if failed else EXIT_OK
 
 
+def _install(args) -> int:
+    from .install import browsers_dir, install, install_system_packages, installed
+
+    if args.list:
+        for version, executable in installed():
+            print(f"{version}  {executable}")
+        if not installed():
+            print(f"Nothing installed in {browsers_dir()}")
+        return EXIT_OK
+    executable = install(args.version, force=args.force)
+    missing = missing_libraries(executable)
+    if missing and args.with_deps:
+        install_system_packages(executable)  # As root it installs; otherwise it says how.
+        missing = missing_libraries(executable)
+    if missing:
+        print("Chrome needs system libraries this machine lacks: " + ", ".join(missing))
+        if not args.with_deps:
+            print("`leanpage install --with-deps` installs them, or prints the command that does.")
+        return EXIT_FAILED
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -324,6 +369,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "get": _get,
         "doctor": _doctor,
+        "install": _install,
         "sweep": _sweep,
         "fingerprint": _fingerprint,
         "http": _browser,

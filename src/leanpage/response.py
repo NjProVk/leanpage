@@ -1,4 +1,5 @@
 import codecs
+import html
 import json
 import re
 from http import HTTPStatus
@@ -9,6 +10,8 @@ from .errors import HTTPError
 _HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
 _META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
+_HEAD_END = re.compile(r"</head\s*>", re.IGNORECASE)
+_TITLE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
 
 
 def charset_of(body: bytes, content_type: str = "") -> str:
@@ -32,6 +35,21 @@ def charset_of(body: bytes, content_type: str = "") -> str:
         return "utf-8"
 
 
+def title_of(text: str, content_type: str = "") -> str | None:
+    """A document's <title> as a browser tab shows it, or None when it has none.
+
+    Entities are decoded and runs of whitespace become one space. Only the <head> is
+    searched when there is one: an SVG in the body has <title> elements of its own.
+    """
+    if content_type and "html" not in content_type and "xml" not in content_type:
+        return None
+    end = _HEAD_END.search(text)
+    found = _TITLE.search(text, 0, end.start() if end else len(text))
+    if found is None:
+        return None
+    return " ".join(html.unescape(found.group(1)).split())
+
+
 def decode(body: bytes, content_type: str = "") -> str:
     """Text of a raw response body, decoded as `charset_of` says."""
     return body.decode(charset_of(body, content_type), errors="replace")
@@ -44,6 +62,7 @@ class Response:
     status_code  HTTP status of the final document; also `status`
     reason       its reason phrase, as the server sent it or else the standard one ("OK")
     headers      its response headers, names in lower case
+    title        the document's <title>, or None (also for JSON and in status mode)
     text         fast and full mode: the document after its scripts ran (JSON and plain text
                  as they were sent). Raw mode: the body the server sent, decoded.
                  Status mode: empty.
@@ -153,6 +172,11 @@ class Response:
     @property
     def is_error(self) -> bool:
         return self.status_code >= 400
+
+    @property
+    def title(self) -> str | None:
+        """The page's <title>, as a browser tab shows it; None when there is none."""
+        return title_of(self.text, self.content_type)
 
     @property
     def content_type(self) -> str:

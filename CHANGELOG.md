@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- `session.open(url)`: a live page in the session's browser, with the session's cookies,
+  proxy, User-Agent and headers. It takes one tab slot until it is closed.
+- Pages (from sessions and from `Browser`) can `type`, `press` keys and combinations,
+  `select` options, `check` and `uncheck`, `upload` files, `hover`, `focus`, `scroll`, and
+  read `title`, `texts`, `count`, `attribute` and `value`. `click` takes `button` and `count`.
+- Frames: `page.frame(selector | name= | url=)`, `frame.frame(...)` and `page.frames()`, with
+  the same methods. Frames from other sites work too, also when Chromium runs them in a
+  process of their own.
+- Dialogs are answered: `page.dialogs = "accept" | "dismiss" | function`, and
+  `page.last_dialog`. Before, an `alert()` stopped a `Browser` page for good.
+- `response.title` and `Document.title`.
+- Session privacy: `privacy=`, `fingerprint=`, `seed=`, `timezone=` and `locale=`.
+  `timezone="auto"` takes the timezone of each proxy's address.
+- `leanpage install`: downloads Chrome for Testing for Linux, Windows or macOS; sessions use
+  it before the system's browser. `--with-deps` installs the libraries it needs on Debian
+  and Ubuntu. A browser far behind current Chrome is named in a warning and by
+  `leanpage doctor`.
+
+### Changed
+
+- Pages no longer show a server's empty device list: Chromium reports a camera, microphone
+  and speakers, nameless, as a desktop does before it is allowed to use them.
+- Chrome for Testing and other builds that call themselves only "Chromium" report Chrome's
+  brand list for their version, in the order Chrome uses.
+- The scripts of privacy profiles make the functions they replace answer `toString()` and
+  `name` like the originals.
+- `Document` imports selectolax only when CSS selectors are used, and blocking pages no
+  longer need curl_cffi.
+
+### Fixed
+
+- Chromium before version ~130 reported an 800 by 600 screen, smaller than its 1366 by 768
+  window. The screen is now set per tab, whatever the version.
+
 ## 0.2.1
 
 ### Added

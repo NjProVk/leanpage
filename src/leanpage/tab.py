@@ -18,6 +18,8 @@ from .errors import (
     ProtocolError,
     ProxyError,
 )
+from .persona import Persona
+from .persona import apply as apply_persona
 from .proxy import Proxy
 
 LIFECYCLE = {
@@ -30,6 +32,7 @@ BLOCKABLE = frozenset({"Image", "Media", "Font", "Stylesheet", "Script", "Other"
 _REDIRECTS = {301, 302, 303, 307, 308}
 # Modes that stop at the response: nothing is rendered, the tab keeps its empty page.
 EARLY = frozenset({"status", "raw"})
+SCREEN = (1920, 1080)  # What a session's pages report as the screen, whatever the browser.
 _PROXY_FAILURES = ("ERR_PROXY", "ERR_TUNNEL", "ERR_SOCKS", "ERR_NO_SUPPORTED_PROXIES")
 # A response arrived, but there is no document to show: 204, a download, an empty error page.
 _BODYLESS = {"net::ERR_ABORTED", "net::ERR_HTTP_RESPONSE_CODE_FAILURE"}
@@ -99,6 +102,10 @@ class Plan:
     evaluate: str | None
     screenshot: str | None  # "viewport" or "full"
     pdf: bool
+    # What `screen.width`/`height` report. Headless says 800x600, smaller than the window,
+    # and only newer Chromium versions take `--screen-info`; this works on all of them.
+    screen: tuple[int, int] = SCREEN
+    persona: Persona | None = None  # Timezone, language, CPU count, profile script.
 
 
 class Tab:
@@ -124,6 +131,7 @@ class Tab:
         self.idle_since = 0.0
         self.changed = asyncio.Event()
         self._applied: dict = {}  # Settings in force on this target.
+        self._script: str | None = None  # The id of the persona's script on this target.
         self._removers: list = []
         self._begin(None)
 
@@ -240,8 +248,11 @@ class Tab:
         override = dict(identity or {})
         if self.agent:
             override["userAgent"] = self.agent[1]
+        persona = plan.persona or None
         if "accept-language" in self.headers and override:
             override["acceptLanguage"] = self.headers["accept-language"][1]
+        elif persona and persona.languages and override:
+            override["acceptLanguage"] = persona.languages
         if not override and self._applied.get("agent"):
             override = {"userAgent": ""}  # Back to the browser's own.
         wanted = {
@@ -249,8 +260,12 @@ class Tab:
             "fetch": {"patterns": self._patterns(), "handleAuthRequests": auth},
             "agent": override or None,
             "insecure": not plan.verify,
-            "viewport": plan.viewport,
+            # Raw and status lay nothing out: whatever the tab has can stay.
+            "metrics": (
+                self._applied.get("metrics") if plan.mode in EARLY else (plan.viewport, plan.screen)
+            ),
             "bare": bool(plan.screenshot or plan.pdf),
+            "persona": persona,
         }
         calls = []
         for name, value in wanted.items():
@@ -266,19 +281,32 @@ class Tab:
                 calls.append(self._send("Emulation.setUserAgentOverride", value))
             elif name == "insecure":
                 calls.append(self._send("Security.setIgnoreCertificateErrors", {"ignore": value}))
-            elif name == "viewport" and value:
-                metrics = {"width": value[0], "height": value[1]}
-                metrics |= {"deviceScaleFactor": 1, "mobile": False}
-                calls.append(self._send("Emulation.setDeviceMetricsOverride", metrics))
-            elif name == "viewport":
-                calls.append(self._send("Emulation.clearDeviceMetricsOverride"))
+            elif name == "metrics" and value:
+                before = self._applied.get("metrics")
+                calls.append(self._metrics(*value, reset=bool(before and before[0])))
             elif name == "bare":
                 # Only for pictures: a scrollbar would narrow the layout and show in the image.
                 calls.append(self._send("Emulation.setScrollbarsHidden", {"hidden": value}))
+            elif name == "persona":
+                calls.append(self._persona(value or Persona()))
         if calls:
             self._applied = {}  # Unknown until every call has succeeded.
             await asyncio.gather(*calls)
         self._applied = wanted
+
+    async def _persona(self, persona: Persona) -> None:
+        self._script = await apply_persona(self._send, persona, self._script)
+
+    async def _metrics(self, viewport, screen, *, reset: bool) -> None:
+        if reset and not viewport:
+            # A size of 0 x 0 does not undo an earlier one: the window's own size comes back
+            # only with a reset.
+            await self._send("Emulation.clearDeviceMetricsOverride")
+        width, height = viewport or (0, 0)  # 0 x 0: the window keeps its own size.
+        metrics = {"width": width, "height": height, "mobile": False}
+        metrics |= {"deviceScaleFactor": 1 if viewport else 0}
+        metrics |= {"screenWidth": screen[0], "screenHeight": screen[1]}
+        await self._send("Emulation.setDeviceMetricsOverride", metrics)
 
     def _lifecycle(self, event: dict) -> None:
         if event.get("frameId") == self.frame:

@@ -22,6 +22,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Mapping
+from dataclasses import replace
 from urllib.parse import urldefrag, urlencode, urlsplit
 
 from . import compat
@@ -34,11 +35,14 @@ from .errors import (
     ProxyError,
     RequestTimeout,
 )
+from .fingerprint import Fingerprint
+from .persona import Persona, geo_services, zone_from
+from .persona import apply as apply_persona
 from .proxy import Proxy
 from .proxypool import ProxyPool
 from .response import Response, decode
 from .retry import RateLimit, Retry, is_transient
-from .tab import BLOCKABLE, EARLY, LIFECYCLE, Plan, Tab, fold
+from .tab import BLOCKABLE, EARLY, LIFECYCLE, SCREEN, Plan, Tab, fold
 
 log = logging.getLogger("leanpage")
 
@@ -67,6 +71,11 @@ _SESSION_OPTIONS = frozenset(
         "fresh",
         "retry",
         "retries",
+        "privacy",
+        "fingerprint",
+        "seed",
+        "timezone",
+        "locale",
         "base_url",
         "rate_limit",
         "viewport",
@@ -121,6 +130,31 @@ def _cookies(cookies) -> tuple[tuple[tuple[str, str], ...], tuple[dict, ...]]:
             record.pop("expires", None)  # A session cookie.
         records.append(record)
     return (), tuple(records)
+
+
+def _persona(privacy, fingerprint, seed, timezone, locale):
+    """(Persona or None, screen size) for a session's privacy options."""
+    if privacy not in {False, True, "extended"}:
+        raise ValueError('privacy must be False, True or "extended"')
+    if fingerprint is not None and not isinstance(fingerprint, Fingerprint):
+        raise TypeError("fingerprint must be a leanpage.Fingerprint")
+    for name, value in (("timezone", timezone), ("locale", locale)):
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"{name} must be a non-empty string")
+    profile = fingerprint
+    if profile is None and privacy:
+        protection = "extended" if privacy == "extended" else "standard"
+        profile = Fingerprint.generate(seed, protection=protection)
+    if profile is None:
+        persona = Persona(timezone=None if timezone == "auto" else timezone, locale=locale)
+        return (persona or None), SCREEN
+    persona = Persona(
+        timezone=profile.timezone if timezone in (None, "auto") else timezone,
+        locale=locale or profile.locale,
+        cores=profile.hardware_concurrency,
+        script=profile.init_script(),
+    )
+    return persona, (profile.width, profile.height)
 
 
 def _site(url: str) -> str:
@@ -237,6 +271,16 @@ class AsyncSession:
     viewport         (width, height) of the page in CSS pixels.
     base_url         prefix for addresses without a scheme: base_url="https://api.example.com/v1"
                      makes get("items") load https://api.example.com/v1/items.
+    privacy          True: pages report a consistent generated profile: a WebGL graphics card
+                     instead of the server's software renderer, a memory size, a CPU count, a
+                     timezone and a language. "extended" also adds Canvas, Audio and WebGL
+                     readback noise. `seed` makes the profile reproducible.
+    fingerprint      your own `Fingerprint` profile instead of a generated one.
+    timezone         the timezone pages report, such as "Europe/Berlin". "auto": the
+                     timezone of the address the proxy sends from, looked up once per proxy
+                     through that proxy (by default at ipinfo.io, then get.geojs.io, then
+                     ip-api.com; LEANPAGE_GEO_URL names your own service first).
+    locale           the language pages report and ask for, such as "de-DE".
     impersonate      accepted for curl_cffi compatibility and ignored: this is a real Chromium.
     """
 
@@ -262,6 +306,11 @@ class AsyncSession:
         impersonate=None,
         follow_redirects: bool | None = None,
         retries=None,
+        privacy: bool | str = False,
+        fingerprint: Fingerprint | None = None,
+        seed: int | str | None = None,
+        timezone: str | None = None,
+        locale: str | None = None,
     ):
         self._mode = _mode(mode)
         self._wait_until = _wait_until(wait_until)
@@ -283,12 +332,17 @@ class AsyncSession:
         self._base_url = base_url
         self._rate = RateLimit.of(rate_limit)
         self._viewport = _viewport(viewport)
+        self._persona, self._screen = _persona(privacy, fingerprint, seed, timezone, locale)
+        self._auto_zone = timezone == "auto"
+        self._zones: dict[Proxy | None, str | None] = {}  # timezone="auto": found per proxy.
+        self._zone_lock = asyncio.Lock()
         self._engine: Engine | None = None
         self._contexts: OrderedDict[Proxy | None, str] = OrderedDict()
         self._busy: Counter = Counter()
         self._bound = 0
         self._lock = asyncio.Lock()
         self._tabs: set[Tab] = set()
+        self._pages: set = set()  # Pages from open(), each holding a tab slot until closed.
         self._closed = False
         self._closing: asyncio.Task | None = None
 
@@ -354,6 +408,13 @@ class AsyncSession:
                 cdp.send("Target.disposeBrowserContext", {"browserContextId": context}, timeout=5)
             )
 
+    def _address(self, url: str) -> str:
+        if self._base_url and not urlsplit(url).scheme:
+            url = self._base_url.rstrip("/") + "/" + url.lstrip("/")
+        if urlsplit(url).scheme not in {"http", "https"}:
+            raise ValueError("The URL must be http(s)")
+        return url
+
     def _plan(self, method: str, url: str, options: dict) -> Plan:
         options = dict(options)
         options.pop("impersonate", None)
@@ -384,10 +445,7 @@ class AsyncSession:
         if options:
             raise TypeError(f"Unknown request option(s): {', '.join(sorted(options))}")
 
-        if self._base_url and not urlsplit(url).scheme:
-            url = self._base_url.rstrip("/") + "/" + url.lstrip("/")
-        if urlsplit(url).scheme not in {"http", "https"}:
-            raise ValueError("The URL must be http(s)")
+        url = self._address(url)
         if params:
             url += ("&" if "?" in url else "?") + urlencode(params, doseq=True)
         if screenshot in (True, "viewport"):
@@ -478,6 +536,8 @@ class AsyncSession:
             evaluate=evaluate,
             screenshot=screenshot,
             pdf=pdf,
+            screen=self._screen,
+            persona=self._persona,
         )
 
     async def request(
@@ -521,7 +581,8 @@ class AsyncSession:
             if self._rate:
                 await self._rate.wait(host)
             try:
-                response = await self._load(engine, plan, proxy)
+                located = await self._located(engine, plan, proxy)
+                response = await self._load(engine, located, proxy)
             except BrowserClosedError:
                 # Chromium itself died (crash, OOM kill). The next connect() starts a new
                 # one; a GET is safe to repeat there, anything else is the caller's call.
@@ -641,6 +702,37 @@ class AsyncSession:
                 self._tabs.discard(tab)
                 engine.give_back(tab, reusable)
 
+    async def _located(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Plan:
+        """`plan` with the timezone of where `proxy` sends from, for timezone="auto"."""
+        if not self._auto_zone:
+            return plan
+        zone = await self._zone_for(engine, proxy)
+        if zone is None:
+            return plan
+        return replace(plan, persona=replace(plan.persona or Persona(), timezone=zone))
+
+    async def _zone_for(self, engine: Engine, proxy: Proxy | None) -> str | None:
+        async with self._zone_lock:
+            if proxy in self._zones:
+                return self._zones[proxy]
+            zone = None
+            for service in geo_services():
+                plan = self._plan("GET", service, {"mode": "raw", "timeout": 10})
+                plan = replace(plan, persona=None)
+                try:
+                    answer = await self._load(engine, plan, proxy)
+                except (LeanpageError, TimeoutError) as exc:
+                    log.info("No timezone from %s: %s", service, exc)
+                    continue
+                zone = zone_from(answer.text) if answer.ok else None
+                if zone:
+                    break
+            if zone is None:
+                label = proxy.label if proxy else "the direct connection"
+                log.warning("No timezone found for %s; pages keep the browser's own", label)
+            self._zones[proxy] = zone
+            return zone
+
     def _cookies_for(self, plan: Plan, context: str) -> list[dict]:
         """Cookies to set before this navigation: the session's plain ones the first time a
         site is visited in this context, then the request's own, which win."""
@@ -652,6 +744,138 @@ class AsyncSession:
                 {"name": name, "value": value, "url": site} for name, value in self._cookie_pairs
             ]
         return cookies + list(plan.cookies)
+
+    async def open(
+        self,
+        url: str | None = None,
+        *,
+        block_resources=("Image", "Media", "Font"),
+        **goto,
+    ):
+        """A live page in this session's browser, to click, type, fill and read.
+
+        It has this session's cookies, proxy (with a pool: the next one), User-Agent and
+        headers, and it shares the browser with every other session. Until it is closed it
+        takes one of the browser's `max_pages` slots. Use it as a context manager, or call
+        `close()`. With `url`, it is loaded first; `wait_until` and `timeout` apply to that.
+        `block_resources` are never downloaded (images, media and fonts by default; pass
+        `()` for everything, as for faithful screenshots).
+
+        The page has `goto`, `click`, `type`, `press`, `fill`, `select`, `check`, `upload`,
+        `hover`, `text`, `texts`, `attribute`, `title`, `evaluate`, `frame` and more: see
+        docs/pages.md.
+        """
+        from .page import AsyncPage
+
+        blocked = tuple(block_resources)
+        if not set(blocked) <= {"Image", "Media", "Font", "Stylesheet", "Script", "Other"}:
+            raise ValueError("block_resources: Image, Media, Font, Stylesheet, Script, Other")
+        if url is not None:
+            url = self._address(url)
+        engine = self._attach()
+        proxy = self._pool._pick() if self._pool else self._proxy
+        persona = self._persona
+        if self._auto_zone:
+            zone = await self._zone_for(engine, proxy)
+            if zone:
+                persona = replace(persona or Persona(), timezone=zone)
+        if url is not None and self._rate:
+            await self._rate.wait(urlsplit(url).hostname or "")
+        await engine.take_slot((id(self), proxy))
+        self._busy[proxy] += 1
+        released = False
+
+        def release(page=None) -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._pages.discard(page)
+                self._busy[proxy] -= 1
+                engine.slots.release()
+
+        page = None
+        try:
+            cdp = await engine.connect()
+            context = await self._context(engine, cdp, proxy)
+            identity = await engine.identity()
+            if engine.tabs >= engine.options.max_pages:
+                engine._evict()  # A parked tab makes room, as for a request.
+            created = await create(
+                cdp,
+                "Target.createTarget",
+                {"url": "about:blank", "browserContextId": context},
+                lambda result: ("Target.closeTarget", {"targetId": result["targetId"]}),
+            )
+            target = created["targetId"]
+            try:
+                attached = await cdp.send(
+                    "Target.attachToTarget", {"targetId": target, "flatten": True}
+                )
+                page = AsyncPage(
+                    cdp,
+                    target,
+                    attached["sessionId"],
+                    timeout=self._timeout,
+                    on_close=release,
+                    block_resources=blocked,
+                    proxy=proxy,
+                )
+                await page._initialize(None)
+                await self._dress(page, identity, persona)
+            except BaseException:
+                spawn(cdp.send("Target.closeTarget", {"targetId": target}, timeout=5))
+                page = None
+                raise
+            self._pages.add(page)
+            if url is not None:
+                site = _site(url)
+                if self._cookie_pairs and (context, site) not in self._seeded:
+                    self._seeded.add((context, site))
+                    cookies = [
+                        {"name": name, "value": value, "url": site}
+                        for name, value in self._cookie_pairs
+                    ]
+                    await cdp.send(
+                        "Storage.setCookies", {"cookies": cookies, "browserContextId": context}
+                    )
+                goto.setdefault("timeout", self._timeout)
+                await page.goto(url, **goto)
+            return page
+        except BaseException:
+            if page is not None:
+                with contextlib.suppress(Exception):
+                    await page.close()
+            release(page)
+            raise
+
+    async def _dress(self, page, identity: dict | None, persona: Persona | None) -> None:
+        """Give a page what this session's requests get: User-Agent, headers, screen."""
+        override = dict(identity or {})
+        agent = self._headers.get("user-agent")
+        if agent:
+            override["userAgent"] = agent[1]
+        language = self._headers.get("accept-language")
+        if override and (language or (persona and persona.languages)):
+            override["acceptLanguage"] = language[1] if language else persona.languages
+        if persona:
+            await apply_persona(page.send, persona, None)
+        if override:
+            await page.send("Emulation.setUserAgentOverride", override)
+        extra = {name: value for key, (name, value) in self._headers.items() if key != "user-agent"}
+        if extra:
+            await page.send("Network.setExtraHTTPHeaders", {"headers": extra})
+        width, height = self._viewport or (0, 0)
+        await page.send(
+            "Emulation.setDeviceMetricsOverride",
+            {
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": 1 if self._viewport else 0,
+                "mobile": False,
+                "screenWidth": self._screen[0],
+                "screenHeight": self._screen[1],
+            },
+        )
 
     async def get(self, url: str, **options) -> Response:
         return await self.request("GET", url, **options)
@@ -699,6 +923,7 @@ class AsyncSession:
     async def _close(self) -> None:
         for tab in tuple(self._tabs):
             tab.abort(BrowserClosedError("Session was closed during the request"))
+        await asyncio.gather(*(page.close() for page in tuple(self._pages)), return_exceptions=True)
         engine = self._engine
         if engine is None:
             return
@@ -808,6 +1033,12 @@ class Session:
     def request(self, method: str, url: str, **options) -> Response:
         """See `AsyncSession.request` for the options."""
         return self._call(self._async.request(method, url, **options))
+
+    def open(self, url: str | None = None, **options):
+        """A live page to click, type, fill and read; see `AsyncSession.open`."""
+        from .syncpage import Page
+
+        return Page(self, self._call(self._async.open(url, **options)))
 
     def get(self, url: str, **options) -> Response:
         return self._call(self._async.request("GET", url, **options))

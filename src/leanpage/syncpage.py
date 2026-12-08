@@ -1,0 +1,176 @@
+"""Blocking pages and frames, for `Browser` and for `Session.open()`."""
+
+
+class _PageExpectation:
+    """Run an async expectation around synchronous actions on the owner's loop."""
+
+    def __init__(self, page: "Page", manager):
+        self._page = page
+        self._manager = manager
+
+    def __enter__(self):
+        self._page._owner._call(self._manager.__aenter__())
+        return self._page
+
+    def __exit__(self, exc_type, exc, traceback):
+        return self._page._owner._call(self._manager.__aexit__(exc_type, exc, traceback))
+
+
+class _Blocking:
+    """Blocking twins of the reading and input methods of a page or a frame."""
+
+    def __init__(self, owner, target):
+        self._owner = owner
+        self._target = target
+
+    def _run(self, coroutine):
+        return self._owner._call(coroutine)
+
+    def evaluate(self, expression, **kwargs):
+        return self._run(self._target.evaluate(expression, **kwargs))
+
+    def call(self, function, *args, **kwargs):
+        return self._run(self._target.call(function, *args, **kwargs))
+
+    def content(self):
+        return self._run(self._target.content())
+
+    def title(self):
+        return self._run(self._target.title())
+
+    def text(self, selector="body"):
+        return self._run(self._target.text(selector))
+
+    def texts(self, selector):
+        return self._run(self._target.texts(selector))
+
+    def count(self, selector):
+        return self._run(self._target.count(selector))
+
+    def attribute(self, selector, name):
+        return self._run(self._target.attribute(selector, name))
+
+    def value(self, selector):
+        return self._run(self._target.value(selector))
+
+    def wait_for(self, selector, **kwargs):
+        return self._run(self._target.wait_for(selector, **kwargs))
+
+    def click(self, selector, **kwargs):
+        return self._run(self._target.click(selector, **kwargs))
+
+    def hover(self, selector, **kwargs):
+        return self._run(self._target.hover(selector, **kwargs))
+
+    def focus(self, selector, **kwargs):
+        return self._run(self._target.focus(selector, **kwargs))
+
+    def fill(self, selector, value, **kwargs):
+        return self._run(self._target.fill(selector, value, **kwargs))
+
+    def type(self, selector, text, **kwargs):
+        return self._run(self._target.type(selector, text, **kwargs))
+
+    def press(self, selector, key, **kwargs):
+        return self._run(self._target.press(selector, key, **kwargs))
+
+    def select(self, selector, value=None, **kwargs):
+        return self._run(self._target.select(selector, value, **kwargs))
+
+    def check(self, selector, **kwargs):
+        return self._run(self._target.check(selector, **kwargs))
+
+    def uncheck(self, selector, **kwargs):
+        return self._run(self._target.uncheck(selector, **kwargs))
+
+    def upload(self, selector, *paths, **kwargs):
+        return self._run(self._target.upload(selector, *paths, **kwargs))
+
+    def scroll(self, selector=None, **kwargs):
+        return self._run(self._target.scroll(selector, **kwargs))
+
+    def frame(self, selector=None, **kwargs):
+        return Frame(self._owner, self._run(self._target.frame(selector, **kwargs)))
+
+
+class Frame(_Blocking):
+    """The blocking twin of `AsyncFrame`: the document inside an <iframe>."""
+
+    @property
+    def id(self):
+        return self._target.id
+
+    @property
+    def name(self):
+        return self._target.name
+
+    @property
+    def url(self):
+        return self._target.url
+
+    def __repr__(self):
+        return f"<Frame {self.name or self.id} {self.url}>"
+
+
+class Page(_Blocking):
+    def __init__(self, owner, page):
+        super().__init__(owner, page)
+        self._page = page
+
+    @property
+    def url(self):
+        return self._page.url
+
+    @property
+    def dialogs(self):
+        return self._page.dialogs
+
+    @dialogs.setter
+    def dialogs(self, policy):
+        self._page.dialogs = policy
+
+    @property
+    def last_dialog(self):
+        return self._page.last_dialog
+
+    @property
+    def challenge_status(self):
+        return self._page.challenge_status
+
+    def wait_for_challenge(self, **kwargs):
+        return self._run(self._page.wait_for_challenge(**kwargs))
+
+    def goto(self, url, **kwargs):
+        self._run(self._page.goto(url, **kwargs))
+        return self
+
+    def add_init_script(self, script, **kwargs):
+        return self._run(self._page.add_init_script(script, **kwargs))
+
+    def remove_init_script(self, identifier):
+        return self._run(self._page.remove_init_script(identifier))
+
+    def wait_for_network_idle(self, **kwargs):
+        return self._run(self._page.wait_for_network_idle(**kwargs))
+
+    def expect_navigation(self, **kwargs):
+        return _PageExpectation(self, self._page.expect_navigation(**kwargs))
+
+    def frames(self):
+        return [Frame(self._owner, frame) for frame in self._run(self._page.frames())]
+
+    def screenshot(self, path=None, **kwargs):
+        return self._run(self._page.screenshot(path, **kwargs))
+
+    def snapshot(self):
+        return self._run(self._page.snapshot())
+
+    def close(self):
+        if not self._page._closed:
+            self._run(self._page.close())
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()

@@ -126,8 +126,35 @@ class Fingerprint:
         )
         return r"""(() => {
           const p = PROFILE;
+          // Replaced functions answer toString() like the ones they replace. A determined
+          // script can still tell; a casual check (fn.toString(), fn.name) cannot.
+          const describe = Function.prototype.toString;
+          const natives = new WeakMap();
+          const native = (replacement, original) => {
+            if (typeof original === 'function') {
+              natives.set(replacement, describe.call(original));
+              Object.defineProperty(replacement, 'name', {value: original.name, configurable: true});
+            }
+            return replacement;
+          };
+          if (!natives.has(describe)) {
+            const masked = new Proxy(describe, {
+              apply: (target, self, args) =>
+                natives.has(self) ? natives.get(self) : Reflect.apply(target, self, args),
+            });
+            natives.set(masked, describe.call(describe));
+            Function.prototype.toString = masked;
+          }
           const override = (obj, key, get) => {
-            try { Object.defineProperty(obj, key, {get, configurable: true}); } catch {}
+            try {
+              const before = Object.getOwnPropertyDescriptor(obj, key);
+              Object.defineProperty(obj, key, {
+                get: native(get, before?.get),
+                set: before?.set,
+                enumerable: before ? before.enumerable : true,
+                configurable: true,
+              });
+            } catch {}
           };
           const navigatorProto = p.worker ? globalThis.WorkerNavigator?.prototype
                                           : globalThis.Navigator?.prototype;
@@ -158,14 +185,14 @@ class Fingerprint:
             const proto = globalThis[type]?.prototype;
             if (!proto) continue;
             const original = proto.getParameter;
-            proto.getParameter = function(parameter) {
+            proto.getParameter = native(function getParameter(parameter) {
               // Ask the real context first, preserving WebGL errors and receiver checks.
               const result = original.call(this, parameter);
               if (result === null) return result;
               if (parameter === 37445) return p.webgl_vendor;
               if (parameter === 37446) return p.webgl_renderer;
               return result;
-            };
+            }, original);
           }
           SURFACES
         })();""".replace("SURFACES", surfaces).replace("PROFILE", json.dumps(data))

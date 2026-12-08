@@ -11,11 +11,40 @@ from dataclasses import dataclass, field, replace
 from . import compat
 from .chromium import Chromium
 from .errors import BrowserClosedError, LeanpageError
+from .install import outdated
 
 log = logging.getLogger("leanpage")
 
 # What a server does not need: less background work, fewer processes, no traffic of
 # Chromium's own through the session proxies.
+_old_notice = False  # The outdated-browser warning is given once per process.
+
+# Chrome lists three brands in one of six orders, chosen by its major version.
+_BRAND_ORDERS = ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0))
+
+
+def as_chrome(brands: list[dict]) -> list[dict]:
+    """Chrome's brand list for a build that names only Chromium (Chrome for Testing does).
+
+    Chrome reports a made-up brand, "Chromium" and "Google Chrome", in the order Chrome
+    itself would use for that version. Other lists, such as Edge's, stay as they are.
+    """
+    names = [brand.get("brand") for brand in brands]
+    if len(brands) != 2 or "Chromium" not in names or "Google Chrome" in names:
+        return brands
+    chromium = brands[names.index("Chromium")]
+    made_up = brands[1 - names.index("Chromium")]
+    try:
+        major = int(chromium["version"].split(".")[0])
+    except (KeyError, ValueError):
+        return brands
+    chrome = {"brand": "Google Chrome", "version": chromium["version"]}
+    order = _BRAND_ORDERS[major % 6]
+    listed: list[dict] = [{}, {}, {}]
+    listed[order[0]], listed[order[1]], listed[order[2]] = made_up, chromium, chrome
+    return listed
+
+
 LEAN_ARGS = (
     "--no-startup-window",  # No idle tab, and so no renderer, while nothing is loading.
     # Headless reports an 800x600 screen by default, smaller than our 1366x768 window.
@@ -33,6 +62,10 @@ LEAN_ARGS = (
     "--disable-site-isolation-trials",
     "--no-pings",
     "--no-service-autorun",
+    # A server has no camera, microphone or speakers, and a page can count them. These
+    # stand-ins report what a desktop does before it is allowed to use them: one of each,
+    # nameless. Asking for them is refused, as when a person says no.
+    "--use-fake-device-for-media-stream",
     "--disable-features="
     + ",".join(
         (
@@ -248,11 +281,21 @@ class Engine:
         except (LeanpageError, TimeoutError, KeyError) as exc:
             log.warning("Keeping the headless User-Agent: %r", exc)
             return None
+        global _old_notice
+        warning = outdated(identity.get("userAgent", ""))
+        if warning and not _old_notice:
+            _old_notice = True
+            log.warning(warning)
         metadata = identity.get("userAgentMetadata", {})
-        for brands in (metadata.get("brands", ()), metadata.get("fullVersionList", ())):
+        for key in ("brands", "fullVersionList"):
+            brands = metadata.get(key)
+            if not brands:
+                continue
             for brand in brands:
-                if "Headless" in brand.get("brand", ""):
+                # Headless Chrome and Chrome for Testing name themselves; Chrome does not.
+                if "Headless" in brand.get("brand", "") or "for Testing" in brand.get("brand", ""):
                     brand["brand"] = "Google Chrome"
+            metadata[key] = as_chrome(brands)
         return identity
 
     async def identity(self) -> dict | None:

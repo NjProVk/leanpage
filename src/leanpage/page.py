@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import contextlib
+import fnmatch
+import inspect
 import json
 import re
 import time
@@ -10,21 +12,15 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import compat
+from .actions import Actions, raise_for, value_of
 from .cdp import CDP
 from .document import Document
 from .emulation import apply_identity
-from .errors import BrowserClosedError, JavaScriptError, NavigationError, ProtocolError
+from .errors import BrowserClosedError, LeanpageError, NavigationError, ProtocolError
 from .fingerprint import Fingerprint
 from .proxy import Proxy
 from .turnstile import ChallengeStatus, Turnstile
 from .waits import Navigation, NetworkIdle
-
-
-def _script(template: str, **values) -> str:
-    """Substitute each JSON argument once; never rewrite already inserted user data."""
-    return re.sub(
-        r"\b(?:SELECTOR|VISIBLE|VALUE)\b", lambda match: json.dumps(values[match.group()]), template
-    )
 
 
 def scoped_script(script: str, pattern: str | None = None) -> str:
@@ -34,7 +30,7 @@ def scoped_script(script: str, pattern: str | None = None) -> str:
     return f"if (new RegExp({json.dumps(expression)}).test(location.href)) {{\n{script}\n}}"
 
 
-class AsyncPage:
+class AsyncPage(Actions):
     def __init__(
         self,
         cdp: CDP,
@@ -61,6 +57,11 @@ class AsyncPage:
         self._handler_error: Exception | None = None
         self._navigation_lock = asyncio.Lock()
         self._frame_id = ""
+        self._frames: dict[str, dict] = {}  # Child frames as last navigated: id -> frame.
+        self._generations: dict[str, int] = {}  # Bumped when a frame gets a new document.
+        self._remote: dict[str, str] = {}  # Out-of-process frame id -> its session.
+        self._dialogs: Any = "accept"
+        self.last_dialog: dict | None = None
         self._response: dict = {}
         self._elapsed = 0.0
         self.url = "about:blank"
@@ -105,6 +106,8 @@ class AsyncPage:
     ) -> None:
         self._on("Network.responseReceived", self._response_received)
         self._on("Page.frameNavigated", self._frame_navigated)
+        self._on("Page.frameDetached", self._frame_detached)
+        self._on("Page.javascriptDialogOpening", self._dialog_opening)
         await self.send("Page.enable")
         # Runtime.evaluate works without subscribing to Runtime events. Enabling
         # them serializes page console arguments and adds observable side effects.
@@ -158,9 +161,55 @@ class AsyncPage:
 
     def _frame_navigated(self, event: dict) -> None:
         frame = event["frame"]
+        self._generations[frame["id"]] = self._generations.get(frame["id"], 0) + 1
         if "parentId" not in frame:
             self._frame_id = frame["id"]
             self.url = frame["url"]
+        else:
+            self._frames[frame["id"]] = frame
+
+    def _remote_navigated(self, event: dict) -> None:
+        frame = event["frame"]  # Never the page's own: that one has no process of its own.
+        self._generations[frame["id"]] = self._generations.get(frame["id"], 0) + 1
+        self._frames[frame["id"]] = frame
+
+    def _frame_detached(self, event: dict) -> None:
+        if event.get("reason") != "swap":  # A swap: it lives on in another process.
+            self._frames.pop(event["frameId"], None)
+
+    @property
+    def dialogs(self):
+        """What happens to alert(), confirm() and prompt(): "accept" (the default), "dismiss",
+        or a function that gets the dialog and returns True, False or the text for a prompt."""
+        return self._dialogs
+
+    @dialogs.setter
+    def dialogs(self, policy) -> None:
+        if not callable(policy) and policy not in {"accept", "dismiss"}:
+            raise ValueError('dialogs must be "accept", "dismiss" or a function')
+        self._dialogs = policy
+
+    async def _dialog_opening(self, event: dict) -> None:
+        dialog = {
+            "type": event.get("type", ""),  # alert, confirm, prompt or beforeunload
+            "message": event.get("message", ""),
+            "default": event.get("defaultPrompt", ""),
+            "url": event.get("url", ""),
+        }
+        self.last_dialog = dialog
+        try:
+            policy = self._dialogs
+            answer = policy(dialog) if callable(policy) else policy == "accept"
+            if inspect.isawaitable(answer):
+                answer = await answer
+            if isinstance(answer, str):
+                params = {"accept": True, "promptText": answer}
+            else:
+                params = {"accept": bool(answer)}
+            await self.send("Page.handleJavaScriptDialog", params, timeout=5)
+        except Exception as exc:
+            if not self._closed:
+                self._handler_error = exc
 
     async def _request_paused(self, event: dict) -> None:
         try:
@@ -358,6 +407,7 @@ class AsyncPage:
     async def evaluate(
         self, expression: str, *, timeout: float | None = None, user_gesture: bool = False
     ) -> Any:
+        """Run JavaScript in the page and return its value; a promise is awaited."""
         reply = await self.send(
             "Runtime.evaluate",
             {
@@ -368,13 +418,19 @@ class AsyncPage:
             },
             timeout=timeout,
         )
-        if "exceptionDetails" in reply:
-            detail = reply["exceptionDetails"]
-            raise JavaScriptError(detail.get("exception", {}).get("description", detail["text"]))
-        result = reply.get("result", {})
-        if "unserializableValue" in result:
-            return result["unserializableValue"]
-        return result.get("value")
+        return value_of(raise_for(reply))
+
+    async def _object(self, expression: str, group: str) -> str | None:
+        reply = await self.send(
+            "Runtime.evaluate", {"expression": expression, "objectGroup": group}
+        )
+        return raise_for(reply).get("objectId")
+
+    async def _send(self, method: str, params: dict | None = None, **options) -> dict:
+        return await self.send(method, params, **options)
+
+    async def _input(self, method: str, params: dict) -> dict:
+        return await self.send(method, params)
 
     async def add_init_script(self, script: str, *, url_pattern: str | None = None) -> str:
         """Run source before page scripts on each subsequent new document."""
@@ -392,104 +448,69 @@ class AsyncPage:
         if identifier in self._init_script_ids:
             self._init_script_ids.remove(identifier)
 
-    async def call(
-        self, function: str, *args, timeout: float | None = None, user_gesture: bool = False
-    ) -> Any:
-        """Evaluate a JS function with JSON arguments and await its result."""
-        arguments = ",".join(json.dumps(arg, allow_nan=False) for arg in args)
-        return await self.evaluate(
-            f"({function})({arguments})", timeout=timeout, user_gesture=user_gesture
-        )
-
-    async def content(self) -> str:
-        return await self.evaluate("document.documentElement?.outerHTML ?? ''")
-
-    async def text(self, selector: str = "body") -> str | None:
-        return await self.evaluate(
-            f"document.querySelector({json.dumps(selector)})?.textContent ?? null"
-        )
-
-    async def wait_for(
-        self, selector: str, *, timeout: float | None = None, visible: bool = False
-    ) -> None:
-        expression = _script(
-            """(() => {
-          const e = document.querySelector(SELECTOR);
-          if (!e) return false;
-          if (!VISIBLE) return true;
-          const r = e.getBoundingClientRect(), s = getComputedStyle(e);
-          return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-        })()""",
-            SELECTOR=selector,
-            VISIBLE=visible,
-        )
-        async with compat.timeout(self.timeout if timeout is None else timeout):
-            while not await self.evaluate(expression):
-                await asyncio.sleep(0.05)
-
     async def click(
         self,
         selector: str,
         *,
+        button: str = "left",
+        count: int = 1,
         wait_navigation: bool = False,
         wait_until: str = "domcontentloaded",
         timeout: float | None = None,
         idle_time: float = 0.5,
         max_inflight: int = 0,
     ) -> None:
-        if wait_navigation:
-            async with self.expect_navigation(
-                wait_until=wait_until,
-                timeout=timeout,
-                idle_time=idle_time,
-                max_inflight=max_inflight,
-            ):
-                async with compat.timeout(self.timeout if timeout is None else timeout):
-                    await self.click(selector, timeout=timeout)
-            return
-        await self.wait_for(selector, visible=True, timeout=timeout)
-        point = await self.evaluate(
-            _script(
-                """(() => {
-          const e = document.querySelector(SELECTOR);
-          e.scrollIntoView({block:'center', inline:'center'});
-          const r = e.getBoundingClientRect();
-          return {x:r.left+r.width/2, y:r.top+r.height/2};
-        })()""",
-                SELECTOR=selector,
-            )
-        )
-        await self.send("Input.dispatchMouseEvent", {"type": "mouseMoved", **point})
-        for kind in ("mousePressed", "mouseReleased"):
-            await self.send(
-                "Input.dispatchMouseEvent",
-                {
-                    "type": kind,
-                    "button": "left",
-                    "clickCount": 1,
-                    **point,
-                },
-            )
+        """Click the first matching element with the mouse, once it is visible.
 
-    async def fill(self, selector: str, value: str) -> None:
-        await self.wait_for(selector, visible=True)
-        await self.evaluate(
-            _script(
-                """(() => {
-          const e = document.querySelector(SELECTOR);
-          if (!(e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement))
-            throw new Error('fill requires an input or textarea');
-          e.focus();
-          const proto = e instanceof HTMLTextAreaElement
-            ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-          Object.getOwnPropertyDescriptor(proto,'value').set.call(e, VALUE);
-          e.dispatchEvent(new Event('input', {bubbles:true}));
-          e.dispatchEvent(new Event('change', {bubbles:true}));
-        })()""",
-                SELECTOR=selector,
-                VALUE=value,
-            )
+        With `wait_navigation=True` it also waits for the page the click leads to.
+        """
+        if not wait_navigation:
+            await super().click(selector, button=button, count=count, timeout=timeout)
+            return
+        async with self.expect_navigation(
+            wait_until=wait_until, timeout=timeout, idle_time=idle_time, max_inflight=max_inflight
+        ):
+            async with compat.timeout(self.timeout if timeout is None else timeout):
+                await super().click(selector, button=button, count=count, timeout=timeout)
+
+    async def frame(
+        self,
+        selector: str | None = None,
+        *,
+        name: str | None = None,
+        url: str | None = None,
+        timeout: float | None = None,
+    ) -> "AsyncFrame":
+        """The document of an <iframe>: by a CSS selector for the iframe element, by the
+        frame's name, or by its address (a substring, or a pattern with * and ?).
+
+        It waits until such a frame exists. Frames from other sites work as well.
+        """
+        return await _find_frame(self, self, selector, name, url, timeout)
+
+    async def frames(self) -> list["AsyncFrame"]:
+        """Every frame of the page except the page itself, outer ones first."""
+        parents = await _frame_parents(self)
+        return [await _scope_of(self, frame, parents) for frame in parents]
+
+    async def _remote_session(self, frame_id: str) -> str | None:
+        """The session of a frame Chromium runs in a process of its own, or None."""
+        if frame_id in self._remote:
+            return self._remote[frame_id]
+        targets = await self._cdp.send("Target.getTargets")
+        if not any(
+            info["type"] == "iframe" and info["targetId"] == frame_id
+            for info in targets["targetInfos"]
+        ):
+            return None
+        attached = await self._cdp.send(
+            "Target.attachToTarget", {"targetId": frame_id, "flatten": True}
         )
+        session = attached["sessionId"]
+        self._remote[frame_id] = session
+        self._removers.append(self._cdp.on("Page.frameNavigated", self._remote_navigated, session))
+        await self._cdp.send("Page.enable", None, session)
+        return session
 
     async def screenshot(self, path: str | Path | None = None, *, full_page=False) -> bytes:
         params: dict = {"format": "png", "captureBeyondViewport": full_page}
@@ -558,3 +579,211 @@ class AsyncPage:
 
     async def __aexit__(self, *_):
         await self.close()
+
+
+class AsyncFrame(Actions):
+    """The document inside an <iframe>, with the page's methods for reading and input.
+
+    Its scripts run in a JavaScript world of their own: they see the frame's document, but
+    not the variables of the frame's scripts, and those scripts cannot see them.
+    """
+
+    def __init__(self, page: AsyncPage, frame_id: str, session: str, parent: "AsyncFrame | None"):
+        self.page = page
+        self.id = frame_id
+        self.parent = parent
+        self._session = session
+        self._world: tuple[int, int] | None = None  # (document generation, context id)
+
+    @property
+    def timeout(self) -> float:
+        return self.page.timeout
+
+    @property
+    def url(self) -> str:
+        return self.page._frames.get(self.id, {}).get("url", "")
+
+    @property
+    def name(self) -> str:
+        return self.page._frames.get(self.id, {}).get("name", "")
+
+    async def _send(self, method: str, params: dict | None = None, **options) -> dict:
+        self.page._check()
+        return await self.page._cdp.send(method, params, self._session, **options)
+
+    async def _input(self, method: str, params: dict) -> dict:
+        return await self.page.send(method, params)  # Input goes to the page as a whole.
+
+    async def _run(self, params: dict, timeout: float | None = None) -> dict:
+        """Runtime.evaluate in this frame's world, made anew after its document changed."""
+        for attempt in (1, 2):
+            generation = self.page._generations.get(self.id, 0)
+            if self._world is None or self._world[0] != generation:
+                world = await self._send(
+                    "Page.createIsolatedWorld", {"frameId": self.id, "worldName": "leanpage"}
+                )
+                self._world = (generation, world["executionContextId"])
+            try:
+                return await self._send(
+                    "Runtime.evaluate", params | {"contextId": self._world[1]}, timeout=timeout
+                )
+            except ProtocolError as exc:
+                if attempt == 2 or "context" not in str(exc).lower():
+                    raise
+                self._world = None  # Its document was replaced meanwhile.
+        raise AssertionError("unreachable")
+
+    async def evaluate(
+        self, expression: str, *, timeout: float | None = None, user_gesture: bool = False
+    ) -> Any:
+        """Run JavaScript in the frame's document and return its value."""
+        params = {
+            "expression": expression,
+            "awaitPromise": True,
+            "returnByValue": True,
+            "userGesture": user_gesture,
+        }
+        return value_of(raise_for(await self._run(params, timeout)))
+
+    async def _object(self, expression: str, group: str) -> str | None:
+        reply = await self._run({"expression": expression, "objectGroup": group})
+        return raise_for(reply).get("objectId")
+
+    async def _offset(self) -> tuple[float, float]:
+        if self._session == self.page.session_id:
+            return 0.0, 0.0  # In the page's process, positions are already the page's.
+        if self.parent is not None and self.parent._session == self._session:
+            return await self.parent._offset()
+        # The top of an out-of-process frame: where its <iframe> shows it in the parent.
+        outer: Actions = self.parent or self.page
+        owner = await outer._send("DOM.getFrameOwner", {"frameId": self.id})
+        model = await outer._send("DOM.getBoxModel", {"backendNodeId": owner["backendNodeId"]})
+        left, top = await outer._offset()
+        return left + model["model"]["content"][0], top + model["model"]["content"][1]
+
+    async def _settled(self) -> None:
+        if self._session == self.page.session_id:
+            return  # The page's own process finds its elements itself.
+        # Chromium routes input to a frame in another process by a map of the screen that
+        # is redrawn with the next frames; right after a scroll it still shows the old one.
+        both = "new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+        await asyncio.gather(self.page.evaluate(both), self.evaluate(both))
+
+    async def frame(
+        self,
+        selector: str | None = None,
+        *,
+        name: str | None = None,
+        url: str | None = None,
+        timeout: float | None = None,
+    ) -> "AsyncFrame":
+        """A frame inside this one; see `AsyncPage.frame`."""
+        return await _find_frame(self.page, self, selector, name, url, timeout)
+
+    def __repr__(self) -> str:
+        return f"<AsyncFrame {self.name or self.id} {self.url}>"
+
+
+async def _frame_parents(page: AsyncPage) -> dict[str, str | None]:
+    """Every frame of the page but its own, outer ones first: id -> id of its parent."""
+    parents: dict[str, str | None] = {}
+
+    def walk(node: dict) -> None:
+        for child in node.get("childFrames", ()):
+            frame = child["frame"]
+            parents[frame["id"]] = frame.get("parentId")
+            page._frames.setdefault(frame["id"], frame)
+            walk(child)
+
+    walk((await page.send("Page.getFrameTree"))["frameTree"])
+    # Frames from other sites in processes of their own, and the frames inside those.
+    targets = (await page._cdp.send("Target.getTargets"))["targetInfos"]
+    known = {page._frame_id, *parents}
+    added = True
+    while added:
+        added = False
+        for info in targets:
+            frame_id = info["targetId"]
+            if info["type"] != "iframe" or frame_id in known:
+                continue
+            parent = info.get("parentFrameId")
+            if parent in known:
+                parents[frame_id] = parent
+                known.add(frame_id)
+                added = True
+                page._frames.setdefault(frame_id, {"id": frame_id, "url": info.get("url", "")})
+                session = await page._remote_session(frame_id)
+                if session:
+                    tree = await page._cdp.send("Page.getFrameTree", None, session)
+                    walk(tree["frameTree"])
+                    known.update(parents)
+    return parents
+
+
+async def _scope_of(page: AsyncPage, frame_id: str, parents: dict) -> AsyncFrame:
+    parent_id = parents.get(frame_id)
+    parent = None
+    if parent_id and parent_id != page._frame_id and parent_id in parents:
+        parent = await _scope_of(page, parent_id, parents)
+    session = await page._remote_session(frame_id)
+    if session is None:
+        session = parent._session if parent else page.session_id
+    return AsyncFrame(page, frame_id, session, parent)
+
+
+async def _find_frame(page, scope, selector, name, url, timeout) -> AsyncFrame:
+    if sum(item is not None for item in (selector, name, url)) != 1:
+        raise ValueError("Give exactly one of selector, name or url")
+    async with compat.timeout(page.timeout if timeout is None else timeout):
+        while True:
+            if selector is not None:
+                found = await _frame_by_selector(page, scope, selector)
+                if found:
+                    return found
+            else:
+                parents = await _frame_parents(page)
+                for frame_id in parents:
+                    frame = page._frames.get(frame_id, {})
+                    address = frame.get("url", "")
+                    if name is not None and frame.get("name") != name:
+                        continue
+                    if (
+                        url is not None
+                        and url not in address
+                        and not fnmatch.fnmatchcase(address, url)
+                    ):
+                        continue
+                    candidate = await _scope_of(page, frame_id, parents)
+                    if isinstance(scope, AsyncFrame) and not _inside(candidate, scope):
+                        continue
+                    return candidate
+            await asyncio.sleep(0.05)
+
+
+def _inside(frame: AsyncFrame, outer: AsyncFrame) -> bool:
+    while frame.parent is not None:
+        if frame.parent.id == outer.id:
+            return True
+        frame = frame.parent
+    return False
+
+
+async def _frame_by_selector(page, scope, selector: str) -> AsyncFrame | None:
+    """The frame shown by the element `selector` in `scope`, once it has one."""
+    group = f"leanpage-frame-{id(scope)}"
+    try:
+        element = await scope._object(f"document.querySelector({json.dumps(selector)})", group)
+        if element is None:
+            return None
+        node = (await scope._send("DOM.describeNode", {"objectId": element}))["node"]
+    finally:
+        await scope._release(group)
+    if node.get("nodeName") not in {"IFRAME", "FRAME"}:
+        raise LeanpageError(f"{selector!r} is a <{node.get('localName')}>, not an <iframe>")
+    frame_id = node.get("frameId")
+    if not frame_id:
+        return None  # Not attached yet.
+    session = await page._remote_session(frame_id)
+    if session is None:
+        session = scope._session if isinstance(scope, AsyncFrame) else page.session_id
+    return AsyncFrame(page, frame_id, session, scope if isinstance(scope, AsyncFrame) else None)

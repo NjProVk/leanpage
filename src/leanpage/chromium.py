@@ -95,6 +95,10 @@ def find_browser(executable: str | Path | None = None) -> str:
         if found:
             return found
         raise BrowserNotFoundError("Configured Chromium executable does not exist")
+    from .install import installed
+
+    for _version, executable in installed():  # `leanpage install` put it there: use it.
+        return str(executable)
     candidates: list[Path] = []
     if sys.platform == "win32":
         # MCP clients start servers with a short environment that has no PROGRAMFILES, so the
@@ -134,8 +138,8 @@ def find_browser(executable: str | Path | None = None) -> str:
         if found := shutil.which(name):
             return _unwrapped(found)
     raise BrowserNotFoundError(
-        "Install Chrome/Chromium/Edge or set executable=... / LEANPAGE_EXECUTABLE. "
-        "HTTP mode works without a browser."
+        "No Chrome, Chromium or Edge found. `leanpage install` downloads Chrome; or set "
+        "executable=... / LEANPAGE_EXECUTABLE. HTTP mode works without a browser."
     )
 
 

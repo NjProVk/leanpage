@@ -79,6 +79,9 @@ with Browser(headless=True) as browser:
 - `fill` sets inputs and textareas and dispatches `input` and `change`.
 - `add_init_script(source, url_pattern=None)` runs code before the page's own scripts on later
   navigations, on a page or on the whole browser.
+- Typing, keys, selects, checkboxes, file uploads, hovering, dialogs and frames (also from
+  other sites, in processes of their own): see [pages.md](pages.md). Pages from
+  `session.open()` have the same methods.
 
 Images, media and fonts are blocked by default. For faithful screenshots pass
 `block_resources=()`.
@@ -130,7 +133,8 @@ frames and workers. `privacy="extended"` also covers Canvas, Audio and WebGL rea
 `leanpage fingerprint --seed demo` prints what a seed generates.
 
 Be clear about what this is. Some settings are native overrides, others are scripts that run
-before the page's, and scripts can be detected. The platform and browser version stay those of
+before the page's. The functions those scripts replace answer `toString()` and `name` like
+the originals, which defeats the usual checks; a determined script can still tell. The platform and browser version stay those of
 the installed Chromium. IP reputation, TLS and behaviour are outside its reach. It makes a
 browser consistent; it does not make it invisible.
 

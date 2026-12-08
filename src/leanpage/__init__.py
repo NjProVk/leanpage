@@ -13,7 +13,7 @@ installed with `pip install "leanpage[full]"`.
 
 from importlib import import_module
 
-__version__ = "0.2.1"
+__version__ = "0.3.0"
 
 _EXPORTS = {
     # Sessions: one call, one page.
@@ -33,9 +33,11 @@ _EXPORTS = {
     "AsyncBrowser": ".browser",
     "AsyncBrowserPool": ".pool",
     "AsyncPage": ".page",
+    "AsyncFrame": ".page",
     "Browser": ".sync",
     "BrowserPool": ".sync",
-    "Page": ".sync",
+    "Page": ".syncpage",
+    "Frame": ".syncpage",
     "Document": ".document",
     "Download": ".downloads",
     "Fingerprint": ".fingerprint",

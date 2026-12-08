@@ -5,6 +5,35 @@ leanpage <command> [options]
 python -m leanpage <command> [options]      # the same, without the script on PATH
 ```
 
+## `leanpage install`
+
+Downloads Chrome for this machine: Google's "Chrome for Testing" builds, the regular Chrome
+packaged for automation, for Linux x64, Windows and macOS. Linux on ARM has none; install
+Chromium from the system's packages there.
+
+```bash
+leanpage install                  # current stable Chrome
+leanpage install 129              # the newest build of version 129
+leanpage install 158.0.8127.107   # exactly this one
+leanpage install beta             # or dev, canary
+leanpage install --with-deps      # Linux: also the system libraries it needs (see below)
+leanpage install --list           # what is installed
+leanpage install --force          # download again
+```
+
+Browsers go to `~/.cache/leanpage/browsers` on Linux, `%LOCALAPPDATA%\leanpage\browsers` on
+Windows and `~/Library/Caches/leanpage/browsers` on macOS; `LEANPAGE_BROWSERS_PATH` chooses
+another folder. Sessions use the newest browser there before any browser of the system;
+`LEANPAGE_EXECUTABLE` or `executable=` still win over both. Delete a version's folder to
+remove it.
+
+Run it as the user who runs your sessions: the browser goes to that user's folder. With
+`--with-deps`, when Chrome lacks system libraries, it prints the `sudo apt-get satisfy ...`
+command that installs them (Debian and Ubuntu), or runs it when it already runs as root.
+
+Chrome for Testing names itself only "Chromium" to pages; sessions report Chrome's own
+brand list for the same version, as for headless Chrome.
+
 ## `leanpage doctor`
 
 Checks that this machine can render pages: finds the browser, starts it the way a session

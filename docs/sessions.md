@@ -55,6 +55,11 @@ Session(
     rate_limit=None,
     viewport=None,
     base_url=None,
+    privacy=False,
+    fingerprint=None,
+    seed=None,
+    timezone=None,
+    locale=None,
 )
 ```
 
@@ -75,6 +80,11 @@ Session(
 | `rate_limit` | Page loads per second and host, or a shared `RateLimit`. See [reliability.md](reliability.md). |
 | `viewport` | `(width, height)` of the page in CSS pixels. Default: what a 1366 by 768 window on a 1920 by 1080 screen leaves for the page, a little less than the window. |
 | `base_url` | Prefix for addresses without a scheme. With `base_url="https://api.example.com/v1"`, `get("items")` and `get("/items")` load `https://api.example.com/v1/items`. |
+| `privacy` | `True`: pages report one consistent generated profile instead of the server's own traits: a graphics card for WebGL instead of the software renderer servers have, a memory size, a CPU count, a timezone and a language, with `Accept-Language` to match. `"extended"` adds Canvas, Audio and WebGL readback noise. See [Privacy](#privacy). |
+| `fingerprint` | Your own `leanpage.Fingerprint` instead of a generated profile. |
+| `seed` | Makes the generated profile reproducible. |
+| `timezone` | The timezone pages report, such as `"Europe/Berlin"`. `"auto"`: the timezone of the address the proxy sends from. See [Privacy](#privacy). |
+| `locale` | The language pages report and ask for, such as `"de-DE"`. |
 | `impersonate` | Accepted and ignored, so that `curl_cffi` code runs unchanged. This is a real Chromium. |
 
 ## Requests
@@ -158,6 +168,7 @@ if not response.complete:
 | `history` | The redirects that led here, oldest first. Each is a `Response` with `status_code`, `url` and `headers` (`location` among them) and no body. Empty when nothing was redirected. |
 | `encoding` | The encoding of `content`: UTF-8 for rendered pages; the server's, for raw ones. |
 | `content_type` | The media type without parameters, in lower case: `"text/html"`. |
+| `title` | The page's `<title>`, as a browser tab shows it, or `None`: for JSON, in status mode, and for pages without one. |
 | `is_success`, `is_redirect`, `is_error` | Status 2xx; a 3xx with a `location`; 4xx or 5xx. |
 | `json(**options)` | `text` parsed as JSON; options go to `json.loads`. |
 | `raise_for_status()` | Raises `HTTPError` for a status of 400 or more; returns the response otherwise. |
@@ -165,6 +176,45 @@ if not response.complete:
 
 A rendered response without a document, such as a 204 or a file download, has an empty `text`.
 Downloads are never saved; raw mode returns their bytes.
+
+## Pages you work with
+
+`session.open(url)` returns a live page in the session's browser, to click, type, fill,
+choose, upload and read, also inside frames. See [pages.md](pages.md).
+
+## Privacy
+
+Every session's pages already avoid the obvious marks of a headless server browser: no
+`HeadlessChrome` in the User-Agent or its brands, `navigator.webdriver` false, a 1920 by 1080
+screen behind a 1366 by 768 window, and a camera, microphone and speakers that a page can
+count but not use, as on a desktop before it allows them.
+
+What stays the server's own, unless you say otherwise:
+
+| Trait | Without options | With options |
+| --- | --- | --- |
+| WebGL graphics card | the software renderer (`SwiftShader`), a strong sign of a server | `privacy=True`: a common Intel card |
+| Timezone | the server's, often UTC | `timezone="Europe/Berlin"`, or `"auto"` |
+| Language | `en-US` | `locale="de-DE"` |
+| CPU count, memory | the server's | `privacy=True`: from the profile |
+
+```python
+Session(privacy=True)                                  # a generated profile
+Session(privacy=True, seed=42)                         # the same profile every time
+Session(timezone="auto", locale="de-DE", proxy=pool)   # each proxy's own timezone
+Session(fingerprint=Fingerprint(locale="fr-FR", timezone="Europe/Paris"))
+```
+
+`timezone="auto"` asks, once per proxy and through that proxy, a service that tells an
+address its timezone: ipinfo.io, then get.geojs.io, then ip-api.com, until one answers.
+`LEANPAGE_GEO_URL` puts a service of your own first; it must answer JSON with a `timezone`
+field. If none answers, pages keep the browser's timezone and a warning is logged.
+
+Timezone, language, CPU count and screen are native Chromium settings. The graphics card
+and the memory size come from a script that runs before the page's own; the functions it
+replaces answer `toString()` and `name` like the ones they replace, which defeats the usual
+checks but not a determined one. A worker script sees the server's own values. None of this
+changes the IP address, the TLS handshake or how the pages are used.
 
 ## Cookies
 

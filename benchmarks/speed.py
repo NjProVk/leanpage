@@ -102,6 +102,28 @@ async def main(url: str | None, rounds: int, marker: str | None) -> None:
 
         if origin is None:
             return  # A hundred loads at once are for our own loopback page, not for a site.
+
+        # A live page: opened once, then worked with real input, as a person would.
+        form = origin.url("/form")
+        opened, typed, clicked, read = [], [], [], []
+        for _ in range(rounds):
+            started = time.perf_counter()
+            async with await session.open(form) as page:
+                opened.append(time.perf_counter() - started)
+                started = time.perf_counter()
+                await page.type("#name", "leanpage")
+                typed.append(time.perf_counter() - started)
+                started = time.perf_counter()
+                await page.click("#go")
+                clicked.append(time.perf_counter() - started)
+                started = time.perf_counter()
+                await page.text("#out")
+                read.append(time.perf_counter() - started)
+        print()
+        row("open(): new tab + page loaded", opened, "a form with two iframes")
+        row('type("#name", 8 characters)', typed, "16 key events")
+        row('click("#go")', clicked, "wait, scroll, mouse down and up")
+        row('text("#out")', read, "one evaluation")
         # Throughput: one session per tab. A single session would be held back by Chromium's
         # limit of six connections per host, which says nothing about the engine.
         tabs = leanpage.stats()[0]["max_pages"]

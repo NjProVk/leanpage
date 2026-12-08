@@ -232,6 +232,55 @@ document.body.insertAdjacentHTML('beforeend', '<div id="late">late</div>'); }, 4
             page = b"""<html><body><p id="early">early</p>
 <script async src="/hang.js"></script></body></html>"""
             return _response(200, page, [html])
+        if path == "/form":  # Every kind of input, a dialog, and frames from two sites.
+            page = f"""<!doctype html><html><head><title> Form &amp;
+  Co </title></head><body style="margin:0">
+<input id="name"><textarea id="bio"></textarea>
+<select id="one"><option value="a">Alpha</option><option value="b">Beta</option></select>
+<select id="many" multiple><option value="x">X</option><option value="y">Y</option>
+<option value="z">Zed</option></select>
+<input type="checkbox" id="agree">
+<label id="styled"><input type="checkbox" id="hidden" style="display:none">styled</label>
+<input type="radio" name="r" id="r1" checked><input type="radio" name="r" id="r2">
+<input type="file" id="file" multiple>
+<button id="go" onclick="out.textContent = 'clicked ' + event.button"
+        ondblclick="out.textContent = 'double'">Go</button>
+<button id="ask" onclick="out.textContent = 'confirm:' + confirm('Sure?')">Ask</button>
+<div id="hover" style="width:120px;height:30px"
+     onmouseover="this.textContent = 'hovered'">hover me</div>
+<div id="out"></div><div id="keys"></div>
+<script>
+const out = document.querySelector('#out'), keys = [];
+document.querySelector('#name').addEventListener('keydown', e => {{
+  keys.push(e.key); document.querySelector('#keys').textContent = keys.join(',');
+  if (e.key === 'Enter') out.textContent = 'enter:' + e.target.value;
+}});
+document.querySelector('#file').addEventListener('change', e => {{
+  out.textContent = [...e.target.files].map(f => f.name + ':' + f.size).join(',');
+}});
+</script>
+<div style="height:1500px"></div>
+<button id="far" onclick="this.textContent = 'far clicked'">far</button>
+<iframe id="same" name="same" src="/inner?same" width="420" height="220"></iframe>
+<iframe id="other" name="other" src="{other}/inner?other" width="420" height="220"></iframe>
+</body></html>"""
+            return _response(200, page.encode(), [html])
+        if path == "/inner":
+            page = b"""<!doctype html><html><head><title>Inner</title></head>
+<body style="margin:0"><input id="field"><button id="press"
+  onclick="said.textContent = 'inner:' + field.value">Press</button><div id="said"></div>
+<script>window.secret = 42;</script>
+<iframe id="leaf" src="/leaf" width="200" height="80"></iframe></body></html>"""
+            return _response(200, page, [html])
+        if path == "/geo":  # Stands in for ipinfo.io: where the asking address is.
+            answer = {"ip": "203.0.113.7", "country": "JP", "timezone": "Asia/Tokyo"}
+            return _response(
+                200, json.dumps(answer).encode(), [("Content-Type", "application/json")]
+            )
+        if path == "/leaf":
+            page = b"""<html><body style="margin:0"><button id="deep"
+  onclick="this.textContent = 'deep clicked'">deep</button></body></html>"""
+            return _response(200, page, [html])
         return _response(404, b"<html><body>missing</body></html>", [html])
 
 

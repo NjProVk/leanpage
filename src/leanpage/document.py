@@ -1,9 +1,10 @@
 import json
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from selectolax.lexbor import LexborHTMLParser, LexborNode
+if TYPE_CHECKING:
+    from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 
 @dataclass
@@ -17,14 +18,27 @@ class Document:
     mode: str = "http"
 
     @cached_property
-    def html(self) -> LexborHTMLParser:
+    def html(self) -> "LexborHTMLParser":
+        try:
+            from selectolax.lexbor import LexborHTMLParser
+        except ImportError as exc:
+            raise ImportError(
+                'CSS selectors need selectolax: pip install "leanpage[parse]"'
+            ) from exc
         return LexborHTMLParser(self.text)
 
-    def css(self, selector: str) -> list[LexborNode]:
+    def css(self, selector: str) -> "list[LexborNode]":
         return self.html.css(selector)
 
-    def css_first(self, selector: str) -> LexborNode | None:
+    def css_first(self, selector: str) -> "LexborNode | None":
         return self.html.css_first(selector)
+
+    @property
+    def title(self) -> str | None:
+        """The page's <title>, as a browser tab shows it; None when there is none."""
+        from .response import title_of
+
+        return title_of(self.text, self.headers.get("content-type", "").split(";")[0].lower())
 
     def json(self) -> Any:
         return json.loads(self.text)
