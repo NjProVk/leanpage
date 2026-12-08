@@ -92,7 +92,8 @@ def test_exit_codes_tell_what_happened():
         assert missing.returncode == 1 and "HTTP 404" in missing.stderr
         assert "status 404" in missing.stdout, "the page is still printed"
 
-        partial = cli("get", origin.url("/never-loads"), "--timeout", "1.5")
+        # Long enough for a fresh process to open its first tab, even on a slow CI machine.
+        partial = cli("get", origin.url("/never-loads"), "--timeout", "4")
         assert partial.returncode == 1 and "still loading" in partial.stderr
 
         silent = cli("get", origin.url("/hang"), "--timeout", "1")

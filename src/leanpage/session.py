@@ -457,10 +457,17 @@ class AsyncSession:
             started = time.perf_counter()
             complete = True
             try:
-                async with asyncio.timeout(plan.timeout):
+                async with asyncio.timeout(plan.timeout) as budget:
                     tab = await engine.checkout(context, lambda: Tab(cdp, context, proxy, self))
                     self._tabs.add(tab)
-                    await tab.prepare(plan, await engine.identity())
+                    # Reading the browser's own User-Agent is part of its start, which no
+                    # timeout counts. It runs while the first tab opens; waiting for the
+                    # rest of it does not use up this request's budget.
+                    clock = asyncio.get_running_loop().time
+                    before = clock()
+                    identity = await engine.identity()
+                    budget.reschedule(budget.when() + (clock() - before))
+                    await tab.prepare(plan, identity)
                     await tab.navigate()
                     await tab.wait()
             except TimeoutError:
