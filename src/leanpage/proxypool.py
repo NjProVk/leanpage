@@ -1,8 +1,11 @@
 """A list of proxies that takes care of itself: rotation, failure counting, time-outs."""
 
+import itertools
 import random
+import re
 import threading
 import time
+import weakref
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,29 +13,100 @@ from pathlib import Path
 from .errors import ProxyError
 from .proxy import Proxy
 
+# The newest response time counts for this share of the moving average: about the last ten
+# answers decide it, so a proxy that became slow shows it after a few requests.
+_SMOOTHING = 0.2
+# user:password@ inside an address, wherever an error message quotes one.
+_CREDENTIALS = re.compile(r"(?<=//)([^/\s:@]*):[^/\s@]*@")
+_LONGEST_ERROR = 300
+
+
+def hide_passwords(text: str, proxies: Iterable[Proxy] = ()) -> str:
+    """`text` without the passwords of `proxies` and without any `user:password@` in it."""
+    for proxy in proxies:
+        if proxy.password:
+            text = text.replace(proxy.password, "***")
+    return _CREDENTIALS.sub(r"\1:***@", text)
+
 
 @dataclass(frozen=True)
 class ProxyStats:
-    """One proxy's record. `proxy` is `user@host:port`; the password is never included."""
+    """One proxy's record. `proxy` is `user@host:port`; the password is never included.
+
+    succeeded               accepted answers
+    failed                  failures: errors, time-outs, and 403, 407 and 429 answers
+    resting                 seconds until it is used again; 0 when available
+    average_seconds         mean duration of its successful page loads
+    requests                outcomes recorded, successes and failures
+    failures_in_a_row       failures since its last success
+    resting_until           Unix time at which its rest ends; None when available
+    moving_average_seconds  its response time, a moving average that follows recent answers
+    status_403, status_429, status_5xx
+                            answers with these status codes
+    last_error              the last failure: "ProxyError: ...", "HTTP 429", ...; None so far
+    """
 
     proxy: str
     succeeded: int
     failed: int
-    resting: float  # Seconds until it is used again; 0 when available.
-    average_seconds: float  # Mean duration of its successful page loads.
+    resting: float
+    average_seconds: float
+    # Later additions have defaults, so code that builds a record by position still works.
+    requests: int = 0
+    failures_in_a_row: int = 0
+    resting_until: float | None = None
+    moving_average_seconds: float = 0.0
+    status_403: int = 0
+    status_429: int = 0
+    status_5xx: int = 0
+    last_error: str | None = None
 
 
 class _State:
-    __slots__ = ("failed", "proxy", "rests", "resting_until", "seconds", "streak", "succeeded")
+    __slots__ = (
+        "failed",
+        "in_a_row",
+        "last_error",
+        "moving",
+        "proxy",
+        "requests",
+        "rests",
+        "resting_until",
+        "seconds",
+        "status_403",
+        "status_429",
+        "status_5xx",
+        "streak",
+        "succeeded",
+    )
 
     def __init__(self, proxy: Proxy):
         self.proxy = proxy
+        self.requests = 0
         self.succeeded = 0
         self.failed = 0
         self.seconds = 0.0
-        self.streak = 0  # Failures in a row.
+        self.moving: float | None = None
+        self.streak = 0  # Failures towards the next rest.
+        self.in_a_row = 0  # Failures since the last success; a rest does not clear it.
         self.rests = 0  # Rests in a row; a success clears it.
         self.resting_until = 0.0
+        self.status_403 = self.status_429 = self.status_5xx = 0
+        self.last_error: str | None = None
+
+
+# Every pool that still exists, for `leanpage.metrics`. Weak: a registry must not keep a
+# pool, or the proxies of finished sessions, alive.
+_live: "weakref.WeakSet[ProxyPool]" = weakref.WeakSet()
+_live_lock = threading.Lock()
+_numbers = itertools.count(1)
+
+
+def live_pools() -> list["ProxyPool"]:
+    """Every `ProxyPool` that still exists, oldest first."""
+    with _live_lock:
+        pools = list(_live)
+    return sorted(pools, key=lambda pool: pool.number)
 
 
 class ProxyPool:
@@ -55,6 +129,7 @@ class ProxyPool:
     strategy      "round_robin" (default) or "random"
     max_failures  failures in a row before a proxy rests
     cooldown      length of the first rest, in seconds
+    name          how `leanpage.metrics` labels this pool; default "pool1", "pool2", ...
     """
 
     def __init__(
@@ -64,6 +139,7 @@ class ProxyPool:
         strategy: str = "round_robin",
         max_failures: int = 3,
         cooldown: float = 60.0,
+        name: str | None = None,
     ):
         if strategy not in {"round_robin", "random"}:
             raise ValueError('strategy must be "round_robin" or "random"')
@@ -72,12 +148,16 @@ class ProxyPool:
         self.strategy = strategy
         self.max_failures = max_failures
         self.cooldown = cooldown
+        self.number = next(_numbers)
+        self.name = name or f"pool{self.number}"
         self._states: list[_State] = []
         self._cursor = 0
         self._lock = threading.Lock()
         self._clock = time.monotonic
         for proxy in proxies:
             self.add(proxy)
+        with _live_lock:
+            _live.add(self)
 
     @classmethod
     def from_file(cls, path: str | Path, **options) -> "ProxyPool":
@@ -117,6 +197,7 @@ class ProxyPool:
 
     def stats(self) -> list[ProxyStats]:
         now = self._clock()
+        wall = time.time()
         with self._lock:
             return [
                 ProxyStats(
@@ -125,9 +206,61 @@ class ProxyPool:
                     state.failed,
                     max(0.0, state.resting_until - now),
                     state.seconds / state.succeeded if state.succeeded else 0.0,
+                    requests=state.requests,
+                    failures_in_a_row=state.in_a_row,
+                    resting_until=(
+                        wall + state.resting_until - now if state.resting_until > now else None
+                    ),
+                    moving_average_seconds=state.moving or 0.0,
+                    status_403=state.status_403,
+                    status_429=state.status_429,
+                    status_5xx=state.status_5xx,
+                    last_error=state.last_error,
                 )
                 for state in self._states
             ]
+
+    def report(self) -> str:
+        """The pool as a plain-text table, one proxy per row, for logs and terminals."""
+        entries = self.stats()
+        ready = sum(entry.resting_until is None for entry in entries)
+        summary = (
+            f"{self.name}: {len(entries)} proxies, {ready} available; {self.strategy}, "
+            f"rest after {self.max_failures} failures in a row, cooldown {self.cooldown:g} s"
+        )
+        header = ("proxy", "requests", "ok", "failed", "in a row", "403", "429", "5xx")
+        header += ("avg s", "state", "last error")
+        rows = [header]
+        for entry in entries:
+            error = entry.last_error or "-"
+            if len(error) > 60:
+                error = error[:57] + "..."
+            rows.append(
+                (
+                    entry.proxy,
+                    str(entry.requests),
+                    str(entry.succeeded),
+                    str(entry.failed),
+                    str(entry.failures_in_a_row),
+                    str(entry.status_403),
+                    str(entry.status_429),
+                    str(entry.status_5xx),
+                    f"{entry.moving_average_seconds:.3f}" if entry.moving_average_seconds else "-",
+                    f"resting {entry.resting:.0f} s" if entry.resting_until else "ready",
+                    error,
+                )
+            )
+        widths = [max(len(row[column]) for row in rows) for column in range(len(header))]
+        # Names and words read from the left, numbers from the right.
+        lefts = {0, 9, 10}
+        lines = [summary]
+        for row in rows:
+            cells = [
+                cell.ljust(width) if column in lefts else cell.rjust(width)
+                for column, (cell, width) in enumerate(zip(row, widths, strict=True))
+            ]
+            lines.append("  ".join(cells).rstrip())
+        return "\n".join(lines)
 
     def _pick(self, tried: Iterable[Proxy] = ()) -> Proxy:
         tried = set(tried)
@@ -149,17 +282,54 @@ class ProxyPool:
             self._cursor = (self._states.index(chosen) + 1) % count
             return chosen.proxy
 
-    def _report(self, proxy: Proxy, succeeded: bool, seconds: float = 0.0) -> None:
+    def _report(
+        self,
+        proxy: Proxy,
+        succeeded: bool,
+        seconds: float = 0.0,
+        status: int | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        """Record one page load through `proxy`.
+
+        seconds  how long the answer took; 0 when none came
+        status   the HTTP status of the answer, when one came
+        error    the exception, when none came
+        """
+        if succeeded:
+            problem = None
+        elif error is not None:
+            message = " ".join(str(error).split())
+            problem = hide_passwords(f"{type(error).__name__}: {message}", (proxy,))
+            problem = problem[:_LONGEST_ERROR]
+        elif status is not None:
+            problem = f"HTTP {status}"
+        else:
+            problem = "failed"
         with self._lock:
             state = next((state for state in self._states if state.proxy == proxy), None)
             if state is None:
                 return  # Removed while a request was using it.
+            state.requests += 1
+            if seconds > 0:
+                if state.moving is None:
+                    state.moving = seconds
+                else:
+                    state.moving += _SMOOTHING * (seconds - state.moving)
+            if status == 403:
+                state.status_403 += 1
+            elif status == 429:
+                state.status_429 += 1
+            elif status is not None and 500 <= status < 600:
+                state.status_5xx += 1
             if succeeded:
                 state.succeeded += 1
                 state.seconds += seconds
-                state.streak = state.rests = 0
+                state.streak = state.rests = state.in_a_row = 0
                 return
             state.failed += 1
+            state.in_a_row += 1
+            state.last_error = problem
             state.streak += 1
             if state.streak >= (1 if state.rests else self.max_failures):
                 state.rests += 1

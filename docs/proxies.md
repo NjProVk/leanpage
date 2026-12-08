@@ -62,8 +62,11 @@ the default settings.
   and never goes direct.
 
 ```python
-ProxyPool(proxies, strategy="round_robin", max_failures=3, cooldown=60.0)
+ProxyPool(proxies, strategy="round_robin", max_failures=3, cooldown=60.0, name=None)
 ```
+
+`name` labels the pool in its [report](#statistics-per-proxy) and in
+[metrics](serve.md#metrics); by default pools are called `pool1`, `pool2`, ...
 
 ### What counts as a failure
 
@@ -113,3 +116,52 @@ learned: a proxy that one session found dead is skipped by the others.
 pool = ProxyPool.from_file("proxies.txt")
 sessions = [AsyncSession(proxy=pool, retry=2) for _ in range(10)]
 ```
+
+## Statistics per proxy
+
+A pool keeps a record of every proxy from the moment it was added: how often it answered,
+how often it failed, how fast it was, and what went wrong last. `pool.report()` prints it as a
+table:
+
+```python
+print(pool.report())
+```
+
+```
+residential: 3 proxies, 2 available; round_robin, rest after 3 failures in a row, cooldown 60 s
+proxy                      requests  ok  failed  in a row  403  429  5xx  avg s  state         last error
+anna@gw.example.net:8080         41  40       1         1    0    1    0  0.660  ready         HTTP 429
+boris@gw.example.net:8080         1   1       0         0    0    0    1  1.200  ready         -
+10.0.0.7:3128                     3   0       3         3    0    0    0      -  resting 60 s  ProxyError: net::ERR_PROXY_CONNECTION_FAILED at http://ex...
+```
+
+`avg s` is the moving average of the response time. A long last error is shortened in the
+table; `stats()` has it whole.
+
+`pool.stats()` returns the same as one `ProxyStats` per proxy, in the order they were added:
+
+```python
+for entry in pool.stats():
+    if entry.failures_in_a_row >= 3 or entry.status_429 > entry.succeeded:
+        print(entry.proxy, entry.last_error)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `proxy` | `user@host:port`, without the password. |
+| `requests` | Outcomes recorded: `succeeded` plus `failed`. |
+| `succeeded` | Answers that were accepted, 5xx included. |
+| `failed` | Failures as listed in [What counts as a failure](#what-counts-as-a-failure). |
+| `failures_in_a_row` | Failures since the last success. Unlike the count that decides a rest, a rest does not clear it. |
+| `resting` | Seconds until the proxy is used again; 0 when it is available. |
+| `resting_until` | Unix time at which the rest ends, or `None` when it is available. |
+| `average_seconds` | Mean duration of its successful page loads, since it was added. |
+| `moving_average_seconds` | Response time of its recent answers: each new answer counts for a fifth, so a proxy that became slow shows it after a few requests. Failures without an answer do not count. |
+| `status_403`, `status_429`, `status_5xx` | Answers with these status codes. 403 and 429 are failures; 5xx answers are counted but are not failures. |
+| `last_error` | The last failure, such as `"ProxyError: ..."`, `"RequestTimeout: ..."` or `"HTTP 429"`; `None` until there is one. A success does not clear it. |
+
+Records are kept in memory for the life of the pool. `remove()` drops a proxy's record with it.
+
+Every pool that exists in the process is also exported as Prometheus metrics, labelled by the
+pool's `name` and the proxy's `user@host:port`: see [serve.md](serve.md#metrics). Passwords
+are never part of a report, a record, a metric or `last_error`.
