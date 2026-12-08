@@ -55,6 +55,8 @@ def _parser() -> argparse.ArgumentParser:
                      help="run JavaScript in the page; print its JSON result instead of HTML")  # fmt: skip
     get.add_argument("--selector", metavar="CSS",
                      help='print the text of matching elements as JSON (needs "leanpage[parse]")')  # fmt: skip
+    get.add_argument("--extract", metavar="SPEC",
+                     help="an extraction spec, as JSON or a .json file; print what it found")  # fmt: skip
     get.add_argument("--capture", action="append", metavar="PATTERN",
                      help="print the page's own responses whose URL matches (* wildcards) as "
                           "JSON instead of the HTML; repeatable")  # fmt: skip
@@ -76,6 +78,8 @@ def _parser() -> argparse.ArgumentParser:
     fetch.add_argument("--capture", action="append", metavar="PATTERN",
                        help="add the page's own responses matching this to each line")  # fmt: skip
     fetch.add_argument("--text", action="store_true", help="add the page's HTML to each line")
+    fetch.add_argument("--extract", metavar="SPEC",
+                       help="an extraction spec, as JSON or a .json file: adds `data`")  # fmt: skip
 
     serve = commands.add_parser("serve", help="answer an HTTP API: POST /fetch, /batch, /metrics")
     serve.add_argument("--host", default="127.0.0.1", help="address to listen on (127.0.0.1)")
@@ -177,6 +181,8 @@ def _get(args) -> int:
     request: dict = {"wait_for": args.wait_for, "evaluate": args.evaluate, "pdf": bool(args.pdf)}
     if args.capture:
         request["capture"] = args.capture
+    if args.extract:
+        request["extract"] = _spec(args.extract)
     if args.no_redirects:
         request["allow_redirects"] = False
     if args.cookie:
@@ -198,6 +204,8 @@ def _get(args) -> int:
         args.pdf.write_bytes(response.pdf or b"")
     if args.mode == "status":
         content = str(response.status_code)  # There is no body: the code is the result.
+    elif args.extract:
+        content = json.dumps(response.data, ensure_ascii=False, indent=2)
     elif args.capture:
         content = json.dumps(response.captured, ensure_ascii=False, indent=2)
     elif args.evaluate is not None:
@@ -220,6 +228,17 @@ def _get(args) -> int:
         notes.append("page still loading at timeout")
     print("leanpage: " + "; ".join(notes), file=sys.stderr)
     return EXIT_OK if response.ok and response.complete else EXIT_BAD_ANSWER
+
+
+def _spec(given: str):
+    """An extraction spec from the command line: JSON, or the path of a JSON file."""
+    text = given
+    if not given.lstrip().startswith("{") and Path(given).is_file():
+        text = Path(given).read_text(encoding="utf-8")
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"--extract must be JSON or a JSON file: {exc}") from None
 
 
 def _headers(items: list[str]) -> dict:
@@ -255,6 +274,8 @@ def _fetch(args) -> int:
         request["wait_for"] = args.wait_for
     if args.capture:
         request["capture"] = args.capture
+    if args.extract:
+        request["extract"] = _spec(args.extract)
     out = args.output.open("w", encoding="utf-8") if args.output else sys.stdout
     failed = done = 0
     try:
@@ -274,6 +295,8 @@ def _fetch(args) -> int:
                         "elapsed": round(outcome.elapsed, 3),
                         "complete": outcome.complete,
                     }
+                    if args.extract:
+                        line["data"] = outcome.data
                     if args.capture:
                         line["captured"] = outcome.captured
                     if args.text:

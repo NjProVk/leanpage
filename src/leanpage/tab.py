@@ -7,6 +7,7 @@ import functools
 import json
 import re
 from dataclasses import dataclass
+from typing import Any
 
 from . import compat
 from .engine import create
@@ -108,6 +109,7 @@ class Plan:
     screen: tuple[int, int] = SCREEN
     persona: Persona | None = None  # Timezone, language, CPU count, profile script.
     capture: tuple[str, ...] = ()  # URL patterns of the page's own requests to record.
+    extract: Any = None  # An extraction spec (see extract.py), checked already.
 
 
 class Tab:
@@ -591,12 +593,12 @@ class Tab:
         with contextlib.suppress(LeanpageError, TimeoutError):
             await self._send("Page.stopLoading", timeout=2)
 
-    async def evaluate(self):
+    async def evaluate(self, expression: str | None = None):
         """Run the caller's script in the page and return its JSON-serialisable value."""
         reply = await self._send(
             "Runtime.evaluate",
             {
-                "expression": self.plan.evaluate,
+                "expression": self.plan.evaluate if expression is None else expression,
                 "awaitPromise": True,
                 "returnByValue": True,
                 "userGesture": False,

@@ -40,6 +40,7 @@ from .errors import (
     ProxyError,
     RequestTimeout,
 )
+from .extract import compile_spec, extract_html
 from .fingerprint import Fingerprint
 from .keep import DevCache, keep_evidence, load_state, save_state
 from .persona import Persona, geo_services, zone_from
@@ -161,6 +162,14 @@ def _cookies(cookies) -> tuple[tuple[tuple[str, str], ...], tuple[dict, ...]]:
             record.pop("expires", None)  # A session cookie.
         records.append(record)
     return (), tuple(records)
+
+
+def _has_selectolax() -> bool:
+    try:
+        import selectolax  # noqa: F401
+    except ImportError:
+        return False
+    return True
 
 
 def _persona(privacy, fingerprint, seed, timezone, locale):
@@ -501,6 +510,9 @@ class AsyncSession:
         viewport = options.pop("viewport", None)
         evaluate = options.pop("evaluate", None)
         capture = _urls(options.pop("capture", None)) or ()
+        extract = options.pop("extract", None)
+        if extract is not None:
+            compile_spec(extract)  # A wrong spec fails here, before anything is sent.
         screenshot = options.pop("screenshot", False)
         pdf = bool(options.pop("pdf", False))
         if options:
@@ -527,6 +539,8 @@ class AsyncSession:
                 "capture": capture,
             }
             unusable = [name for name in _RENDER_ONLY if asked[name]]
+            if mode == "status" and extract is not None and not unusable:
+                raise ValueError("extract needs the page's HTML; status mode downloads none")
             if unusable:
                 verb = "needs" if len(unusable) == 1 else "need"
                 raise ValueError(
@@ -602,6 +616,7 @@ class AsyncSession:
             screen=self._screen,
             persona=self._persona,
             capture=capture,
+            extract=extract,
         )
 
     async def request(
@@ -754,6 +769,8 @@ class AsyncSession:
                 response = Response(
                     final, status, headers, text, elapsed, mode=plan.mode, body=body, reason=reason
                 )
+                if plan.extract is not None:
+                    response.data = extract_html(text, plan.extract, final)
             elif tab.bodyless:  # No document: a 204, a download, a redirect not followed.
                 response = Response(
                     final, status, headers, "", elapsed, complete, mode=plan.mode, reason=reason
@@ -766,6 +783,8 @@ class AsyncSession:
                     final, status, headers, text, elapsed, complete, mode=plan.mode, reason=reason
                 )
                 response.result = result
+                if plan.extract is not None:
+                    response.data = await tab.evaluate(compile_spec(plan.extract))
                 if plan.capture:
                     response.captured = await tab.captures_read()
                 if plan.screenshot:
@@ -844,6 +863,8 @@ class AsyncSession:
         parts = urlsplit(self._address(url))
         section = (parts.hostname or "", parts.path.lstrip("/").split("/", 1)[0])
         render_only = any(options.get(name) for name in _RENDER_ONLY)
+        if options.get("extract") is not None and not _has_selectolax():
+            render_only = True  # Without selectolax a spec can only run in the page.
         if method.upper() != "GET" or render_only or self._rendered_hosts.get(section):
             return await self._fetch(method, url, mode="fast", **options)
         raw = await self._fetch(method, url, mode="raw", **options)

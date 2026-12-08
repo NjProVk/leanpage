@@ -173,3 +173,31 @@ def test_dev_cache_asks_the_site_once(tmp_path):
         assert origin.paths().count("/spa") == 3, "an expired answer is asked for again"
 
     run(scenario)
+
+
+def test_extract_finds_the_same_data_rendered_or_raw():
+    pytest.importorskip("selectolax", reason='raw extraction needs "leanpage[parse]"')
+    spec = {
+        "heading": "h1",
+        "items": [".item"],
+        "products": [{"_": "li.item", "name": ""}],
+        "language": "@lang",
+    }
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            rendered = await session.get(origin.url("/static-list"), extract=spec)
+            raw = await session.get(origin.url("/static-list"), mode="raw", extract=spec)
+            auto = await session.get(origin.url("/static-list"), mode="auto", extract=spec)
+            built = await session.get(origin.url("/spa"), wait_for=".item", extract=spec)
+            with pytest.raises(ValueError, match=r"spec\['x'\]"):
+                await session.get(origin.url("/"), extract={"x": 5})
+            with pytest.raises(ValueError, match="status mode downloads none"):
+                await session.get(origin.url("/"), mode="status", extract=spec)
+        assert rendered.data == raw.data == auto.data
+        assert auto.mode == "raw", "a spec does not force rendering when selectolax is there"
+        assert rendered.data["items"] == ["Apple EUR", "Pear EUR"]
+        assert rendered.data["products"] == [{"name": "Apple EUR"}, {"name": "Pear EUR"}]
+        assert built.data["items"] == ["Apple EUR", "Pear EUR"], "content a script added"
+
+    run(scenario)
