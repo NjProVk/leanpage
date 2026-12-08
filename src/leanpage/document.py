@@ -43,6 +43,47 @@ class Document:
     def json(self) -> Any:
         return json.loads(self.text)
 
+    def _html_text(self) -> str:
+        """`text` if it is an HTML document, else "": the helpers below then find nothing."""
+        from .response import is_html
+
+        content_type = self.headers.get("content-type", "").split(";")[0].strip().lower()
+        return self.text if is_html(content_type) else ""
+
+    def links(self, internal: bool | None = None) -> list[str]:
+        """Absolute http(s) addresses of the page's links, each once, without fragments.
+
+        `internal=True` keeps links to this page's host, `internal=False` links elsewhere.
+        """
+        from .extract import links
+
+        return links(self._html_text(), self.url, internal)
+
+    @property
+    def meta(self) -> dict:
+        """title, description, canonical, lang, robots, og and twitter; see `extract.meta`."""
+        from .extract import meta
+
+        return meta(self._html_text(), self.url)
+
+    def json_ld(self) -> list:
+        """The page's JSON-LD blocks, parsed; an array in a block contributes its items."""
+        from .extract import json_ld
+
+        return json_ld(self._html_text())
+
+    def tables(self) -> list[list[list[str]]]:
+        """Every table as rows of cell texts."""
+        from .extract import tables
+
+        return tables(self._html_text())
+
+    def markdown(self, main: bool = True) -> str:
+        """The page as Markdown; `main=True` keeps only its main content."""
+        from .extract import markdown
+
+        return markdown(self._html_text(), self.url, main)
+
     def raise_for_status(self) -> "Document":
         if self.status_code >= 400:
             from .errors import HTTPError
