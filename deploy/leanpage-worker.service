@@ -1,0 +1,34 @@
+# Example systemd unit for a long-running worker that uses leanpage.
+# Copy to /etc/systemd/system/, adjust the paths and the user, then:
+#   systemctl daemon-reload && systemctl enable --now leanpage-worker
+
+[Unit]
+Description=Worker that renders pages with leanpage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=worker
+WorkingDirectory=/opt/worker
+ExecStart=/opt/worker/.venv/bin/python worker.py
+
+# Tabs loading at once. Each open tab is a renderer process: budget 50-300 MB per tab.
+Environment=LEANPAGE_MAX_PAGES=4
+# Where the temporary browser profile lives. A directory of its own makes leftovers obvious.
+Environment=LEANPAGE_TEMP_DIR=/var/tmp/leanpage
+
+# A hard ceiling for Python and Chromium together. When it is hit the kernel kills one
+# process, usually a tab. With `continue` the service keeps running: that page load fails,
+# and if Chromium itself was the victim, leanpage starts a new one on the next request.
+# (The systemd default, `stop`, would end the whole service instead.)
+MemoryMax=3G
+OOMPolicy=continue
+
+# `systemctl stop` sends SIGTERM to the whole group. Python does not need a handler:
+# the leanpage watchdog removes Chromium's profile once Python is gone.
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

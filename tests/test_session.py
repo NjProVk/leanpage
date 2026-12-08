@@ -1,0 +1,242 @@
+"""AsyncSession: what a page load returns, and how sessions stay apart."""
+
+import asyncio
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+import leanpage
+from helpers import assert_gone, closed_port, profiles, run, running
+from leanpage import (
+    AsyncSession,
+    BrowserClosedError,
+    HTTPError,
+    NavigationError,
+    ProxyError,
+    RequestTimeout,
+)
+from servers import AuthProxy, Origin, self_signed_certificate
+
+
+def test_renders_and_cleans_up():
+    seen = {}
+
+    async def scenario(origin):
+        async with AsyncSession(timeout=20) as session:
+            response = await session.get(origin.url("/"), wait_for="#js")
+            seen["chromium"] = running(session)
+            assert response.status_code == 200 and response.ok and response.complete
+            assert response.url == origin.url("/")
+            assert response.headers["x-origin"] == "yes"
+            assert response.text.startswith("<!DOCTYPE html>")
+            assert 'id="static"' in response.text
+            assert 'data-app="loaded"' in response.text, "script from the second host"
+            assert "rendered false" in response.text, "navigator.webdriver must be false"
+            assert "Headless" not in response.text, "User-Agent still says HeadlessChrome"
+            assert response.content == response.text.encode()
+            assert response.attempts == 1 and response.proxy is None
+            assert "/pixel.png" not in origin.paths(), "images are blocked by default"
+            assert len(profiles()) == 1
+            (state,) = leanpage.stats()
+            assert state["running"] and state["sessions"] == 1 and state["pages_loaded"] == 1
+            assert state["pid"] == seen["chromium"][0] and state["chromium_starts"] == 1
+
+    run(scenario)
+    assert_gone(*seen["chromium"])
+    assert leanpage.stats() == []
+
+
+def test_status_redirect_json():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            missing = await session.get(origin.url("/status/404"))
+            assert missing.status_code == 404 and not missing.ok
+            assert "status 404" in missing.text
+            with pytest.raises(HTTPError) as raised:
+                missing.raise_for_status()
+            assert raised.value.response is missing
+            assert (await session.get(origin.url("/status/503"))).status_code == 503
+            redirected = await session.get(origin.url("/redirect"))
+            assert redirected.status_code == 200 and redirected.url == origin.url("/")
+            echo = await session.get(origin.url("/headers"), params={"q": "a b"})
+            assert echo.json()["method"] == "GET" and echo.url.endswith("?q=a+b")
+            assert "headless" not in echo.json()["headers"]["user-agent"].lower()
+
+    run(scenario)
+
+
+def test_headers_and_post():
+    async def scenario(origin):
+        async with AsyncSession(headers={"X-Session": "one", "X-Both": "session"}) as session:
+            echo = (
+                await session.get(
+                    origin.url("/headers"), headers={"x-both": "request", "Referer": "http://r/"}
+                )
+            ).json()
+            assert echo["headers"]["x-session"] == "one"
+            assert echo["headers"]["x-both"] == "request"
+            assert echo["headers"]["referer"] == "http://r/"
+            posted = (await session.post(origin.url("/headers"), json={"k": [1, 2]})).json()
+            assert posted["method"] == "POST" and posted["body"] == '{"k": [1, 2]}'
+            assert posted["headers"]["content-type"] == "application/json"
+            form = (await session.post(origin.url("/headers"), data={"a": "1", "b": "x y"})).json()
+            assert form["body"] == "a=1&b=x+y"
+            # Only the page request carries them: the script from the other host does not.
+            await session.get(origin.url("/"))
+            assert origin.last["/"]["x-session"] == "one"
+            assert "x-session" not in origin.last["/app.js"]
+            with pytest.raises(ValueError):
+                await session.get(origin.url("/"), data="x")
+            with pytest.raises(TypeError):
+                await session.get(origin.url("/"), no_such_option=1)
+            with pytest.raises(ValueError):
+                await session.get("ftp://example.com/")
+
+    run(scenario)
+
+
+def test_sessions_do_not_share_cookies():
+    async def scenario(origin):
+        async with AsyncSession() as first, AsyncSession() as second:
+            await asyncio.gather(
+                first.get(origin.url("/cookie")), second.get(origin.url("/cookie"))
+            )
+            one = (await first.get(origin.url("/headers"))).json()["headers"]["cookie"]
+            two = (await second.get(origin.url("/headers"))).json()["headers"]["cookie"]
+            assert one.startswith("sid=") and two.startswith("sid=") and one != two
+            cookies = await first.get_cookies()
+            assert [cookie["name"] for cookie in cookies] == ["sid"]
+            assert f"sid={cookies[0]['value']}" == one
+            assert first._engine is second._engine
+
+    run(scenario)
+
+
+def test_forty_authenticated_proxies_share_one_chromium():
+    seen = {}
+
+    async def scenario(origin):
+        users = {f"user{index}": f"secret{index}" for index in range(40)}
+        gateway = await AuthProxy(users).start()  # One address, forty accounts.
+        single = await AuthProxy({"solo": "pw"}).start()
+        try:
+
+            async def job(user: str) -> tuple[str, str, bool, str]:
+                async with AsyncSession(proxy=gateway.url(user), timeout=30) as session:
+                    echo = await session.get(origin.url("/headers"))
+                    page = await session.get(origin.url("/"))
+                    seen.setdefault("chromium", running(session))
+                    seen["peak"] = max(seen.get("peak", 0), len(session._engine.sessions))
+                    assert running(session) == seen["chromium"], "a second Chromium was started"
+                    served_by = echo.json()["headers"]["x-proxy-user"]
+                    return user, served_by, 'data-app="loaded"' in page.text, echo.proxy
+
+            results = await asyncio.gather(*(job(user) for user in users))
+            assert all(asked == used for asked, used, _, _ in results), "wrong proxy used"
+            assert all(loaded for _, _, loaded, _ in results), "subresources must pass the proxy"
+            assert all(
+                label == f"{user}@127.0.0.1:{gateway.port}" for user, _, _, label in results
+            ), "response.proxy must name the proxy without its password"
+            assert seen["peak"] > 8, "sessions were supposed to overlap"
+            # Chromium must not use the customer's proxies for traffic of its own.
+            foreign = [
+                target for _, _, target in gateway.served
+                if "127.0.0.1" not in target and "localhost" not in target
+            ]  # fmt: skip
+            assert not foreign, f"Chromium's own traffic went through a proxy: {foreign}"
+            # host:port:user:password, as proxy lists are often sold.
+            listed = f"127.0.0.1:{single.port}:solo:pw"
+            async with AsyncSession(proxies={"https": listed}) as session:
+                echo = await session.get(origin.url("/headers"))
+                assert echo.json()["headers"]["x-proxy-user"] == "solo"
+        finally:
+            await gateway.close()
+            await single.close()
+
+    run(scenario)
+    assert_gone(*seen["chromium"])
+
+
+def test_proxy_failures_are_proxy_errors():
+    async def scenario(origin):
+        proxy = await AuthProxy({"good": "pw"}).start()
+        try:
+            wrong = f"http://good:WRONG@127.0.0.1:{proxy.port}"
+            async with AsyncSession(proxy=wrong, timeout=15) as session:
+                with pytest.raises(ProxyError):
+                    await session.get(origin.url("/"))
+        finally:
+            await proxy.close()
+        async with AsyncSession(proxy=f"http://127.0.0.1:{closed_port()}", timeout=15) as session:
+            with pytest.raises(ProxyError):
+                await session.get(origin.url("/"))
+
+    run(scenario)
+    with pytest.raises(ValueError):  # Chromium cannot authenticate to SOCKS; say so up front.
+        AsyncSession(proxy="socks5://user:pw@127.0.0.1:1080")
+    with pytest.raises(ValueError):
+        AsyncSession(proxy=[])
+
+
+def test_timeouts():
+    async def scenario(origin):
+        async with AsyncSession(timeout=20) as session:
+            started = time.perf_counter()
+            with pytest.raises(RequestTimeout) as raised:
+                await session.get(origin.url("/hang"), timeout=1.5)
+            assert isinstance(raised.value, TimeoutError)
+            assert time.perf_counter() - started < 6
+            # The document arrived, one of its scripts never does: partial page, not an error.
+            partial = await session.get(origin.url("/never-loads"), timeout=1.5)
+            assert partial.status_code == 200 and not partial.complete
+            assert 'id="early"' in partial.text
+            fast = await session.get(origin.url("/never-loads"), wait_until="domcontentloaded")
+            assert fast.complete and 'id="early"' in fast.text
+            late = await session.get(origin.url("/late"), wait_for="#late")
+            assert late.complete and 'id="late"' in late.text
+            absent = await session.get(origin.url("/late"), wait_for="#nope", timeout=1.5)
+            assert not absent.complete and absent.status_code == 200
+            idle = await session.get(origin.url("/late"), wait_until="networkidle")
+            assert 'id="late"' in idle.text
+
+    run(scenario)
+
+
+def test_invalid_certificate_needs_verify_false():
+    async def scenario(origin):
+        with tempfile.TemporaryDirectory(prefix="leanpage-cert-") as directory:
+            certificate = self_signed_certificate(Path(directory))
+            if certificate is None:
+                pytest.skip("the openssl tool is not installed")
+            secure = await Origin().start(certificate)
+            try:
+                async with AsyncSession(timeout=15) as strict:
+                    with pytest.raises(NavigationError, match="CERT"):
+                        await strict.get(secure.url("/"))
+                async with AsyncSession(timeout=15, verify=False) as relaxed:
+                    response = await relaxed.get(secure.url("/"))
+                    assert response.status_code == 200 and 'data-app="loaded"' in response.text
+            finally:
+                await secure.close()
+
+    run(scenario)
+
+
+def test_closing_a_session_ends_its_requests():
+    async def scenario(origin):
+        async with AsyncSession() as keeper:  # Keeps Chromium up while the other one closes.
+            await keeper.get(origin.url("/status/200"))
+            session = AsyncSession(timeout=30)
+            pending = asyncio.ensure_future(session.get(origin.url("/hang")))
+            await asyncio.sleep(0.5)
+            await session.close()
+            await session.close()
+            outcome = (await asyncio.gather(pending, return_exceptions=True))[0]
+            assert isinstance(outcome, (BrowserClosedError, NavigationError)), repr(outcome)
+            with pytest.raises(BrowserClosedError):
+                await session.get(origin.url("/"))
+            assert (await keeper.get(origin.url("/status/200"))).status_code == 200
+
+    run(scenario)

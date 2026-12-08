@@ -1,0 +1,255 @@
+"""Nothing stays behind: tabs, processes, profile directories, whatever happens to us."""
+
+import asyncio
+import logging
+import os
+import random
+import signal
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from helpers import (
+    TEMP,
+    Served,
+    assert_gone,
+    profiles,
+    python,
+    run,
+    running,
+    settle,
+    tree_alive,
+)
+from leanpage import AsyncSession, RequestTimeout, storage
+from servers import AuthProxy
+
+
+async def unaccounted_tabs(engine) -> None:
+    """Every tab Chromium has must be one the engine keeps for reuse, within its limit."""
+    for _ in range(60):  # Chromium closes a tab a moment after confirming the request.
+        targets = (await engine.cdp.send("Target.getTargets"))["targetInfos"]
+        pages = {target["targetId"] for target in targets if target["type"] == "page"}
+        kept = {tab.target for tabs in engine.parked.values() for tab in tabs}
+        if pages == kept:
+            break
+        await asyncio.sleep(0.05)
+    assert pages == kept, f"tabs nobody accounts for: {pages - kept}"
+    assert len(kept) == engine.tabs <= engine.options.max_pages
+
+
+def test_cancelled_requests_leave_no_tabs():
+    async def scenario(origin):
+        async with AsyncSession(timeout=30) as session:
+            await session.get(origin.url("/status/200"))
+            engine = session._engine
+            for delay in (0.0, 0.01, 0.05, 0.3):  # Before, during and after tab creation.
+                tasks = [asyncio.ensure_future(session.get(origin.url("/hang"))) for _ in range(12)]
+                await asyncio.sleep(delay)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            await settle(engine)
+            assert engine.slots._value == engine.options.max_pages, "a tab slot leaked"
+            await unaccounted_tabs(engine)
+            assert (await session.get(origin.url("/status/200"))).status_code == 200
+
+    run(scenario)
+
+
+def test_recovers_after_chromium_dies():
+    seen = {}
+
+    async def scenario(origin):
+        async with AsyncSession(timeout=20) as session:
+            await session.get(origin.url("/cookie"))
+            first = running(session)
+            if sys.platform == "win32":  # As if the kernel OOM-killed the browser.
+                session._engine.chromium.process.kill()
+            else:
+                os.killpg(first[0], signal.SIGKILL)
+            response = await session.get(origin.url("/"))  # A GET is retried on a new browser.
+            assert response.status_code == 200
+            seen["chromium"] = running(session)
+            assert seen["chromium"][0] != first[0]
+            assert session._engine.generation == 2
+            assert_gone(*first)
+            assert await session.get_cookies() == [], "a new browser has a new, empty context"
+
+    run(scenario)
+    assert_gone(*seen["chromium"])
+
+
+def test_stopping_right_after_the_start_is_quiet(caplog):
+    """The browser's identity is read in the background; stopping must not turn that into noise."""
+
+    async def scenario(origin):
+        for _ in range(3):
+            session = AsyncSession()
+            await session._attach().connect()  # Started, identity still being read.
+            await session.close()
+
+    with caplog.at_level(logging.WARNING, logger="leanpage"):
+        run(scenario)
+    assert not caplog.records, [record.getMessage() for record in caplog.records]
+
+
+def test_session_left_open_when_its_loop_ended():
+    seen = {}
+
+    async def forgetful(url):
+        session = AsyncSession()  # Never closed, and its event loop is about to end.
+        assert (await session.get(url)).status_code == 200
+        seen["first"] = running(session)
+
+    async def later(url):
+        async with AsyncSession() as session:
+            assert (await session.get(url)).status_code == 200
+            seen["second"] = running(session)
+            assert_gone(*seen["first"])  # The next use notices the dead loop and cleans up.
+
+    with Served() as origin:
+        asyncio.run(forgetful(origin.url("/status/200")))
+        assert tree_alive(*seen["first"]), "nothing closed it yet"
+        asyncio.run(later(origin.url("/status/200")))
+    assert seen["first"][0] != seen["second"][0]
+    assert_gone(*seen["second"])
+
+
+def test_many_requests_with_failures_leak_nothing():
+    seen = {}
+
+    async def scenario(origin):
+        random.seed(7)
+        proxy = await AuthProxy({f"u{i}": "pw" for i in range(20)}).start()
+        try:
+            sessions = [AsyncSession(proxy=proxy.url(f"u{i}"), timeout=10) for i in range(20)]
+            sessions += [AsyncSession(timeout=10) for _ in range(20)]
+            outcomes = {"ok": 0, "partial": 0, "timeout": 0, "cancelled": 0}
+
+            async def one(index: int):
+                session = sessions[index % len(sessions)]
+                roll = random.random()
+                if roll < 0.70:
+                    response = await session.get(origin.url("/"))
+                    assert response.status_code == 200
+                    outcomes["ok"] += 1
+                elif roll < 0.85:
+                    try:
+                        response = await session.get(origin.url("/never-loads"), timeout=0.6)
+                    except RequestTimeout:  # A busy machine: not even the document in time.
+                        outcomes["timeout"] += 1
+                    else:
+                        outcomes["partial" if not response.complete else "ok"] += 1
+                else:
+                    try:
+                        await session.get(origin.url("/hang"), timeout=0.3)
+                    except RequestTimeout:
+                        outcomes["timeout"] += 1
+
+            tasks = [asyncio.ensure_future(one(index)) for index in range(400)]
+            for task in random.sample(tasks, 40):
+                asyncio.get_running_loop().call_later(random.random() * 3, task.cancel)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            outcomes["cancelled"] = sum(isinstance(r, asyncio.CancelledError) for r in results)
+            errors = [r for r in results if isinstance(r, Exception)]
+            assert not errors, errors[:3]
+            assert sum(outcomes.values()) == 400, outcomes
+            assert min(outcomes.values()) > 0, outcomes
+            engine = sessions[0]._engine
+            seen["chromium"] = running(sessions[0])
+            await settle(engine)
+            assert engine.slots._value == engine.options.max_pages, "a tab slot leaked"
+            await unaccounted_tabs(engine)
+            assert engine.generation == 1, "Chromium was restarted during the run"
+            assert engine.pages >= 360
+            await asyncio.gather(*(session.close() for session in sessions))
+        finally:
+            await proxy.close()
+
+    run(scenario)
+    assert_gone(*seen["chromium"])
+
+
+CHILD = """
+import asyncio
+from leanpage import AsyncSession
+
+async def main():
+    session = AsyncSession()
+    response = await session.get({url!r})
+    chromium = session._engine.chromium
+    print(response.status_code, chromium.process.pid, chromium.profile_path, flush=True)
+    if {linger!r}:
+        await asyncio.sleep(120)
+
+asyncio.run(main())
+"""
+
+
+def started_child(origin, *, linger: bool):
+    process = python(CHILD.format(url=origin.url("/status/200"), linger=linger))
+    status, pid, profile = process.stdout.readline().split(maxsplit=2)
+    assert status == "200"
+    return process, int(pid), Path(profile.strip())
+
+
+@pytest.mark.child
+def test_exit_without_close_cleans_up():
+    with Served() as origin:
+        process, pid, profile = started_child(origin, linger=False)
+        assert process.wait(30) == 0
+        assert_gone(pid, profile)
+
+
+@pytest.mark.child
+@pytest.mark.parametrize("how", ["kill", "terminate"])
+def test_killed_process_leaves_nothing(how):
+    """SIGKILL, an OOM kill, `systemctl stop` or a power cut give Python no chance to clean up."""
+    with Served() as origin:
+        process, pid, profile = started_child(origin, linger=True)
+        assert profile.is_dir() and tree_alive(pid, profile)
+        getattr(process, how)()  # SIGKILL / SIGTERM on POSIX, TerminateProcess on Windows.
+        process.wait(10)
+        if sys.platform.startswith("linux"):
+            assert_gone(pid, profile, patience=8)  # The watchdog does both, unaided.
+            return
+        # Elsewhere the OS kills the tree (Windows job object); the next start sweeps the profile.
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and tree_alive(pid, profile):
+            time.sleep(0.1)
+        assert not tree_alive(pid, profile)
+        assert profile.is_dir(), "expected the profile to wait for the sweep"
+        grace, storage.GRACE = storage.GRACE, 0
+        try:
+            for _ in range(20):  # Files of the killed tree can stay locked for a moment.
+                storage.sweep_stale(TEMP)
+                if not profile.exists():
+                    break
+                time.sleep(0.2)
+        finally:
+            storage.GRACE = grace
+        assert not profile.exists()
+
+
+def test_sweep_spares_live_and_foreign_directories():
+    live = storage.ProfileDirectory(TEMP)
+    kept = storage.ProfileDirectory(TEMP, reclaim=False)  # cleanup=False: no lock, never swept.
+    foreign = TEMP / "leanpage-not-ours"
+    foreign.mkdir()
+    (foreign / "data").write_text("x")
+    dead = storage.ProfileDirectory(TEMP)
+    dead._lock.close()  # What the OS does to a killed owner's lock.
+    grace, storage.GRACE = storage.GRACE, 0
+    try:
+        assert storage.sweep_stale(TEMP) == 1
+    finally:
+        storage.GRACE = grace
+    assert live.path.is_dir() and kept.path.is_dir() and foreign.is_dir()
+    assert not dead.path.exists()
+    live.cleanup()
+    kept.cleanup()
+    (foreign / "data").unlink()
+    foreign.rmdir()
+    assert not profiles()

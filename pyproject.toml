@@ -1,0 +1,82 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "leanpage"
+dynamic = ["version"]
+description = "Load web pages through a real Chromium with the ease of an HTTP client. Built for servers: one browser, many proxies, nothing left behind."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "leanpage contributors" }]
+keywords = ["headless", "chrome", "chromium", "scraping", "rendering", "proxy", "cdp", "asyncio"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP :: Browsers",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Typing :: Typed",
+]
+dependencies = ["websockets>=15"]
+
+[project.urls]
+Homepage = "https://github.com/NjProVk/leanpage"
+Documentation = "https://github.com/NjProVk/leanpage#readme"
+Changelog = "https://github.com/NjProVk/leanpage/blob/main/CHANGELOG.md"
+Issues = "https://github.com/NjProVk/leanpage/issues"
+
+[project.optional-dependencies]
+# response.css(): CSS selectors on the returned HTML.
+parse = ["selectolax>=0.4"]
+# The interactive browser API and plain-HTTP mode: Browser, AsyncBrowser, pools.
+full = ["curl_cffi>=0.15", "selectolax>=0.4"]
+dev = [
+    "pytest>=8",
+    "ruff==0.17.6",  # Pinned: a new ruff may format differently and fail CI.
+    "psutil>=5.9",
+    "curl_cffi>=0.15",
+    "selectolax>=0.4",
+]
+
+[project.scripts]
+leanpage = "leanpage.cli:main"
+
+[tool.hatch.version]
+path = "src/leanpage/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/leanpage"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "docs", "examples", "deploy", "README.md", "CHANGELOG.md", "LICENSE", "Dockerfile"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "child: starts a separate Python process (not for runs where pytest is PID 1)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.format]
+# Examples in the documentation align their comments for reading; leave them as written.
+exclude = ["*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = [
+    "E501",  # Line length is the formatter's business; a few long strings are clearer whole.
+]

@@ -1,0 +1,333 @@
+"""Command line: `leanpage get URL`, `leanpage doctor`, `leanpage sweep`, and more."""
+
+import argparse
+import asyncio
+import json
+import os
+import platform
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+from . import __version__
+
+EXIT_OK, EXIT_BAD_ANSWER, EXIT_FAILED, EXIT_INTERRUPTED = 0, 1, 2, 130
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="leanpage",
+        description="Load web pages through a real Chromium. Run `leanpage doctor` first.",
+    )
+    parser.add_argument("--version", action="version", version=f"leanpage {__version__}")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    get = commands.add_parser("get", help="load a page and print its rendered HTML")
+    get.add_argument("url")
+    get.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"),
+                     help="one proxy; default: $LEANPAGE_PROXY (keeps passwords out of ps)")  # fmt: skip
+    get.add_argument("--proxy-file", type=Path, help="a file with one proxy per line to rotate")
+    get.add_argument("-H", "--header", action="append", default=[], metavar="NAME:VALUE")
+    get.add_argument("--timeout", type=float, default=30.0, help="seconds per attempt (30)")
+    get.add_argument("--mode", default="full", choices=("full", "fast", "raw"),
+                     help="full page (default), fast page, or the raw bytes without rendering")  # fmt: skip
+    get.add_argument("--wait-until", default=None,
+                     choices=("commit", "domcontentloaded", "load", "networkidle"))  # fmt: skip
+    get.add_argument("--wait-for", metavar="CSS", help="wait until this selector appears")
+    get.add_argument("--retry", type=int, default=0, help="extra attempts on failure (0)")
+    get.add_argument("--insecure", action="store_true", help="accept invalid TLS certificates")
+    get.add_argument("--all-resources", action="store_true", help="also load images and fonts")
+    get.add_argument("--viewport", metavar="WxH", help="page size in CSS pixels, e.g. 1280x800")
+    get.add_argument("-o", "--output", type=Path, help="write the HTML here instead of stdout")
+    get.add_argument("--screenshot", type=Path, metavar="PNG")
+    get.add_argument("--full-page", action="store_true", help="screenshot the whole page")
+    get.add_argument("--pdf", type=Path, metavar="PDF")
+    get.add_argument("--eval", dest="evaluate", metavar="JS",
+                     help="run JavaScript in the page; print its JSON result instead of HTML")  # fmt: skip
+    get.add_argument("--selector", metavar="CSS",
+                     help='print the text of matching elements as JSON (needs "leanpage[parse]")')  # fmt: skip
+
+    doctor = commands.add_parser("doctor", help="check that this machine can render pages")
+    doctor.add_argument("--no-launch", action="store_true", help="do not start Chromium")
+
+    sweep = commands.add_parser("sweep", help="remove profiles left by processes that were killed")
+    sweep.add_argument("--temp-dir", type=Path, help="default: the configured temporary directory")
+
+    for name, text in (
+        ("http", "plain HTTP request without a browser (needs leanpage[full])"),
+        ("render", "interactive browser API: privacy profile, Turnstile (needs leanpage[full])"),
+    ):
+        command = commands.add_parser(name, help=text)
+        command.add_argument("url")
+        command.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"))
+        command.add_argument("--privacy", action="store_true")
+        command.add_argument("--extended-privacy", action="store_true")
+        command.add_argument("--seed", default=None)
+        command.add_argument("--timeout", type=float, default=30)
+        command.add_argument("--selector", help="print matching element text as JSON")
+        command.add_argument("--output", type=Path)
+        command.add_argument("--temp-dir", type=Path)
+        command.add_argument("--keep-data", action="store_true", help="keep the browser profile")
+        if name == "render":
+            command.add_argument("--headed", action="store_true")
+            command.add_argument("--wait-for")
+            command.add_argument("--screenshot", type=Path)
+            command.add_argument("--all-resources", action="store_true")
+            command.add_argument("--auto-turnstile", action="store_true")
+            command.add_argument("--turnstile-timeout", type=float, default=30)
+
+    fingerprint = commands.add_parser("fingerprint", help="print a reproducible privacy profile")
+    fingerprint.add_argument("--seed", default=None)
+    fingerprint.add_argument("--protection", choices=("standard", "extended"), default="standard")
+    return parser
+
+
+def _get(args) -> int:
+    from .proxypool import ProxyPool
+    from .session import Session
+
+    headers = {}
+    for item in args.header:
+        name, separator, value = item.partition(":")
+        if not separator or not name.strip():
+            raise ValueError(f"--header must look like 'Name: value', got {item!r}")
+        headers[name.strip()] = value.strip()
+    options: dict = {
+        "headers": headers,
+        "timeout": args.timeout,
+        "mode": args.mode,
+        "wait_until": args.wait_until,
+        "retry": args.retry,
+        "verify": not args.insecure,
+    }
+    if args.proxy_file:
+        options["proxy"] = ProxyPool.from_file(args.proxy_file)
+    elif args.proxy:
+        options["proxy"] = args.proxy
+    if args.all_resources:
+        options["block_resources"] = ()
+    if args.viewport:
+        width, _, height = args.viewport.lower().partition("x")
+        options["viewport"] = (int(width), int(height))
+    request: dict = {"wait_for": args.wait_for, "evaluate": args.evaluate, "pdf": bool(args.pdf)}
+    if args.screenshot:
+        request["screenshot"] = "full" if args.full_page else True
+
+    with Session(**options) as session:
+        response = session.get(args.url, **request)
+    if args.screenshot:
+        args.screenshot.write_bytes(response.screenshot or b"")
+    if args.pdf:
+        args.pdf.write_bytes(response.pdf or b"")
+    if args.evaluate is not None:
+        content = json.dumps(response.result, ensure_ascii=False, indent=2)
+    elif args.selector:
+        found = [node.text() for node in response.css(args.selector)]
+        content = json.dumps(found, ensure_ascii=False, indent=2)
+    else:
+        content = response.text
+    if args.output:
+        args.output.write_text(content, encoding="utf-8")
+    else:
+        print(content)
+    notes = [f"HTTP {response.status_code}", f"{response.elapsed:.2f}s"]
+    if response.attempts > 1:
+        notes.append(f"{response.attempts} attempts")
+    if response.proxy:
+        notes.append(f"via {response.proxy}")
+    if not response.complete:
+        notes.append("page still loading at timeout")
+    print("leanpage: " + "; ".join(notes), file=sys.stderr)
+    return EXIT_OK if response.ok and response.complete else EXIT_BAD_ANSWER
+
+
+async def _launch() -> dict:
+    """Start the same Chromium a session would use, ask its version, stop it."""
+    from .engine import Engine
+
+    engine = Engine(asyncio.get_running_loop())
+    try:
+        cdp = await engine.connect()
+        version = await cdp.send("Browser.getVersion")
+        return {"launch": "ok", "browser_version": version.get("product", "").split("/")[-1]}
+    finally:
+        await engine._stop()
+
+
+def _doctor(args) -> int:
+    from .chromium import _small_shared_memory, find_browser
+    from .engine import options
+    from .errors import LeanpageError
+
+    chosen = options()
+    report: dict = {
+        "leanpage": __version__,
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "max_pages": chosen.max_pages,
+    }
+    problems: list[str] = []
+    try:
+        report["browser"] = find_browser(chosen.executable)
+    except LeanpageError as error:
+        report["browser"] = None
+        problems.append(str(error))
+
+    temp = Path(chosen.temp_dir or tempfile.gettempdir())
+    report["temp_dir"] = str(temp)
+    try:
+        temp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=temp):
+            pass
+    except OSError as error:
+        problems.append(f"The temporary directory {temp} is not writable: {error}")
+
+    if sys.platform.startswith("linux"):
+        root = os.geteuid() == 0
+        if chosen.sandbox is False:
+            report["sandbox"] = "off (configured)"
+        elif root and chosen.sandbox is None:
+            report["sandbox"] = "off (running as root)"
+        else:
+            report["sandbox"] = "on"
+        report["shared_memory"] = "small: using the temp dir" if _small_shared_memory() else "ok"
+        report["watchdog"] = bool(shutil.which("sh"))
+        if not report["watchdog"]:
+            problems.append(
+                "No `sh` found: if this process is killed, Chromium is only cleaned up by the"
+                " next start."
+            )
+    else:
+        report["sandbox"] = "off (configured)" if chosen.sandbox is False else "on"
+
+    for module in ("websockets", "curl_cffi", "selectolax"):
+        try:
+            report[module] = __import__(module).__version__
+        except ImportError:
+            report[module] = None
+    if report["websockets"] is None:
+        problems.append("The `websockets` package is missing: pip install websockets")
+
+    if report["browser"] and not args.no_launch and report["websockets"]:
+        try:
+            report |= asyncio.run(_launch())
+        except Exception as error:
+            report["launch"] = "failed"
+            problems.append(f"{type(error).__name__}: {error}")
+    report["ready"] = not problems and (args.no_launch or report.get("launch") == "ok")
+    report["problems"] = problems
+    print(json.dumps(report, indent=2))
+    return EXIT_OK if not problems else EXIT_BAD_ANSWER
+
+
+def _sweep(args) -> int:
+    from . import storage
+    from .engine import options
+
+    root = Path(args.temp_dir or options().temp_dir or tempfile.gettempdir())
+    grace, storage.GRACE = storage.GRACE, 0.0  # Asked for explicitly: do not wait.
+    try:
+        removed = storage.sweep_stale(root)
+    finally:
+        storage.GRACE = grace
+    print(f"leanpage: removed {removed} abandoned profile(s) from {root}", file=sys.stderr)
+    return EXIT_OK
+
+
+def _fingerprint(args) -> int:
+    from dataclasses import asdict
+
+    from .fingerprint import Fingerprint
+
+    profile = Fingerprint.generate(args.seed, protection=args.protection)
+    print(json.dumps(asdict(profile), indent=2))
+    return EXIT_OK
+
+
+def _browser(args) -> int:
+    """`http` and `render`: the interactive API, kept for its privacy and challenge options."""
+    from .sync import Browser
+
+    settings = dict(
+        proxy=args.proxy,
+        privacy="extended" if args.extended_privacy else args.privacy,
+        seed=args.seed,
+        timeout=args.timeout,
+        temp_dir=args.temp_dir,
+        cleanup=not args.keep_data,
+    )
+    if args.command == "render":
+        settings["headless"] = not args.headed
+        settings["auto_turnstile"] = args.auto_turnstile
+        settings["turnstile_timeout"] = args.turnstile_timeout
+        if args.all_resources:
+            settings["block_resources"] = ()
+    challenge = None
+    with Browser(**settings) as browser:
+        if args.command == "http":
+            result = browser.get(args.url)
+        else:
+            with browser.open(args.url) as page:
+                if args.wait_for:
+                    page.wait_for(args.wait_for)
+                if args.screenshot:
+                    page.screenshot(args.screenshot, full_page=True)
+                result = page.snapshot()
+                challenge = page.challenge_status
+        if args.selector:
+            found = [node.text() for node in result.css(args.selector)]
+            content = json.dumps(found, ensure_ascii=False, indent=2)
+        else:
+            content = result.text
+        if args.output:
+            args.output.write_text(content, encoding="utf-8")
+        else:
+            print(content)
+        print(
+            f"leanpage: {result.mode}; HTTP {result.status_code}; {result.elapsed:.3f}s",
+            file=sys.stderr,
+        )
+        if challenge and challenge.detected:
+            print(
+                f"leanpage: challenge {challenge.state}; clicks={challenge.clicks}; "
+                f"reloads={challenge.reloads}",
+                file=sys.stderr,
+            )
+        failed = result.status_code >= 400 or (challenge and challenge.state == "timeout")
+        return EXIT_BAD_ANSWER if failed else EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+    args = _parser().parse_args(argv)
+    handlers = {
+        "get": _get,
+        "doctor": _doctor,
+        "sweep": _sweep,
+        "fingerprint": _fingerprint,
+        "http": _browser,
+        "render": _browser,
+    }
+    try:
+        return handlers[args.command](args)
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+    except ImportError as error:
+        print(f"leanpage: {error}", file=sys.stderr)
+        if args.command in {"http", "render", "fingerprint"}:
+            print('leanpage: this command needs: pip install "leanpage[full]"', file=sys.stderr)
+        return EXIT_FAILED
+    except Exception as error:
+        message = str(error)
+        proxy = getattr(args, "proxy", None)
+        if proxy:  # Never echo credentials that an upstream message may contain.
+            message = message.replace(proxy, "<proxy>")
+        print(f"leanpage: {type(error).__name__}: {message}", file=sys.stderr)
+        return EXIT_FAILED
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

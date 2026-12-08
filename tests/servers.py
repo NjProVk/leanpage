@@ -1,0 +1,322 @@
+"""Loopback stand-ins for a website and an authenticated HTTP proxy; nothing leaves the machine."""
+
+import asyncio
+import base64
+import contextlib
+import json
+import shutil
+import ssl
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+async def _read_request(reader):
+    line = await reader.readline()
+    if not line.strip():
+        return None
+    method, target, _ = line.decode("latin-1").split(" ", 2)
+    headers = {}
+    while (raw := await reader.readline()) not in (b"\r\n", b"\n", b""):
+        name, value = raw.decode("latin-1").split(":", 1)
+        headers[name.strip().lower()] = value.strip()
+    body = await reader.readexactly(int(headers.get("content-length", 0)))
+    return method, target, headers, body
+
+
+def _response(status, body=b"", headers=()):
+    lines = [f"HTTP/1.1 {status} X", f"Content-Length: {len(body)}"]
+    lines += [f"{name}: {value}" for name, value in headers]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+
+
+# A real 1x1 PNG, so that an <img> fires `load` and reports a natural size.
+PIXEL = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+class Origin:
+    """A tiny site: JS-rendered content, a second host name, echo, cookies, slow parts."""
+
+    def __init__(self):
+        self.hits: list[tuple[str, str]] = []
+        self.last: dict[str, dict[str, str]] = {}  # Request headers of the latest hit per path.
+        self.counts: dict[str, int] = {}
+        self.port = 0
+        self.scheme = "http"
+        self._server = None
+        self._hang = asyncio.Event()
+
+    async def start(self, certificate: tuple[str, str] | None = None) -> "Origin":
+        context = None
+        if certificate:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*certificate)
+            self.scheme = "https"
+        self._server = await asyncio.start_server(self._client, "127.0.0.1", 0, ssl=context)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    def url(self, path: str = "/", host: str = "127.0.0.1") -> str:
+        return f"{self.scheme}://{host}:{self.port}{path}"
+
+    async def close(self) -> None:
+        self._hang.set()
+        self._server.close()
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(2):
+                await self._server.wait_closed()
+
+    def paths(self) -> list[str]:
+        return [path for _, path in self.hits]
+
+    async def _client(self, reader, writer):
+        try:
+            while request := await _read_request(reader):
+                method, target, headers, body = request
+                path = urlsplit(target).path
+                self.hits.append((method, path))
+                self.last[path] = headers
+                if path.startswith("/hang"):
+                    await self._hang.wait()
+                    return
+                if path.startswith("/delay/"):  # /delay/<milliseconds>/<what>: a slow resource.
+                    _, _, wait, path = path.split("/", 3)
+                    await asyncio.sleep(int(wait) / 1000)
+                    path = "/" + path
+                writer.write(self._route(method, target, path, headers, body))
+                await writer.drain()
+                if headers.get("connection", "").lower() == "close":
+                    return
+        except (ConnectionError, asyncio.IncompleteReadError, ValueError):
+            pass
+        finally:
+            writer.close()
+
+    def _route(self, method, target, path, headers, body):
+        html = ("Content-Type", "text/html; charset=utf-8")
+        other = f"{self.scheme}://localhost:{self.port}"
+        if path == "/":
+            page = f"""<!doctype html><html><head><title>Origin</title></head><body>
+<p id="static">static</p><img src="/pixel.png"><script src="{other}/app.js"></script>
+<script>setTimeout(() => {{ const e = document.createElement('p'); e.id = 'js';
+e.textContent = 'rendered ' + navigator.webdriver + ' ' + navigator.userAgent;
+document.body.appendChild(e); }}, 50);</script></body></html>"""
+            return _response(200, page.encode(), [html, ("X-Origin", "yes")])
+        if path == "/app.js":
+            script = b"document.documentElement.setAttribute('data-app', 'loaded');"
+            return _response(200, script, [("Content-Type", "application/javascript")])
+        if path == "/shop":  # The weight of an ordinary page, for benchmarks.
+            images = "".join(f'<img src="/delay/80/pixel.png?{n}">' for n in range(4))
+            page = f"""<!doctype html><html><head><title>Shop</title>
+<link rel="stylesheet" href="/delay/60/style.css"><script src="/delay/40/app.js"></script>
+<script async src="/delay/300/tracker.js"></script></head><body><h1 id="static">Shop</h1>
+{images}<script>fetch('/delay/50/data.json').then(reply => reply.json()).then(found => {{
+document.body.insertAdjacentHTML('beforeend', '<ul id="data">'
+  + found.items.map(item => '<li>' + item + '</li>').join('') + '</ul>'); }});</script>
+</body></html>"""
+            return _response(200, page.encode(), [html])
+        if path == "/cached":  # Says it may be cached for an hour, and counts its visitors.
+            self.counts["cached"] = self.counts.get("cached", 0) + 1
+            page = f"<html><body>visit {self.counts['cached']}</body></html>".encode()
+            return _response(200, page, [html, ("Cache-Control", "max-age=3600")])
+        if path == "/data.json":
+            items = b'{"items": ["first", "second", "third"]}'
+            return _response(200, items, [("Content-Type", "application/json")])
+        if path == "/pixel.png":
+            return _response(200, PIXEL, [("Content-Type", "image/png")])
+        if path == "/picture":
+            page = b"""<!doctype html><html><body><img id="img" src="/pixel.png">
+<script>const i = document.getElementById('img');
+i.onload = () => document.title = 'image ' + i.naturalWidth;
+i.onerror = () => document.title = 'no image';</script></body></html>"""
+            return _response(200, page, [html])
+        if path == "/styled":  # A stylesheet, a "tracker", and content only a script provides.
+            page = b"""<!doctype html><html><head><link rel="stylesheet" href="/style.css">
+<script async src="/tracker.js"></script></head><body><p id="static">static</p>
+<script>document.body.insertAdjacentHTML('beforeend', '<p id="scripted">scripted</p>');</script>
+</body></html>"""
+            return _response(200, page, [html])
+        if path == "/style.css":
+            return _response(200, b"p { color: green }", [("Content-Type", "text/css")])
+        if path == "/tracker.js":
+            script = b"document.documentElement.setAttribute('data-tracked', 'yes');"
+            return _response(200, script, [("Content-Type", "application/javascript")])
+        if path == "/alert":  # A dialog on load would freeze a tab that nobody answers.
+            page = b"""<html><body><script>alert('hello'); confirm('sure?');
+document.title = 'after the dialogs';</script></body></html>"""
+            return _response(200, page, [html])
+        if path == "/sticky":  # Asks "leave this page?" when the tab moves on.
+            page = b"""<html><body><p id="sticky">sticky</p><script>
+window.onbeforeunload = event => { event.preventDefault(); return 'stay'; };
+window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
+</script></body></html>"""
+            return _response(200, page, [html])
+        if path == "/latin1":
+            body = "<html><body>café über</body></html>".encode("iso-8859-1")
+            return _response(200, body, [("Content-Type", "text/html; charset=ISO-8859-1")])
+        if path == "/tall":
+            page = b"""<!doctype html><html><body style="margin:0">
+<div style="height:3000px;background:linear-gradient(#fff,#888)">tall</div></body></html>"""
+            return _response(200, page, [html])
+        if path.startswith("/flaky/"):  # /flaky/<key>/<n>: fails n times, then works.
+            _, _, key, times = path.split("/")
+            self.counts[key] = self.counts.get(key, 0) + 1
+            if self.counts[key] <= int(times):
+                return _response(503, b"<html><body>not yet</body></html>", [html])
+            return _response(200, f"<html><body>ok after {times}</body></html>".encode(), [html])
+        if path.startswith("/slow-down/"):  # 429 with Retry-After once, then works.
+            key = path.rsplit("/", 1)[1]
+            self.counts[key] = self.counts.get(key, 0) + 1
+            if self.counts[key] == 1:
+                again = ("Retry-After", "1")
+                return _response(429, b"<html><body>slow down</body></html>", [html, again])
+            return _response(200, b"<html><body>thanks</body></html>", [html])
+        if path == "/headers":
+            echo = {"method": method, "headers": headers, "body": body.decode("utf-8", "replace")}
+            return _response(200, json.dumps(echo).encode(), [("Content-Type", "application/json")])
+        if path.startswith("/status/"):
+            code = int(path.rsplit("/", 1)[1])
+            return _response(code, f"<html><body>status {code}</body></html>".encode(), [html])
+        if path == "/redirect":
+            return _response(302, b"", [("Location", "/")])
+        if path == "/cookie":
+            cookie = ("Set-Cookie", f"sid={uuid.uuid4().hex}; Path=/")
+            return _response(200, b"<html><body>cookie</body></html>", [html, cookie])
+        if path == "/late":
+            page = b"""<html><body><script>setTimeout(() => {
+document.body.insertAdjacentHTML('beforeend', '<div id="late">late</div>'); }, 400);
+</script></body></html>"""
+            return _response(200, page, [html])
+        if path == "/never-loads":
+            page = b"""<html><body><p id="early">early</p>
+<script async src="/hang.js"></script></body></html>"""
+            return _response(200, page, [html])
+        return _response(404, b"<html><body>missing</body></html>", [html])
+
+
+class AuthProxy:
+    """HTTP proxy with Basic auth; tags plain-HTTP requests with the authenticated user."""
+
+    def __init__(self, users: dict[str, str]):
+        self.users = users
+        self.challenges = 0
+        self.served: list[tuple[str, str, str]] = []  # user, method, target
+        self.port = 0
+        self._server = None
+        self._tasks: set[asyncio.Task] = set()
+
+    async def start(self) -> "AuthProxy":
+        self._server = await asyncio.start_server(self._client, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    def url(self, user: str | None = None) -> str:
+        if user is None:
+            return f"http://127.0.0.1:{self.port}"
+        return f"http://{user}:{self.users[user]}@127.0.0.1:{self.port}"
+
+    async def close(self) -> None:
+        self._server.close()
+        for task in tuple(self._tasks):
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            async with asyncio.timeout(2):
+                await self._server.wait_closed()
+
+    def _user(self, headers) -> str | None:
+        kind, _, token = headers.get("proxy-authorization", "").partition(" ")
+        if kind.lower() != "basic":
+            return None
+        with contextlib.suppress(Exception):
+            user, _, password = base64.b64decode(token).decode().partition(":")
+            if self.users.get(user) == password:
+                return user
+        return None
+
+    async def _client(self, reader, writer):
+        task = asyncio.current_task()
+        self._tasks.add(task)
+        try:
+            while request := await _read_request(reader):
+                method, target, headers, body = request
+                user = self._user(headers)
+                if user is None:
+                    self.challenges += 1
+                    writer.write(_response(407, b"", [("Proxy-Authenticate", 'Basic realm="t"')]))
+                    await writer.drain()
+                    continue
+                self.served.append((user, method, target))
+                if method == "CONNECT":
+                    host, _, port = target.rpartition(":")
+                    up_reader, up_writer = await asyncio.open_connection(
+                        self._host(host), int(port)
+                    )
+                    writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    await writer.drain()
+                    await asyncio.gather(
+                        self._pipe(reader, up_writer), self._pipe(up_reader, writer)
+                    )
+                    return
+                parts = urlsplit(target)
+                up_reader, up_writer = await asyncio.open_connection(
+                    self._host(parts.hostname), parts.port
+                )
+                forward = {k: v for k, v in headers.items() if not k.startswith("proxy-")}
+                forward |= {"connection": "close", "x-proxy-user": user}
+                path = parts.path + (f"?{parts.query}" if parts.query else "")
+                head = f"{method} {path} HTTP/1.1\r\n" + "".join(
+                    f"{name}: {value}\r\n" for name, value in forward.items()
+                )
+                up_writer.write(head.encode("latin-1") + b"\r\n" + body)
+                await up_writer.drain()
+                await self._pipe(up_reader, writer)
+                return
+        except (ConnectionError, asyncio.IncompleteReadError, ValueError, OSError):
+            pass
+        finally:
+            self._tasks.discard(task)
+            writer.close()
+
+    @staticmethod
+    def _host(name: str) -> str:
+        # The origin listens on IPv4 only, and Windows spends two seconds on a refused ::1.
+        return "127.0.0.1" if name == "localhost" else name
+
+    @staticmethod
+    async def _pipe(reader, writer):
+        try:
+            while chunk := await reader.read(65536):
+                writer.write(chunk)
+                await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+
+
+def self_signed_certificate(directory: Path) -> tuple[str, str] | None:
+    """A throwaway certificate for 127.0.0.1, or None when the openssl tool is absent."""
+    openssl = shutil.which("openssl")
+    if not openssl:
+        return None
+    cert, key = directory / "cert.pem", directory / "key.pem"
+    config = directory / "openssl.cnf"
+    config.write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n"
+        "[dn]\nCN=localhost\n[ext]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
+    )
+    command = [
+        openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+        "-keyout", str(key), "-out", str(cert), "-config", str(config),
+    ]  # fmt: skip
+    done = subprocess.run(command, capture_output=True, check=False)
+    return (str(cert), str(key)) if done.returncode == 0 else None
+
+
+def temporary_directory() -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(prefix="leanpage-cert-", ignore_cleanup_errors=True)

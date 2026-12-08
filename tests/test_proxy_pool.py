@@ -1,0 +1,191 @@
+"""ProxyPool: who gets picked, who has to rest, and how a session rotates through it."""
+
+import pytest
+
+from helpers import Served, closed_port, run
+from leanpage import AsyncSession, ProxyError, ProxyPool, Session
+from leanpage import session as session_module
+from leanpage.proxy import Proxy
+from servers import AuthProxy
+
+
+def frozen(pool: ProxyPool) -> list[float]:
+    """Give the pool a clock the test controls."""
+    now = [1000.0]
+    pool._clock = lambda: now[0]
+    return now
+
+
+def picks(pool: ProxyPool, count: int, tried=()) -> list[str]:
+    return [pool._pick(tried).host for _ in range(count)]
+
+
+def test_round_robin_and_formats():
+    pool = ProxyPool(["http://u:p@a:1", "b:2:user:pass", "user:pass@c:3", "http://u:p@a:1"])
+    assert len(pool) == 3, "the same proxy twice is one proxy"
+    assert picks(pool, 7) == ["a", "b", "c", "a", "b", "c", "a"]
+    labels = [entry.proxy for entry in pool.stats()]
+    assert labels == ["u@a:1", "user@b:2", "user@c:3"]
+    assert not any("pass" in label or ":p@" in label for label in labels), "no passwords"
+    pool.remove("user@b:2")
+    pool.remove("user:pass@c:3")
+    assert len(pool) == 1 and picks(pool, 2) == ["a", "a"]
+    with pytest.raises(ValueError):
+        ProxyPool(["socks5://user:pw@h:1080"])
+    with pytest.raises(ValueError):
+        ProxyPool(["a:1"], strategy="fastest")
+    with pytest.raises(ProxyError):
+        ProxyPool()._pick()
+
+
+def test_a_retry_avoids_proxies_already_tried():
+    pool = ProxyPool(["a:1", "b:2", "c:3"])
+    first = pool._pick()
+    second = pool._pick([first])
+    third = pool._pick([first, second])
+    assert {first.host, second.host, third.host} == {"a", "b", "c"}
+    # Everything was tried: go round again rather than fail.
+    assert pool._pick([first, second, third]).host in {"a", "b", "c"}
+
+
+def test_failing_proxy_rests_then_is_on_probation():
+    pool = ProxyPool(["a:1", "b:2"], max_failures=2, cooldown=60)
+    now = frozen(pool)
+    bad = Proxy.lenient("a:1")
+    pool._report(bad, False)
+    assert pool.available == 2, "one failure is not enough"
+    pool._report(bad, False)
+    assert pool.available == 1
+    assert picks(pool, 3) == ["b", "b", "b"], "a resting proxy is skipped"
+    assert pool.stats()[0].resting == 60 and pool.stats()[0].failed == 2
+
+    now[0] += 61
+    assert pool.available == 2 and "a" in picks(pool, 2)
+    pool._report(bad, False)  # On probation: a single failure sends it back, for longer.
+    assert pool.stats()[0].resting == 120
+    now[0] += 121
+    pool._report(bad, False)
+    assert pool.stats()[0].resting == 240
+    for _ in range(5):
+        now[0] += 1000
+        pool._report(bad, False)
+    assert pool.stats()[0].resting == 480, "rests are capped at eight times the cooldown"
+
+    now[0] += 1000
+    pool._report(bad, True, 0.5)
+    pool._report(bad, False)
+    assert pool.available == 2, "a success clears the record"
+    assert pool.stats()[0].succeeded == 1 and pool.stats()[0].average_seconds == 0.5
+
+
+def test_when_all_rest_the_one_due_back_first_is_used():
+    pool = ProxyPool(["a:1", "b:2"], max_failures=1, cooldown=60)
+    now = frozen(pool)
+    pool._report(Proxy.lenient("a:1"), False)
+    now[0] += 10
+    pool._report(Proxy.lenient("b:2"), False)
+    assert pool.available == 0
+    assert picks(pool, 2) == ["a", "a"], "never a direct connection, never a deadlock"
+
+
+def test_random_strategy_and_file(tmp_path):
+    listing = tmp_path / "proxies.txt"
+    listing.write_text("# my proxies\n\na:1\n  b:2:user:pw  \nhttp://c:3\n", encoding="utf-8")
+    pool = ProxyPool.from_file(listing, strategy="random", max_failures=1)
+    assert len(pool) == 3
+    frozen(pool)
+    pool._report(Proxy.lenient("a:1"), False)
+    seen = set(picks(pool, 60))
+    assert seen == {"b", "c"}, "random picks only among proxies that are not resting"
+
+
+def test_session_rotates_and_routes_around_bad_proxies():
+    async def scenario(origin):
+        proxy = await AuthProxy({"anna": "pw", "boris": "pw"}).start()
+        try:
+            good = {f"anna@127.0.0.1:{proxy.port}", f"boris@127.0.0.1:{proxy.port}"}
+            pool = ProxyPool(
+                [
+                    f"http://127.0.0.1:{closed_port()}",  # Down.
+                    f"http://anna:WRONG@127.0.0.1:{proxy.port}",  # Rejected credentials.
+                    proxy.url("anna"),
+                    proxy.url("boris"),
+                ],
+                max_failures=2,
+                cooldown=300,
+            )
+            async with AsyncSession(proxy=pool, retry=3, timeout=15) as session:
+                responses = [await session.get(origin.url("/headers")) for _ in range(12)]
+                assert all(response.status_code == 200 for response in responses)
+                assert {response.proxy for response in responses} == good
+                used = {response.json()["headers"]["x-proxy-user"] for response in responses}
+                assert used == {"anna", "boris"}
+                assert max(response.attempts for response in responses) > 1, "bad ones were tried"
+                assert all(response.attempts == 1 for response in responses[-4:]), (
+                    "resting proxies are no longer tried"
+                )
+                down, rejected, anna, boris = pool.stats()
+                assert down.resting > 0 and down.succeeded == 0 and down.failed == 2
+                assert rejected.resting > 0 and rejected.failed == 2
+                assert anna.succeeded + boris.succeeded == 12
+                assert anna.resting == boris.resting == 0 and anna.average_seconds > 0
+                assert pool.available == 2
+
+                # Every proxy is an identity of its own: separate cookie jars.
+                await session.get(origin.url("/cookie"))
+                await session.get(origin.url("/cookie"))
+                cookies = await session.get_cookies()
+                assert len({cookie["value"] for cookie in cookies}) == 2
+        finally:
+            await proxy.close()
+
+    run(scenario)
+
+
+def test_without_retry_a_bad_proxy_is_an_error_and_is_counted():
+    async def scenario(origin):
+        proxy = await AuthProxy({"anna": "pw"}).start()
+        try:
+            listed = [f"http://127.0.0.1:{closed_port()}", proxy.url("anna")]
+            pool = ProxyPool(listed, max_failures=1)
+            async with AsyncSession(proxy=pool, timeout=15) as session:
+                with pytest.raises(ProxyError):
+                    await session.get(origin.url("/"))
+                assert (await session.get(origin.url("/"))).proxy.startswith("anna@")
+                refused = await session.get(origin.url("/status/429"))
+                assert refused.status_code == 429 and refused.proxy.startswith("anna@")
+            down, anna = pool.stats()
+            assert (down.failed, down.succeeded) == (1, 0) and down.resting > 0
+            assert (anna.failed, anna.succeeded) == (1, 1), "a 429 counts against its proxy"
+        finally:
+            await proxy.close()
+
+    run(scenario)
+
+
+def test_large_pool_keeps_a_bounded_number_of_contexts(monkeypatch):
+    monkeypatch.setattr(session_module, "_MAX_CONTEXTS", 2)
+
+    async def scenario(origin):
+        users = {f"user{index}": "pw" for index in range(5)}
+        proxy = await AuthProxy(users).start()
+        try:
+            async with AsyncSession(proxy=[proxy.url(user) for user in users]) as session:
+                for _ in range(10):
+                    response = await session.get(origin.url("/headers"))
+                    assert response.status_code == 200
+                    assert len(session._contexts) <= 2
+                served = {user for user, _, _ in proxy.served}
+                assert served == set(users), "every proxy was still used"
+        finally:
+            await proxy.close()
+
+    run(scenario)
+
+
+def test_blocking_session_with_a_pool():
+    with Served({"anna": "pw"}) as (origin, proxy):
+        pool = ProxyPool([f"http://127.0.0.1:{closed_port()}", proxy.url("anna")])
+        with Session(proxy=pool, retry=2, timeout=15) as session:
+            response = session.get(origin.url("/headers"))
+            assert response.status_code == 200 and response.proxy.startswith("anna@")

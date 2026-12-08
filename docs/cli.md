@@ -1,0 +1,102 @@
+# Command line
+
+```bash
+leanpage <command> [options]
+python -m leanpage <command> [options]      # the same, without the script on PATH
+```
+
+## `leanpage doctor`
+
+Checks that this machine can render pages: finds the browser, starts it the way a session
+would, reads its version, stops it. Prints a JSON report and exits with 0 when everything is
+ready, 1 otherwise. `problems` lists what is wrong in plain words.
+
+```bash
+leanpage doctor
+leanpage doctor --no-launch       # only look, do not start Chromium
+```
+
+Run it first on every new server, and in the health check of a container image.
+
+## `leanpage get URL`
+
+Loads a page in a session and prints its HTML: rendered, or with `--mode raw` as the server
+sent it.
+
+```bash
+leanpage get https://example.com
+leanpage get https://example.com -o page.html
+leanpage get https://example.com --mode raw
+leanpage get https://example.com --mode fast --wait-for ".price"
+leanpage get https://example.com --wait-for ".price" --timeout 20
+leanpage get https://example.com --screenshot page.png --full-page --viewport 1280x800
+leanpage get https://example.com --pdf page.pdf
+leanpage get https://example.com --eval "document.title"
+leanpage get https://example.com --selector "h1"
+leanpage get https://example.com -H "Accept-Language: de" -H "X-Token: abc"
+leanpage get https://example.com --proxy-file proxies.txt --retry 3
+```
+
+| Option | Meaning |
+| --- | --- |
+| `-o`, `--output FILE` | Write the HTML to a file instead of stdout. |
+| `--mode` | `full` (default), `fast` or `raw`. See [speed.md](speed.md). |
+| `--wait-until` | `commit`, `domcontentloaded`, `load` or `networkidle`. Default: `load`, in fast mode `domcontentloaded`. |
+| `--wait-for CSS` | Wait until this selector appears. |
+| `--timeout SECONDS` | Per attempt. Default 30. |
+| `--retry N` | Extra attempts on failure. Default 0. |
+| `--proxy PROXY` | One proxy. Default: `$LEANPAGE_PROXY`. |
+| `--proxy-file FILE` | A file with one proxy per line, rotated. |
+| `-H`, `--header "Name: value"` | A request header. Repeatable. |
+| `--insecure` | Accept invalid TLS certificates. |
+| `--all-resources` | Block no resource type: also load images, media and fonts, and in fast mode stylesheets. |
+| `--viewport WxH` | Page size in CSS pixels. |
+| `--screenshot PNG` | Save a screenshot. With `--full-page`, of the whole page. |
+| `--pdf PDF` | Save the page as PDF. |
+| `--eval JS` | Run JavaScript in the page and print its JSON result instead of the HTML. |
+| `--selector CSS` | Print the text of matching elements as JSON. Needs the `parse` extra. |
+
+`--eval`, `--screenshot`, `--pdf`, `--viewport` and `--wait-for` need a rendered page: with
+`--mode raw` they end with exit code 2 before anything is loaded.
+
+A line on stderr reports what happened:
+
+```
+leanpage: HTTP 200; 0.42s; 2 attempts; via user@host:8080
+```
+
+Prefer `LEANPAGE_PROXY` over `--proxy` for a proxy with a password: command-line arguments
+are visible to every user of the machine in the process list. The password is never printed.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | A complete page with a status below 400. |
+| 1 | The page was printed, but its status is 400 or more, or it was still loading at the timeout. |
+| 2 | Nothing to print: timeout, proxy failure, invalid argument. The reason is on stderr. |
+| 130 | Interrupted with Ctrl+C. |
+
+## `leanpage sweep`
+
+Removes browser profiles left behind by processes that were killed. A profile whose owner is
+alive is never touched. Without `--temp-dir` it looks where sessions would create theirs.
+
+```bash
+leanpage sweep
+leanpage sweep --temp-dir /var/tmp/leanpage
+```
+
+Every Chromium start does this anyway; the command is for a cron job or for a look after an
+incident. See [cleanup.md](cleanup.md).
+
+## Commands of the interactive API
+
+These need `pip install "leanpage[full]"` and are described in [browser-api.md](browser-api.md).
+
+```bash
+leanpage http URL                    # plain HTTP request, no browser
+leanpage render URL --privacy        # a page with a generated privacy profile
+leanpage render URL --auto-turnstile --turnstile-timeout 25
+leanpage fingerprint --seed demo     # print the profile a seed generates
+```

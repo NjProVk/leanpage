@@ -1,0 +1,136 @@
+import asyncio
+import contextlib
+import inspect
+import itertools
+import json
+import logging
+from collections import defaultdict
+from collections.abc import Callable
+from typing import Any
+
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+
+from .errors import BrowserClosedError, ProtocolError
+
+log = logging.getLogger(__name__)
+
+
+class CDP:
+    """One multiplexed WebSocket, bounded command deadlines, flattened target sessions."""
+
+    def __init__(self, websocket, timeout: float):
+        self.websocket = websocket
+        self.timeout = timeout
+        self._ids = itertools.count(1)
+        self._pending: dict[int, asyncio.Future] = {}
+        self._listeners: dict[tuple, list[Callable]] = defaultdict(list)
+        self._tasks: set[asyncio.Task] = set()
+        self._closed = False
+        self._reader = asyncio.create_task(self._read(), name="leanpage-cdp")
+
+    @classmethod
+    async def open(cls, url: str, timeout: float) -> "CDP":
+        websocket = await connect(
+            url,
+            proxy=None,
+            max_size=64 * 1024 * 1024,
+            open_timeout=timeout,
+            close_timeout=2,
+            compression=None,
+        )
+        return cls(websocket, timeout)
+
+    def on(self, method: str, callback: Callable, session: str | None = None) -> Callable:
+        key = (session, method)
+        self._listeners[key].append(callback)
+
+        def remove():
+            listeners = self._listeners.get(key, [])
+            if callback in listeners:
+                listeners.remove(callback)
+            if not listeners:
+                self._listeners.pop(key, None)
+
+        return remove
+
+    async def send(
+        self,
+        method: str,
+        params: dict | None = None,
+        session: str | None = None,
+        timeout: float | None = None,
+    ) -> dict:
+        if self._closed:
+            raise BrowserClosedError("Chromium connection is closed")
+        message_id = next(self._ids)
+        message: dict[str, Any] = {"id": message_id, "method": method, "params": params or {}}
+        if session:
+            message["sessionId"] = session
+        future = asyncio.get_running_loop().create_future()
+        self._pending[message_id] = future
+        try:
+            async with asyncio.timeout(self.timeout if timeout is None else timeout):
+                await self.websocket.send(json.dumps(message))
+                reply = await future
+            if "error" in reply:
+                raise ProtocolError(method, reply["error"])
+            return reply.get("result", {})
+        except ConnectionClosed as exc:
+            # send() can race the reader noticing a manually closed browser.
+            self._closed = True
+            raise BrowserClosedError("Chromium connection is closed") from exc
+        finally:
+            self._pending.pop(message_id, None)
+            if not future.done():
+                future.cancel()
+
+    def _task_done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and task.exception():
+            log.warning("CDP event handler failed: %s", type(task.exception()).__name__)
+
+    async def _read(self) -> None:
+        try:
+            async for raw in self.websocket:
+                message = json.loads(raw)
+                if "id" in message:
+                    future = self._pending.get(message["id"])
+                    if future and not future.done():
+                        future.set_result(message)
+                    continue
+                key = (message.get("sessionId"), message.get("method"))
+                for callback in tuple(self._listeners.get(key, ())):
+                    try:
+                        result = callback(message.get("params", {}))
+                        if inspect.isawaitable(result):
+                            task = asyncio.create_task(result)
+                            self._tasks.add(task)
+                            task.add_done_callback(self._task_done)
+                    except Exception as exc:
+                        log.warning("CDP event callback failed: %s", type(exc).__name__)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.debug("Chromium transport ended: %s", type(exc).__name__)
+        finally:
+            self._closed = True
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(BrowserClosedError("Chromium disconnected"))
+
+    async def close(self) -> None:
+        self._closed = True
+        try:
+            async with asyncio.timeout(2.5):
+                await self.websocket.close()
+        finally:
+            self._reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._reader
+            tasks = tuple(self._tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._listeners.clear()

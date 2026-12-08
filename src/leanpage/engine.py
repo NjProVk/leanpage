@@ -1,0 +1,519 @@
+"""The shared Chromium behind every session: started on demand, restarted after a crash."""
+
+import asyncio
+import atexit
+import contextlib
+import logging
+import os
+from collections import Counter
+from dataclasses import dataclass, field, replace
+
+from .chromium import Chromium
+from .errors import BrowserClosedError, LeanpageError
+
+log = logging.getLogger("leanpage")
+
+# What a server does not need: less background work, fewer processes, no traffic of
+# Chromium's own through the session proxies.
+LEAN_ARGS = (
+    "--no-startup-window",  # No idle tab, and so no renderer, while nothing is loading.
+    # Headless reports an 800x600 screen by default, smaller than our 1366x768 window.
+    "--screen-info={1920x1080}",
+    "--disable-extensions",
+    # Built-in extensions run one process per browser context: 40 sessions, 40 processes.
+    "--disable-component-extensions-with-background-pages",
+    "--disable-breakpad",
+    "--disable-hang-monitor",
+    "--disable-client-side-phishing-detection",
+    "--disable-domain-reliability",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-search-engine-choice-screen",
+    "--disable-site-isolation-trials",
+    "--no-pings",
+    "--no-service-autorun",
+    "--disable-features="
+    + ",".join(
+        (
+            "PreconnectToSearch",  # Otherwise every proxied context keeps dialling google.com.
+            "IsolateOrigins",  # One renderer per tab instead of one per embedded site.
+            "site-per-process",
+            "PreloadTopChromeWebUI",  # Renderers for browser UI nobody will ever look at.
+            # Both make Chromium start a new renderer process for every navigation in a tab
+            # and keep the previous page in memory. A reused tab wants neither.
+            "BackForwardCache",
+            "ProactivelySwapBrowsingInstance",
+            "WebUIOmniboxPopup",
+            "Translate",
+            "MediaRouter",
+            "OptimizationHints",
+            "AutofillServerCommunication",
+            "CertificateTransparencyComponentUpdater",
+            "InterestFeedContentSuggestions",
+        )
+    ),
+)
+
+
+def _env_flag(name: str) -> bool | None:
+    value = os.environ.get(name, "").strip().lower()
+    if not value:
+        return None
+    return value not in {"0", "false", "no", "off"}
+
+
+def _default_ttl() -> float:
+    try:
+        return max(0.0, float(os.environ["LEANPAGE_TAB_TTL"]))
+    except (KeyError, ValueError):
+        return 3.0
+
+
+def _default_pages() -> int:
+    asked = os.environ.get("LEANPAGE_MAX_PAGES", "").strip()
+    if asked.isdigit() and int(asked) > 0:
+        return int(asked)
+    return max(2, min(8, os.cpu_count() or 2))
+
+
+@dataclass(frozen=True)
+class Options:
+    max_pages: int = field(default_factory=_default_pages)
+    executable: str | None = None  # LEANPAGE_EXECUTABLE is read where the browser is found.
+    headless: bool = True
+    temp_dir: str | None = field(default_factory=lambda: os.environ.get("LEANPAGE_TEMP_DIR"))
+    sandbox: bool | None = field(default_factory=lambda: _env_flag("LEANPAGE_SANDBOX"))
+    args: tuple[str, ...] = ()
+    tab_ttl: float = field(default_factory=_default_ttl)
+
+
+_options: Options | None = None
+
+
+def options() -> Options:
+    global _options
+    if _options is None:
+        _options = Options()
+    return _options
+
+
+def configure(**changes) -> None:
+    """Process-wide engine settings. They apply to the next Chromium start.
+
+    max_pages   tabs loading at the same time, across all sessions; more requests queue.
+                Default: the CPU count, between 2 and 8. Environment: LEANPAGE_MAX_PAGES.
+    executable  path to Chrome/Chromium/Edge. Default: found automatically.
+                Environment: LEANPAGE_EXECUTABLE.
+    headless    False shows a window; needs a display.
+    temp_dir    parent directory for the temporary profile. Default: the system one.
+                Environment: LEANPAGE_TEMP_DIR.
+    sandbox     None keeps Chromium's sandbox except as root on Linux, where it cannot
+                start. False always adds --no-sandbox. Environment: LEANPAGE_SANDBOX=0.
+    args        extra Chromium command-line switches.
+    tab_ttl     seconds an emptied tab waits for the next request of its session before it
+                is closed. Reusing a tab avoids starting a renderer process, which is most of
+                a page load's overhead; a waiting tab holds about 55 MB. 0 closes tabs at
+                once: every request then gets a new one. Default 3.
+                Environment: LEANPAGE_TAB_TTL.
+    """
+    global _options
+    unknown = changes.keys() - Options.__dataclass_fields__.keys()
+    if unknown:
+        raise TypeError(f"Unknown engine option(s): {', '.join(sorted(unknown))}")
+    if "args" in changes:
+        changes["args"] = tuple(changes["args"])
+    updated = replace(options(), **changes)
+    if updated.max_pages < 1 or updated.tab_ttl < 0:
+        raise ValueError("max_pages must be positive and tab_ttl not negative")
+    _options = updated
+
+
+_background: set[asyncio.Task] = set()
+
+
+def spawn(awaitable) -> asyncio.Task:
+    """Best-effort cleanup that must not be lost when its caller is cancelled."""
+    task = asyncio.ensure_future(awaitable)
+    _background.add(task)
+    task.add_done_callback(_finished)
+    return task
+
+
+def _finished(task: asyncio.Task) -> None:
+    _background.discard(task)
+    if not task.cancelled():
+        task.exception()  # Retrieved: a failed cleanup of something already gone is fine.
+
+
+def settled() -> bool:
+    """True when no background cleanup is still running. For tests and orderly shutdowns."""
+    return not _background
+
+
+async def create(cdp, method: str, params: dict, undo) -> dict:
+    """Create a browser object. If we are cancelled before the reply, undo it on arrival.
+
+    Without this a cancelled request could leave a tab nobody knows the id of.
+    """
+    task = asyncio.ensure_future(cdp.send(method, params))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+
+        def late(done: asyncio.Task) -> None:
+            if not done.cancelled() and done.exception() is None and not cdp._closed:
+                spawn(cdp.send(*undo(done.result()), timeout=5))
+
+        task.add_done_callback(late)
+        raise
+
+
+class Engine:
+    """The Chromium of one event loop, shared by all its sessions."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop):
+        self.loop = loop
+        self.options = options()
+        self.slots = asyncio.Semaphore(self.options.max_pages)
+        self.lock = asyncio.Lock()
+        self.sessions: set = set()
+        self.closing: set[asyncio.Task] = set()
+        self.chromium: Chromium | None = None
+        self.cdp = None
+        self.generation = 0  # Counts Chromium starts; contexts of an older one are gone.
+        self.pages = 0  # Page loads started, for stats().
+        self.waiting = 0  # Requests queued for a tab.
+        # The same queue by session and proxy: whose tab is worth keeping, whose is not.
+        self.wanted: Counter = Counter()
+        self.tabs = 0  # Tabs that exist in this Chromium: loading and parked.
+        # Emptied tabs waiting for the next request of their context, oldest first.
+        self.parked: dict[str, list] = {}
+        # Tabs being emptied right now, as futures: a request for the same context waits the
+        # few milliseconds for one of them rather than paying for a new renderer process.
+        self.emptying: dict[str, list[asyncio.Future]] = {}
+        self._reaper: asyncio.TimerHandle | None = None
+        self._identity: asyncio.Task | None = None
+
+    @property
+    def alive(self) -> bool:
+        return self.cdp is not None and not self.cdp._closed
+
+    async def connect(self):
+        if self.alive:
+            return self.cdp
+        async with self.lock:
+            if self.alive:
+                return self.cdp
+            await self._stop()  # A crashed Chromium still owns a process tree and a profile.
+            chosen = self.options
+            chromium = Chromium(
+                executable=chosen.executable,
+                headless=chosen.headless,
+                privacy=True,  # Never let WebRTC go around a session proxy.
+                mask_automation=True,
+                temp_dir=chosen.temp_dir,
+                window_size=(1366, 768),
+                sandbox=chosen.sandbox,
+                args=(*LEAN_ARGS, *chosen.args),
+            )
+            self.chromium = chromium
+            try:
+                cdp = await chromium.start()
+            except BaseException:
+                self.chromium = None
+                await chromium.close()
+                raise
+            # Read in the background: the first tab is created meanwhile, not afterwards.
+            self._identity = (
+                asyncio.ensure_future(self._identify(chromium)) if chosen.headless else None
+            )
+            self.cdp = cdp
+            self.generation += 1
+            return cdp
+
+    @staticmethod
+    async def _identify(chromium: Chromium) -> dict | None:
+        """Headless Chromium names itself in the User-Agent; report the regular product."""
+        try:
+            identity = await chromium.native_user_agent()
+        except BrowserClosedError:
+            return None  # Stopped or crashed meanwhile; a new start reads it again.
+        except (LeanpageError, TimeoutError, KeyError) as exc:
+            log.warning("Keeping the headless User-Agent: %r", exc)
+            return None
+        metadata = identity.get("userAgentMetadata", {})
+        for brands in (metadata.get("brands", ()), metadata.get("fullVersionList", ())):
+            for brand in brands:
+                if "Headless" in brand.get("brand", ""):
+                    brand["brand"] = "Google Chrome"
+        return identity
+
+    async def identity(self) -> dict | None:
+        """The User-Agent override every tab gets, once it is known."""
+        task = self._identity
+        if task is None:
+            return None
+        try:
+            return await asyncio.shield(task)  # One request being cancelled must not cancel it.
+        except asyncio.CancelledError:
+            if task.cancelled() and not asyncio.current_task().cancelling():
+                return None  # The browser is being stopped; the request finds that out next.
+            raise
+
+    async def _stop(self) -> None:
+        if self._reaper:
+            self._reaper.cancel()
+            self._reaper = None
+        for tabs in self.parked.values():
+            for tab in tabs:
+                tab.closed = True  # Gone with its Chromium; nothing to send.
+        self.parked.clear()
+        for futures in self.emptying.values():
+            for handoff in futures:
+                if not handoff.done():
+                    handoff.set_result(None)
+        self.emptying.clear()
+        self.tabs = 0
+        identity, self._identity = self._identity, None
+        if identity is not None and not identity.done():
+            identity.cancel()  # It talks to the browser that is about to go.
+            await asyncio.gather(identity, return_exceptions=True)
+        chromium, self.chromium, self.cdp = self.chromium, None, None
+        if chromium:
+            try:
+                await chromium.close()
+            except Exception as exc:  # Its lock is released; the next start sweeps the rest.
+                log.warning("Chromium cleanup was incomplete: %r", exc)
+
+    async def take_slot(self, key) -> None:
+        self.waiting += 1
+        self.wanted[key] += 1
+        try:
+            await self.slots.acquire()
+        finally:
+            self.waiting -= 1
+            self.wanted[key] -= 1
+            if not self.wanted[key]:
+                del self.wanted[key]
+        self.pages += 1
+
+    def _gone(self, tab) -> None:
+        if tab.cdp is self.cdp:  # A tab of an earlier Chromium was never counted here.
+            self.tabs -= 1
+
+    async def checkout(self, context: str, make):
+        """A tab for this context: one that is parked for it, or a new one from `make()`."""
+        waiting = self.parked.get(context)
+        while waiting:
+            tab = waiting.pop()  # The most recently used: the others may age out.
+            if not waiting:
+                self.parked.pop(context, None)
+            if tab.reusable:
+                return tab
+            self._gone(tab)
+            spawn(tab.close())
+        returning = self.emptying.get(context)
+        if returning:
+            handoff = returning.pop(0)
+            if not returning:
+                del self.emptying[context]
+            try:
+                tab = await asyncio.shield(handoff)
+            except asyncio.CancelledError:
+                handoff.add_done_callback(self._unclaimed)  # Nobody is waiting for it now.
+                raise
+            if tab is not None and tab.reusable:
+                return tab
+        if self.tabs >= self.options.max_pages:
+            self._evict()  # Never more renderers than max_pages: a parked one makes room.
+        tab = make()
+        self.tabs += 1
+        try:
+            await tab.create()
+        except BaseException:
+            self._gone(tab)
+            spawn(tab.close())
+            raise
+        return tab
+
+    def _park(self, tab) -> None:
+        tab.idle_since = self.loop.time()
+        self.parked.setdefault(tab.context, []).append(tab)
+        if self._reaper is None:
+            self._reaper = self.loop.call_later(self.options.tab_ttl, self._reap)
+
+    def _unclaimed(self, handoff: asyncio.Future) -> None:
+        tab = None if handoff.cancelled() else handoff.result()
+        if tab is None:
+            return
+        if self._keeps(tab):
+            self._park(tab)
+        else:
+            self._gone(tab)
+            spawn(tab.close())
+
+    def _evict(self) -> None:
+        # A tab whose session has a request queued is the last one to give up.
+        oldest = min(
+            (tabs[0] for tabs in self.parked.values() if tabs),
+            key=lambda tab: (tab.key in self.wanted, tab.idle_since),
+            default=None,
+        )
+        if oldest is None:
+            return
+        tabs = self.parked[oldest.context]
+        tabs.remove(oldest)
+        if not tabs:
+            del self.parked[oldest.context]
+        self._gone(oldest)
+        spawn(oldest.close())
+
+    def give_back(self, tab, reusable: bool) -> None:
+        """A request is over. Its slot is free once the tab is emptied or closed."""
+        handoff = None
+        # When other sessions are queued and this one is not, its tab would be pushed out
+        # by the next request anyway: closing it now saves emptying it first.
+        crowded = self.waiting and tab.key not in self.wanted
+        if reusable and not crowded and self._keeps(tab):
+            # Announced before this function returns: the caller's very next request must
+            # already see that a tab is on its way back.
+            handoff = self.loop.create_future()
+            self.emptying.setdefault(tab.context, []).append(handoff)
+        task = asyncio.ensure_future(self._settle(tab, handoff))
+        self.closing.add(task)
+        task.add_done_callback(self._dismissed)
+
+    def _keeps(self, tab) -> bool:
+        return (
+            self.options.tab_ttl > 0
+            and tab.cdp is self.cdp
+            and tab.reusable
+            and not getattr(tab.owner, "_closed", False)
+        )
+
+    async def _settle(self, tab, handoff: asyncio.Future | None) -> None:
+        if handoff is None:
+            self._gone(tab)
+            await tab.close()
+            return
+        kept = False
+        try:
+            # The session may have closed since the tab was given back. Its context is
+            # then gone, and a command to the tab would wait for an answer that never comes.
+            if self._keeps(tab):
+                await tab.empty()
+                kept = self._keeps(tab)
+        except (LeanpageError, TimeoutError):
+            pass
+        finally:
+            listed = self.emptying.get(tab.context, [])
+            claimed = handoff not in listed  # A request took it and is waiting for the tab.
+            if not claimed:
+                listed.remove(handoff)
+                if not listed:
+                    self.emptying.pop(tab.context, None)
+            if claimed and not handoff.done():
+                handoff.set_result(tab if kept else None)
+            elif kept:
+                self._park(tab)
+        if not kept:
+            self._gone(tab)
+            await tab.close()
+
+    def _reap(self) -> None:
+        """Close tabs nobody came back for."""
+        self._reaper = None
+        now = self.loop.time()
+        ttl = self.options.tab_ttl
+        soonest = None
+        for context in tuple(self.parked):
+            tabs = self.parked[context]
+            while tabs and tabs[0].idle_since + ttl <= now:
+                tab = tabs.pop(0)
+                self._gone(tab)
+                spawn(tab.close())
+            if not tabs:
+                del self.parked[context]
+            elif soonest is None or tabs[0].idle_since < soonest:
+                soonest = tabs[0].idle_since
+        if soonest is not None:
+            self._reaper = self.loop.call_later(max(0.05, soonest + ttl - now), self._reap)
+
+    def forget(self, contexts) -> None:
+        """A session is closing: its parked tabs go with its contexts."""
+        for context in contexts:
+            for tab in self.parked.pop(context, ()):
+                self._gone(tab)
+                spawn(tab.close())
+
+    def _dismissed(self, task: asyncio.Task) -> None:
+        self.closing.discard(task)
+        self.slots.release()
+        if not task.cancelled():
+            task.exception()
+
+    async def release(self, session) -> None:
+        self.sessions.discard(session)
+        if self.sessions:
+            return
+        async with self.lock:
+            if self.sessions:
+                return  # A new session arrived while we waited: keep its browser.
+            if self.closing:
+                await asyncio.gather(*tuple(self.closing), return_exceptions=True)
+            await self._stop()
+        if not self.sessions and _engines.get(self.loop) is self:
+            del _engines[self.loop]
+
+    def abandon(self) -> None:
+        """No event loop any more: kill the tree and remove the profile synchronously."""
+        chromium, self.chromium, self.cdp = self.chromium, None, None
+        if chromium:
+            with contextlib.suppress(Exception):
+                chromium.kill()
+
+    def snapshot(self) -> dict:
+        chromium = self.chromium
+        return {
+            "running": self.alive,
+            "pid": chromium.process.pid if self.alive and chromium.process else None,
+            "profile": str(chromium.profile_path) if self.alive else None,
+            "sessions": len(self.sessions),
+            "open_tabs": self.options.max_pages - self.slots._value,
+            "idle_tabs": sum(len(tabs) for tabs in self.parked.values()),
+            "queued": self.waiting,
+            "max_pages": self.options.max_pages,
+            "pages_loaded": self.pages,
+            "chromium_starts": self.generation,
+        }
+
+
+_engines: dict[asyncio.AbstractEventLoop, Engine] = {}
+
+
+def engine_for_running_loop() -> Engine:
+    loop = asyncio.get_running_loop()
+    for stale in [known for known in _engines if known.is_closed()]:
+        _engines.pop(stale).abandon()  # Sessions left open when their loop ended.
+    engine = _engines.get(loop)
+    if engine is None:
+        engine = _engines[loop] = Engine(loop)
+    return engine
+
+
+def stats() -> list[dict]:
+    """What the shared Chromium is doing right now, one entry per event loop in use.
+
+    Normally that is one entry, or none while no session has made a request. Keys: running,
+    pid, profile, sessions, open_tabs (loading now), idle_tabs (emptied, waiting for their
+    session's next request), queued, max_pages, pages_loaded, chromium_starts (above 1 means
+    Chromium died and was replaced).
+    """
+    return [engine.snapshot() for engine in tuple(_engines.values())]
+
+
+@atexit.register
+def _shutdown() -> None:
+    for engine in tuple(_engines.values()):
+        engine.abandon()
+    _engines.clear()

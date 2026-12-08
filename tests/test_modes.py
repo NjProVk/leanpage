@@ -1,0 +1,303 @@
+"""The three modes: full page, fast page, and raw bytes without any rendering."""
+
+import asyncio
+import time
+from dataclasses import replace
+
+import pytest
+
+import leanpage
+from helpers import Served, run, settle
+from leanpage import TRACKERS, AsyncSession, RequestTimeout, Session
+from leanpage.response import decode
+from leanpage.tab import _url_matcher
+from servers import PIXEL, AuthProxy
+
+
+def asked(origin) -> list[str]:
+    """Paths the site was asked for, without the icon Chromium fetches on its own account."""
+    return [path for path in origin.paths() if path != "/favicon.ico"]
+
+
+async def page_targets(engine, at_most: int | None = None) -> list[dict]:
+    """Tabs Chromium has. It closes them a moment after saying so, hence the patience."""
+    for _ in range(40):
+        targets = (await engine.cdp.send("Target.getTargets"))["targetInfos"]
+        pages = [target for target in targets if target["type"] == "page"]
+        if at_most is None or len(pages) <= at_most:
+            break
+        await asyncio.sleep(0.05)
+    return pages
+
+
+def test_raw_returns_what_the_server_sent():
+    async def scenario(origin):
+        async with AsyncSession(mode="raw", headers={"X-Session": "one"}) as session:
+            page = await session.get(origin.url("/"))
+            assert page.status_code == 200 and page.mode == "raw" and page.complete
+            assert page.headers["x-origin"] == "yes"
+            assert "<script src=" in page.text, "the source, as sent"
+            assert 'id="js"' not in page.text and "data-app" not in page.text, "no script ran"
+            assert asked(origin) == ["/"], "nothing but the document was requested"
+            assert page.content == page.text.encode()
+
+            image = await session.get(origin.url("/pixel.png"))
+            assert image.content == PIXEL, "bytes must arrive untouched"
+            assert image.headers["content-type"] == "image/png"
+
+            echo = (await session.get(origin.url("/headers"), params={"q": "1"})).json()
+            assert echo["method"] == "GET" and echo["headers"]["x-session"] == "one"
+            # A raw fetch is a real navigation as far as the server can tell.
+            assert echo["headers"]["sec-fetch-dest"] == "document"
+            assert echo["headers"]["sec-fetch-mode"] == "navigate"
+            assert "headless" not in echo["headers"]["user-agent"].lower()
+
+            posted = (await session.post(origin.url("/headers"), json={"k": 1})).json()
+            assert posted["method"] == "POST" and posted["body"] == '{"k": 1}'
+
+            redirected = await session.get(origin.url("/redirect"))
+            assert redirected.status_code == 200 and redirected.url == origin.url("/")
+            missing = await session.get(origin.url("/status/404"))
+            assert missing.status_code == 404 and "status 404" in missing.text
+            accented = await session.get(origin.url("/latin1"))
+            assert "café über" in accented.text
+            assert accented.content == "<html><body>café über</body></html>".encode("latin-1")
+
+            with pytest.raises(RequestTimeout):
+                await session.get(origin.url("/hang"), timeout=1)
+            for option in (
+                {"wait_for": "p"},
+                {"evaluate": "1"},
+                {"screenshot": True},
+                {"pdf": True},
+            ):
+                with pytest.raises(ValueError, match="raw mode"):
+                    await session.get(origin.url("/"), **option)
+            # One request can still ask for a page.
+            rendered = await session.get(origin.url("/"), mode="full", wait_for="#js")
+            assert rendered.mode == "full" and 'id="js"' in rendered.text
+
+    run(scenario)
+    with pytest.raises(ValueError):
+        AsyncSession(mode="turbo")
+
+
+def test_raw_and_rendered_requests_share_cookies_and_proxy():
+    async def scenario(origin):
+        proxy = await AuthProxy({"anna": "pw"}).start()
+        try:
+            async with AsyncSession(proxy=proxy.url("anna")) as session:
+                await session.get(origin.url("/cookie"))  # A rendered page sets the cookie...
+                echo = (await session.get(origin.url("/headers"), mode="raw")).json()
+                assert echo["headers"]["cookie"].startswith("sid="), "...a raw fetch sends it"
+                assert echo["headers"]["x-proxy-user"] == "anna"
+                (cookie,) = await session.get_cookies()
+                # And the other way round.
+                async with AsyncSession(proxy=proxy.url("anna"), mode="raw") as other:
+                    await other.get(origin.url("/cookie"))
+                    seen = (await other.get(origin.url("/headers"), mode="full")).json()
+                    assert seen["headers"]["cookie"].startswith("sid=")
+                    assert seen["headers"]["cookie"] != f"sid={cookie['value']}", "own jar"
+        finally:
+            await proxy.close()
+
+    run(scenario)
+
+
+def test_decoding_raw_bodies():
+    assert decode("café".encode(), "text/html; charset=utf-8") == "café"
+    assert decode("café".encode("cp1252"), 'text/html; charset="windows-1252"') == "café"
+    assert decode(b"\xef\xbb\xbfhi", "text/plain") == "hi"
+    assert decode("привет".encode("utf-16"), "") == "привет"
+    russian = '<html><head><meta charset="windows-1251"></head>привет'.encode("cp1251")
+    assert decode(russian, "text/html").endswith("привет")
+    assert decode(b"plain", "text/html; charset=no-such-charset") == "plain"
+    assert decode(b"\xff\xfe\xfd", "application/octet-stream")  # Never raises.
+
+
+def test_fast_mode_reads_early_and_skips_what_content_does_not_need():
+    async def scenario(origin):
+        async with AsyncSession(timeout=20) as session:
+            full = await session.get(origin.url("/styled"), wait_until="networkidle")
+            assert 'id="scripted"' in full.text and 'data-tracked="yes"' in full.text
+            assert "/style.css" in origin.paths() and "/tracker.js" in origin.paths()
+
+            origin.hits.clear()
+            block = ["*/tracker.js"]
+            fast = await session.get(origin.url("/styled"), mode="fast", block_urls=block)
+            assert fast.mode == "fast" and fast.complete
+            assert 'id="scripted"' in fast.text, "scripts still run: they build the content"
+            await asyncio.sleep(0.3)
+            assert "/style.css" not in origin.paths(), "stylesheets are skipped"
+            assert "/tracker.js" not in origin.paths(), "blocked URLs are never requested"
+
+            # Fast mode does not wait for `load`: a script that never arrives is no obstacle.
+            started = time.perf_counter()
+            early = await session.get(origin.url("/never-loads"), mode="fast")
+            assert early.complete and 'id="early"' in early.text
+            assert time.perf_counter() - started < 5
+            late = await session.get(origin.url("/late"), mode="fast", wait_for="#late")
+            assert 'id="late"' in late.text
+            # What the request asks for beats what the mode implies. Waiting for `load`
+            # makes sure the stylesheet and the script were asked for before the page is read.
+            origin.hits.clear()
+            await session.get(
+                origin.url("/styled"),
+                mode="fast",
+                block_resources=(),
+                block_urls=(),
+                wait_until="load",
+            )
+            assert "/style.css" in origin.paths() and "/tracker.js" in origin.paths()
+
+        async with AsyncSession(mode="fast", block_urls="*/tracker.js") as fast_session:
+            origin.hits.clear()
+            page = await fast_session.get(origin.url("/styled"))
+            assert page.mode == "fast" and 'id="scripted"' in page.text
+            await asyncio.sleep(0.3)
+            assert asked(origin) == ["/styled"]
+
+    run(scenario)
+
+
+def test_a_revisited_page_is_asked_for_again_unless_told_otherwise():
+    async def scenario(origin):
+        for mode in ("full", "raw"):
+            origin.counts.clear()
+            async with AsyncSession(mode=mode) as session:
+                first = await session.get(origin.url("/cached"))
+                assert "visit 1" in first.text
+                assert "cache-control" not in origin.last["/cached"], "a first visit is untouched"
+                again = await session.get(origin.url("/cached"))
+                assert "visit 2" in again.text, "a cached page must not be served stale"
+                assert origin.last["/cached"]["cache-control"] == "max-age=0"
+                if mode == "full":
+                    # The cache may answer when that is what was asked for.
+                    stale = await session.get(origin.url("/cached"), fresh=False)
+                    assert "visit 2" in stale.text and origin.counts["cached"] == 2
+                mine = {"Cache-Control": "no-cache"}
+                await session.get(origin.url("/cached"), headers=mine)
+                assert origin.last["/cached"]["cache-control"] == "no-cache", "yours wins"
+
+        origin.counts.clear()
+        async with AsyncSession(fresh=False) as relaxed:
+            await relaxed.get(origin.url("/cached"))
+            assert "visit 1" in (await relaxed.get(origin.url("/cached"))).text
+            assert origin.counts["cached"] == 1
+
+    run(scenario)
+
+
+def test_tracker_patterns():
+    matcher = _url_matcher(TRACKERS)
+    for url in (
+        "https://www.google-analytics.com/analytics.js",
+        "https://google-analytics.com/collect?v=1",
+        "https://www.googletagmanager.com/gtm.js?id=GTM-X",
+        "https://stats.g.doubleclick.net/j/collect",
+        "http://mc.yandex.ru/metrika/tag.js",
+    ):
+        assert matcher.fullmatch(url), url
+    for url in (
+        "https://example.com/analytics.js",
+        "https://notgoogle-analytics.com/x",
+        "https://example.com/",
+    ):
+        assert not matcher.fullmatch(url), url
+    assert _url_matcher(()) is None
+
+
+def test_a_tab_is_reused_and_carries_nothing_over():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            first = await session.get(
+                origin.url("/sticky"),
+                viewport=(800, 600),
+                headers={"User-Agent": "custom-agent/1.0", "X-Once": "yes"},
+                evaluate="[innerWidth, navigator.userAgent, window.leftover]",
+            )
+            assert first.result == [800, "custom-agent/1.0", "from the sticky page"]
+            engine = session._engine
+            # The page asks "leave?" when the tab moves on; that must not hold it.
+            second = await session.get(
+                origin.url("/headers"),
+                evaluate="[innerWidth, typeof window.leftover, sessionStorage.length]",
+            )
+            assert second.result[0] != 800, "the viewport of the previous request leaked"
+            assert second.result[1] == "undefined", "the previous page leaked"
+            assert second.result[2] == 0, "sessionStorage of the previous page leaked"
+            echo = second.json()["headers"]
+            assert "x-once" not in echo and "custom-agent" not in echo["user-agent"]
+            for mode in ("raw", "fast", "full", "raw", "full"):
+                assert (await session.get(origin.url("/status/200"), mode=mode)).status_code == 200
+            await settle(engine)
+            assert engine.tabs == 1, "sequential requests of one session need one tab"
+            assert len(await page_targets(engine, 1)) == 1
+            (state,) = leanpage.stats()
+            assert state["idle_tabs"] == 1 and state["open_tabs"] == 0
+
+            # Dialogs are answered instead of freezing the tab.
+            talkative = await session.get(origin.url("/alert"), timeout=10)
+            assert talkative.complete and "after the dialogs" in talkative.text
+
+    run(scenario)
+
+
+def test_idle_tabs_are_closed_and_never_exceed_the_limit():
+    async def scenario(origin):
+        sessions = [AsyncSession() for _ in range(12)]
+        try:
+            await sessions[0].get(origin.url("/status/200"))
+            engine = sessions[0]._engine
+            engine.options = replace(engine.options, tab_ttl=0.4)
+            limit = engine.options.max_pages
+            for _ in range(3):
+                await asyncio.gather(*(s.get(origin.url("/status/200")) for s in sessions))
+                assert engine.tabs <= limit
+            await settle(engine)
+            assert 0 < len(await page_targets(engine, limit)) <= limit, "renderers are bounded"
+            await asyncio.sleep(1.2)
+            assert engine.tabs == 0 and not engine.parked
+            assert await page_targets(engine, 0) == [], "idle tabs must be closed after tab_ttl"
+            assert (await sessions[3].get(origin.url("/status/200"))).status_code == 200
+        finally:
+            await asyncio.gather(*(session.close() for session in sessions))
+
+    run(scenario)
+
+
+def test_without_tab_reuse_every_request_gets_a_new_tab():
+    leanpage.configure(tab_ttl=0)
+    try:
+
+        async def scenario(origin):
+            async with AsyncSession() as session:
+                for _ in range(3):
+                    assert (await session.get(origin.url("/status/200"))).status_code == 200
+                engine = session._engine
+                await settle(engine)
+                assert engine.tabs == 0 and await page_targets(engine, 0) == []
+
+        run(scenario)
+    finally:
+        leanpage.configure(tab_ttl=3.0)
+    with pytest.raises(ValueError):
+        leanpage.configure(tab_ttl=-1)
+
+
+def test_warm_starts_chromium_before_the_first_request():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            assert leanpage.stats() == [] or not leanpage.stats()[0]["running"]
+            await session.warm()
+            (state,) = leanpage.stats()
+            assert state["running"] and state["pages_loaded"] == 0
+            started = time.perf_counter()
+            assert (await session.get(origin.url("/status/200"))).status_code == 200
+            assert time.perf_counter() - started < 2
+
+    run(scenario)
+    with Served() as origin:
+        with Session(mode="raw") as session:
+            session.warm()
+            assert session.get(origin.url("/status/200")).mode == "raw"
