@@ -77,6 +77,26 @@ def _parser() -> argparse.ArgumentParser:
                        help="add the page's own responses matching this to each line")  # fmt: skip
     fetch.add_argument("--text", action="store_true", help="add the page's HTML to each line")
 
+    serve = commands.add_parser("serve", help="answer an HTTP API: POST /fetch, /batch, /metrics")
+    serve.add_argument("--host", default="127.0.0.1", help="address to listen on (127.0.0.1)")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--token", default=os.environ.get("LEANPAGE_TOKEN"),
+                       help="require 'Authorization: Bearer TOKEN'; default: $LEANPAGE_TOKEN")  # fmt: skip
+    serve.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"))
+    serve.add_argument("--proxy-file", type=Path, help="a file with one proxy per line to rotate")
+    serve.add_argument("--mode", default="fast", choices=MODES, help="default mode of requests")
+    serve.add_argument("--timeout", type=float, default=30.0, help="seconds per attempt (30)")
+    serve.add_argument("--retry", "--retries", dest="retry", type=int, default=0)
+    serve.add_argument("-H", "--header", action="append", default=[], metavar="NAME:VALUE")
+    serve.add_argument("--insecure", action="store_true")
+    serve.add_argument("--privacy", action="store_true", help="a generated privacy profile")
+    serve.add_argument("--timezone", help='timezone pages report, or "auto" per proxy')
+    serve.add_argument("--max-pages", type=int, help="tabs loading at the same time")
+    serve.add_argument("--session-idle", type=float, default=600.0,
+                       help="seconds a named session is kept unused (600)")  # fmt: skip
+    serve.add_argument("--max-sessions", type=int, default=100)
+    serve.add_argument("--warm", action="store_true", help="start Chromium before the first call")
+
     api = commands.add_parser("api", help="list the JSON APIs a page fetches its data from")
     api.add_argument("url")
     api.add_argument("--wait-for", metavar="CSS", help="wait until this selector appears")
@@ -266,6 +286,44 @@ def _fetch(args) -> int:
         if out is not sys.stdout:
             out.close()
     return EXIT_OK if not failed else EXIT_BAD_ANSWER
+
+
+def _serve(args) -> int:
+    import logging
+
+    from .proxypool import ProxyPool
+    from .server import run
+
+    logging.basicConfig(level=logging.INFO, format="leanpage: %(message)s")
+    proxy = ProxyPool.from_file(args.proxy_file) if args.proxy_file else args.proxy
+    options: dict = {
+        "mode": args.mode,
+        "timeout": args.timeout,
+        "retry": args.retry,
+        "headers": _headers(args.header),
+        "verify": not args.insecure,
+    }
+    if args.privacy:
+        options["privacy"] = True
+    if args.timezone:
+        options["timezone"] = args.timezone
+
+    def ready(host, port) -> None:
+        print(f"leanpage: serving on http://{host}:{port} (Ctrl+C stops)", file=sys.stderr)
+
+    run(
+        args.host,
+        args.port,
+        token=args.token,
+        proxy=proxy,
+        session_idle=args.session_idle,
+        max_sessions=args.max_sessions,
+        ready=ready,
+        warm=args.warm,
+        max_pages=args.max_pages,
+        **options,
+    )
+    return EXIT_OK
 
 
 def _api(args) -> int:
@@ -503,6 +561,7 @@ def main(argv: list[str] | None = None) -> int:
         "install": _install,
         "fetch": _fetch,
         "api": _api,
+        "serve": _serve,
         "sweep": _sweep,
         "fingerprint": _fingerprint,
         "http": _browser,

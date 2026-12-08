@@ -685,7 +685,7 @@ class AsyncSession:
                 continue
             except (NavigationError, RequestTimeout) as error:
                 if proxy and self._pool and is_transient(error):
-                    self._pool._report(proxy, False)
+                    self._pool._report(proxy, False, error=error)
                 if attempt > policy.total or not repeatable or not policy.covers_error(error):
                     if attempt > 1:
                         compat.add_note(error, f"leanpage: gave up after {attempt} attempts")
@@ -696,7 +696,7 @@ class AsyncSession:
                 continue
             if proxy and self._pool:
                 accepted = response.status_code not in _REFUSED
-                self._pool._report(proxy, accepted, response.elapsed)
+                self._pool._report(proxy, accepted, response.elapsed, status=response.status_code)
             response.attempts = attempt
             response.proxy = proxy.label if proxy else None
             if response.status_code not in policy.statuses or attempt > policy.total:
