@@ -32,6 +32,7 @@ BLOCKABLE = frozenset({"Image", "Media", "Font", "Stylesheet", "Script", "Other"
 _REDIRECTS = {301, 302, 303, 307, 308}
 # Modes that stop at the response: nothing is rendered, the tab keeps its empty page.
 EARLY = frozenset({"status", "raw"})
+CAPTURE_LIMIT = 20 * 1024 * 1024  # A recorded response larger than this keeps no body.
 SCREEN = (1920, 1080)  # What a session's pages report as the screen, whatever the browser.
 _PROXY_FAILURES = ("ERR_PROXY", "ERR_TUNNEL", "ERR_SOCKS", "ERR_NO_SUPPORTED_PROXIES")
 # A response arrived, but there is no document to show: 204, a download, an empty error page.
@@ -106,6 +107,7 @@ class Plan:
     # and only newer Chromium versions take `--screen-info`; this works on all of them.
     screen: tuple[int, int] = SCREEN
     persona: Persona | None = None  # Timezone, language, CPU count, profile script.
+    capture: tuple[str, ...] = ()  # URL patterns of the page's own requests to record.
 
 
 class Tab:
@@ -160,6 +162,10 @@ class Tab:
         self.bodyless = False
         self.failure: Exception | None = None
         self._challenged: set[str] = set()
+        self.captured: list[dict] = []  # Responses to the page's own requests, as they came.
+        self._capturing = 0  # Of those, how many are still being read.
+        self._captured_all = asyncio.Event()
+        self._captured_all.set()
 
     @property
     def reusable(self) -> bool:
@@ -225,6 +231,11 @@ class Tab:
             ]
             patterns += [
                 {"urlPattern": pattern, "requestStage": "Request"} for pattern in plan.block_urls
+            ]
+            # Only the responses asked for stop on their way, and only for as long as it takes
+            # to read their body: nothing else is buffered.
+            patterns += [
+                {"urlPattern": pattern, "requestStage": "Response"} for pattern in plan.capture
             ]
         return patterns
 
@@ -384,6 +395,8 @@ class Tab:
                         self.final_url = event["request"]["url"]
                         self.answered = True
                         self.changed.set()
+                elif not top and status and plan.capture:
+                    await self._capture(event, status)
             elif top and not self.answered:
                 if self.headers:
                     sent = fold(event["request"]["headers"]) | self.headers
@@ -407,6 +420,65 @@ class Tab:
                 with contextlib.suppress(LeanpageError, TimeoutError):
                     ended = params | {"errorReason": "Failed"}
                     await self._send("Fetch.failRequest", ended, timeout=5)
+
+    async def _capture(self, event: dict, status: int) -> None:
+        """Record a response to one of the page's own requests, if `capture` asked for it."""
+        request = event["request"]
+        matcher = _url_matcher(self.plan.capture)
+        if not (matcher and matcher.fullmatch(request["url"])):
+            return  # A frame's document, which only stops here for the document pattern.
+        headers: dict[str, str] = {}
+        for header in event.get("responseHeaders", ()):
+            name = header["name"].lower()
+            headers[name] = (
+                f"{headers[name]}, {header['value']}" if name in headers else header["value"]
+            )
+        record: dict = {
+            "url": request["url"],
+            "method": request.get("method", "GET"),
+            "status": status,
+            "type": (event.get("resourceType") or "Other").lower(),
+            "headers": headers,
+        }
+        if request.get("postData") is not None:
+            record["request_body"] = request["postData"]
+        self.captured.append(record)
+        self._capturing += 1
+        self._captured_all.clear()
+        try:
+            size = int(headers.get("content-length") or 0)
+            if status in (204, 304) or size > CAPTURE_LIMIT:
+                record["skipped"] = status not in (204, 304)
+                return
+            reply = await self._send("Fetch.getResponseBody", {"requestId": event["requestId"]})
+            body = reply.get("body", "")
+            if reply.get("base64Encoded"):
+                raw = base64.b64decode(body)
+                try:
+                    body = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    record["base64"] = reply["body"]
+                    return
+            if "json" in headers.get("content-type", "") or body[:1] in ("{", "["):
+                try:
+                    record["json"] = json.loads(body)
+                    return
+                except ValueError:
+                    pass
+            record["text"] = body
+        except LeanpageError as exc:
+            record["error"] = str(exc)  # The page went on meanwhile; the request is gone.
+        finally:
+            self._capturing -= 1
+            if not self._capturing:
+                self._captured_all.set()
+
+    async def captures_read(self, patience: float = 2.0) -> list[dict]:
+        """The recorded responses, once the bodies being read have arrived."""
+        with contextlib.suppress(TimeoutError):
+            async with compat.timeout(patience):
+                await self._captured_all.wait()
+        return list(self.captured)
 
     def _unwanted(self, kind: str | None, url: str) -> bool:
         plan = self.plan

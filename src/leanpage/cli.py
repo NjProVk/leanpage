@@ -14,6 +14,7 @@ from . import __version__
 from .install import missing_libraries, outdated
 
 EXIT_OK, EXIT_BAD_ANSWER, EXIT_FAILED, EXIT_INTERRUPTED = 0, 1, 2, 130
+MODES = ("fast", "full", "raw", "status", "auto")  # As in session.py, without importing it.
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -33,9 +34,9 @@ def _parser() -> argparse.ArgumentParser:
     get.add_argument("-b", "--cookie", action="append", default=[], metavar="NAME=VALUE",
                      help="a cookie for this address; repeatable")  # fmt: skip
     get.add_argument("--timeout", type=float, default=30.0, help="seconds per attempt (30)")
-    get.add_argument("--mode", default="fast", choices=("fast", "full", "raw", "status"),
+    get.add_argument("--mode", default="fast", choices=MODES,
                      help="fast page (default), full page, the raw bytes without rendering, "
-                          "or only the status code")  # fmt: skip
+                          "only the status code, or auto: raw unless a script must build it")  # fmt: skip
     get.add_argument("--wait-until", default=None,
                      choices=("commit", "domcontentloaded", "load", "networkidle"))  # fmt: skip
     get.add_argument("--wait-for", metavar="CSS", help="wait until this selector appears")
@@ -54,6 +55,34 @@ def _parser() -> argparse.ArgumentParser:
                      help="run JavaScript in the page; print its JSON result instead of HTML")  # fmt: skip
     get.add_argument("--selector", metavar="CSS",
                      help='print the text of matching elements as JSON (needs "leanpage[parse]")')  # fmt: skip
+    get.add_argument("--capture", action="append", metavar="PATTERN",
+                     help="print the page's own responses whose URL matches (* wildcards) as "
+                          "JSON instead of the HTML; repeatable")  # fmt: skip
+
+    fetch = commands.add_parser("fetch", help="load many addresses, one JSON line per result")
+    fetch.add_argument("source", help="a file with one address per line, or - for stdin")
+    fetch.add_argument("-o", "--output", type=Path, help="JSON Lines file (default: stdout)")
+    fetch.add_argument("-c", "--concurrency", type=int, default=None,
+                       help="loads at the same time (default: the browser's max_pages)")  # fmt: skip
+    fetch.add_argument("--mode", default="auto", choices=MODES,
+                       help="auto (default): raw unless a script must build the page")  # fmt: skip
+    fetch.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"))
+    fetch.add_argument("--proxy-file", type=Path, help="a file with one proxy per line to rotate")
+    fetch.add_argument("-H", "--header", action="append", default=[], metavar="NAME:VALUE")
+    fetch.add_argument("--timeout", type=float, default=30.0, help="seconds per attempt (30)")
+    fetch.add_argument("--retry", "--retries", dest="retry", type=int, default=0)
+    fetch.add_argument("--insecure", action="store_true")
+    fetch.add_argument("--wait-for", metavar="CSS")
+    fetch.add_argument("--capture", action="append", metavar="PATTERN",
+                       help="add the page's own responses matching this to each line")  # fmt: skip
+    fetch.add_argument("--text", action="store_true", help="add the page's HTML to each line")
+
+    api = commands.add_parser("api", help="list the JSON APIs a page fetches its data from")
+    api.add_argument("url")
+    api.add_argument("--wait-for", metavar="CSS", help="wait until this selector appears")
+    api.add_argument("--timeout", type=float, default=30.0)
+    api.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"))
+    api.add_argument("--json", action="store_true", help="print the responses as JSON")
 
     install = commands.add_parser("install", help="download a current Chrome for leanpage")
     install.add_argument("version", nargs="?", default="stable",
@@ -126,6 +155,8 @@ def _get(args) -> int:
         width, _, height = args.viewport.lower().partition("x")
         options["viewport"] = (int(width), int(height))
     request: dict = {"wait_for": args.wait_for, "evaluate": args.evaluate, "pdf": bool(args.pdf)}
+    if args.capture:
+        request["capture"] = args.capture
     if args.no_redirects:
         request["allow_redirects"] = False
     if args.cookie:
@@ -147,6 +178,8 @@ def _get(args) -> int:
         args.pdf.write_bytes(response.pdf or b"")
     if args.mode == "status":
         content = str(response.status_code)  # There is no body: the code is the result.
+    elif args.capture:
+        content = json.dumps(response.captured, ensure_ascii=False, indent=2)
     elif args.evaluate is not None:
         content = json.dumps(response.result, ensure_ascii=False, indent=2)
     elif args.selector:
@@ -167,6 +200,104 @@ def _get(args) -> int:
         notes.append("page still loading at timeout")
     print("leanpage: " + "; ".join(notes), file=sys.stderr)
     return EXIT_OK if response.ok and response.complete else EXIT_BAD_ANSWER
+
+
+def _headers(items: list[str]) -> dict:
+    headers = {}
+    for item in items:
+        name, separator, value = item.partition(":")
+        if not separator or not name.strip():
+            raise ValueError(f"--header must look like 'Name: value', got {item!r}")
+        headers[name.strip()] = value.strip()
+    return headers
+
+
+def _fetch(args) -> int:
+    from .proxypool import ProxyPool
+    from .session import Session
+
+    lines = sys.stdin if args.source == "-" else Path(args.source).open(encoding="utf-8")
+    with lines:
+        urls = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    options: dict = {
+        "headers": _headers(args.header),
+        "timeout": args.timeout,
+        "mode": args.mode,
+        "retry": args.retry,
+        "verify": not args.insecure,
+    }
+    if args.proxy_file:
+        options["proxy"] = ProxyPool.from_file(args.proxy_file)
+    elif args.proxy:
+        options["proxy"] = args.proxy
+    request: dict = {}
+    if args.wait_for:
+        request["wait_for"] = args.wait_for
+    if args.capture:
+        request["capture"] = args.capture
+    out = args.output.open("w", encoding="utf-8") if args.output else sys.stdout
+    failed = done = 0
+    try:
+        with Session(**options) as session:
+            for url, outcome in session.stream(urls, concurrency=args.concurrency, **request):
+                done += 1
+                line: dict = {"url": url}
+                if isinstance(outcome, Exception):
+                    failed += 1
+                    line["error"] = {"type": type(outcome).__name__, "message": str(outcome)}
+                else:
+                    line |= {
+                        "status": outcome.status_code,
+                        "final_url": outcome.url,
+                        "title": outcome.title,
+                        "mode": outcome.mode,
+                        "elapsed": round(outcome.elapsed, 3),
+                        "complete": outcome.complete,
+                    }
+                    if args.capture:
+                        line["captured"] = outcome.captured
+                    if args.text:
+                        line["text"] = outcome.text
+                out.write(json.dumps(line, ensure_ascii=False) + "\n")
+                out.flush()
+                if done % 25 == 0 or done == len(urls):
+                    print(f"leanpage: {done}/{len(urls)} done, {failed} failed", file=sys.stderr)
+    finally:
+        if out is not sys.stdout:
+            out.close()
+    return EXIT_OK if not failed else EXIT_BAD_ANSWER
+
+
+def _api(args) -> int:
+    from .session import Session
+
+    request = {"capture": "*", "wait_until": "networkidle", "timeout": args.timeout}
+    if args.wait_for:
+        request["wait_for"] = args.wait_for
+    with Session(proxy=args.proxy) as session:
+        response = session.get(args.url, **request)
+    found = [
+        record
+        for record in response.captured
+        if "json" in record or record["type"] in ("xhr", "fetch")
+    ]
+    if args.json:
+        print(json.dumps(found, ensure_ascii=False, indent=2))
+        return EXIT_OK if found else EXIT_BAD_ANSWER
+    if not found:
+        print("No API requests seen. Try --wait-for with a selector of the data you expect.")
+        return EXIT_BAD_ANSWER
+    print(f"{'METHOD':7} {'STATUS':6} {'KIND':5} {'SIZE':>8}  URL")
+    for record in found:
+        body = record.get("json", record.get("text", ""))
+        size = len(json.dumps(body)) if "json" in record else len(body or "")
+        kind = "json" if "json" in record else "text"
+        print(f"{record['method']:7} {record['status']:<6} {kind:5} {size:>8}  {record['url']}")
+    first = next((r for r in found if "json" in r and r["method"] == "GET"), None)
+    if first:
+        print("\nRead one directly, without rendering (a few milliseconds):")
+        print(f"  leanpage get '{first['url']}' --mode raw")
+    return EXIT_OK
 
 
 async def _launch() -> dict:
@@ -370,6 +501,8 @@ def main(argv: list[str] | None = None) -> int:
         "get": _get,
         "doctor": _doctor,
         "install": _install,
+        "fetch": _fetch,
+        "api": _api,
         "sweep": _sweep,
         "fingerprint": _fingerprint,
         "http": _browser,

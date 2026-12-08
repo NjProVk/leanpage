@@ -18,14 +18,19 @@ import asyncio
 import contextlib
 import json as json_module
 import logging
+import os
+import queue
 import threading
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Mapping
 from dataclasses import replace
+from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urldefrag, urlencode, urlsplit
 
 from . import compat
+from .auto import needs_rendering
 from .blocking import FAST_RESOURCES, TRACKERS
 from .engine import Engine, create, engine_for_running_loop, spawn
 from .errors import (
@@ -36,6 +41,7 @@ from .errors import (
     RequestTimeout,
 )
 from .fingerprint import Fingerprint
+from .keep import DevCache, keep_evidence, load_state, save_state
 from .persona import Persona, geo_services, zone_from
 from .persona import apply as apply_persona
 from .proxy import Proxy
@@ -44,9 +50,15 @@ from .response import Response, decode
 from .retry import RateLimit, Retry, is_transient
 from .tab import BLOCKABLE, EARLY, LIFECYCLE, SCREEN, Plan, Tab, fold
 
+if TYPE_CHECKING:
+    from typing_extensions import Unpack
+
+    from .options import RequestOptions
+
 log = logging.getLogger("leanpage")
 
-MODES = ("fast", "full", "raw", "status")
+MODES = ("fast", "full", "raw", "status", "auto")
+_AUTO_HOSTS = 4096  # Site sections whose need for rendering a session remembers.
 _FULL_RESOURCES = frozenset({"Image", "Media", "Font"})
 # Contexts kept per session when it rotates through a large proxy pool. Each holds the
 # cookies of one proxy; beyond this the least recently used idle one is dropped.
@@ -76,13 +88,17 @@ _SESSION_OPTIONS = frozenset(
         "seed",
         "timezone",
         "locale",
+        "state",
+        "debug_dir",
+        "dev_cache",
+        "dev_cache_ttl",
         "base_url",
         "rate_limit",
         "viewport",
         "impersonate",
     }
 )
-_RENDER_ONLY = ("wait_for", "evaluate", "screenshot", "pdf", "viewport")
+_RENDER_ONLY = ("wait_for", "evaluate", "screenshot", "pdf", "viewport", "capture")
 # What Storage.setCookies accepts of a cookie record, such as one from `get_cookies()`.
 _COOKIE_FIELDS = frozenset(
     {
@@ -240,7 +256,8 @@ class AsyncSession:
     headers          sent with the page request itself, not with its subresources.
     timeout          seconds for one attempt. Waiting for a free tab is not counted.
     verify           False accepts invalid TLS certificates.
-    mode             how much of a browser each request uses:
+    mode             how much of a browser each request uses ("auto": raw when the page
+                     the server sends is complete, fast when a script must build it):
                      "fast"    the page's scripts run; it is read as soon as the HTML is parsed
                                and those scripts ran, without stylesheets, images, fonts, media
                                and trackers. Default.
@@ -281,6 +298,14 @@ class AsyncSession:
                      through that proxy (by default at ipinfo.io, then get.geojs.io, then
                      ip-api.com; LEANPAGE_GEO_URL names your own service first).
     locale           the language pages report and ask for, such as "de-DE".
+    state            a JSON file for cookies: read when the session starts, written when it
+                     closes. A login survives restarts of your program.
+    debug_dir        a folder for evidence: for every failed load, unfinished page and
+                     status of 400 or more, a subfolder with info.json, the HTML and a
+                     screenshot. Environment: LEANPAGE_DEBUG_DIR.
+    dev_cache        a folder that keeps every GET response, so a site is asked only once
+                     while you write a parser; `dev_cache_ttl` seconds limits how old a
+                     kept answer may be. For development, not for production.
     impersonate      accepted for curl_cffi compatibility and ignored: this is a real Chromium.
     """
 
@@ -311,6 +336,10 @@ class AsyncSession:
         seed: int | str | None = None,
         timezone: str | None = None,
         locale: str | None = None,
+        state=None,
+        debug_dir=None,
+        dev_cache=None,
+        dev_cache_ttl: float | None = None,
     ):
         self._mode = _mode(mode)
         self._wait_until = _wait_until(wait_until)
@@ -336,7 +365,15 @@ class AsyncSession:
         self._rate = RateLimit.of(rate_limit)
         self._viewport = _viewport(viewport)
         self._persona, self._screen = _persona(privacy, fingerprint, seed, timezone, locale)
+        self._state = Path(state) if state else None
+        if self._state is not None:
+            _pairs, saved = _cookies(load_state(self._state))
+            self._cookie_records = tuple(self._cookie_records) + tuple(saved)
+        self._debug_dir = debug_dir or os.environ.get("LEANPAGE_DEBUG_DIR") or None
+        self._dev_cache = DevCache(dev_cache, dev_cache_ttl) if dev_cache else None
         self._auto_zone = timezone == "auto"
+        # mode="auto": (host, first path segment) -> whether its pages needed rendering.
+        self._rendered_hosts: dict[tuple[str, str], bool] = {}
         self._zones: dict[Proxy | None, str | None] = {}  # timezone="auto": found per proxy.
         self._zone_lock = asyncio.Lock()
         self._engine: Engine | None = None
@@ -448,6 +485,7 @@ class AsyncSession:
         cookie_pairs, cookie_records = _cookies(options.pop("cookies", None))
         viewport = options.pop("viewport", None)
         evaluate = options.pop("evaluate", None)
+        capture = _urls(options.pop("capture", None)) or ()
         screenshot = options.pop("screenshot", False)
         pdf = bool(options.pop("pdf", False))
         if options:
@@ -471,11 +509,13 @@ class AsyncSession:
                 "screenshot": screenshot,
                 "pdf": pdf,
                 "viewport": viewport,
+                "capture": capture,
             }
             unusable = [name for name in _RENDER_ONLY if asked[name]]
             if unusable:
+                verb = "needs" if len(unusable) == 1 else "need"
                 raise ValueError(
-                    f"{', '.join(unusable)} need a rendered page; {mode} mode does not render"
+                    f"{', '.join(unusable)} {verb} a rendered page; {mode} mode does not render"
                 )
         sent = self._headers | fold(headers)
         body = None
@@ -546,10 +586,17 @@ class AsyncSession:
             pdf=pdf,
             screen=self._screen,
             persona=self._persona,
+            capture=capture,
         )
 
     async def request(
-        self, method: str, url: str, *, retry=None, retries=None, **options
+        self,
+        method: str,
+        url: str,
+        *,
+        retry=None,
+        retries=None,
+        **options: "Unpack[RequestOptions]",
     ) -> Response:
         """Load `url` and return what came back.
 
@@ -564,6 +611,10 @@ class AsyncSession:
         wait_for    a CSS selector that must appear after `wait_until` was reached.
         evaluate    JavaScript run in the loaded page; its value becomes `response.result`.
                     A promise is awaited. A script that throws raises `JavaScriptError`.
+        capture     URL patterns (`*` wildcards) of the page's own requests whose responses
+                    to keep: `response.captured` lists them with url, method, status,
+                    headers and the body as `json` (when it parses) or `text`. Use it to
+                    read the data a page fetches from its API instead of parsing its HTML.
         screenshot  True for the visible part, "full" for the whole page: `response.screenshot`.
         pdf         True: `response.pdf`. Headless only.
 
@@ -574,6 +625,23 @@ class AsyncSession:
         the page did not finish (`wait_until`, `wait_for`), what is rendered so far is
         returned with `response.complete == False`.
         """
+        cache = self._dev_cache
+        if cache is None or method.upper() != "GET":
+            return await self._fetch(method, url, retry=retry, retries=retries, **options)
+        key = cache.key("GET", self._address(url), options)
+        kept = await asyncio.to_thread(cache.load, key)
+        if kept is not None:
+            log.debug("GET %s answered from the development cache", url)
+            return kept
+        response = await self._fetch(method, url, retry=retry, retries=retries, **options)
+        await asyncio.to_thread(cache.store, key, response)
+        return response
+
+    async def _fetch(
+        self, method: str, url: str, *, retry=None, retries=None, **options
+    ) -> Response:
+        if (options.get("mode") or self._mode) == "auto":
+            return await self._auto(method, url, retry=retry, retries=retries, **options)
         plan = self._plan(method.upper(), url, options)
         chosen = _one_of("retry", retry, "retries", retries)
         policy = self._retry if chosen is None else Retry.of(chosen)
@@ -683,6 +751,8 @@ class AsyncSession:
                     final, status, headers, text, elapsed, complete, mode=plan.mode, reason=reason
                 )
                 response.result = result
+                if plan.capture:
+                    response.captured = await tab.captures_read()
                 if plan.screenshot:
                     response.screenshot = await tab.screenshot()
                 if plan.pdf:
@@ -696,11 +766,16 @@ class AsyncSession:
                 self._seen.update(hash(address) for address in visited)
             # A page that was still loading is in an unknown state: that tab is not kept.
             reusable = complete
+            if self._debug_dir and (not complete or response.status_code >= 400):
+                await keep_evidence(self._debug_dir, plan.url, plan.mode, tab, None, response)
             return response
         except (LeanpageError, TimeoutError) as error:
             # Whatever the tab reported while dying, the cause is what ended it.
-            if tab is not None and tab.failure is not None and error is not tab.failure:
-                raise tab.failure from error
+            cause = tab.failure if tab is not None and tab.failure is not None else error
+            if self._debug_dir:
+                await keep_evidence(self._debug_dir, plan.url, plan.mode, tab, cause)
+            if cause is not error:
+                raise cause from error
             raise
         finally:
             self._busy[proxy] -= 1
@@ -740,6 +815,103 @@ class AsyncSession:
                 log.warning("No timezone found for %s; pages keep the browser's own", label)
             self._zones[proxy] = zone
             return zone
+
+    async def _auto(self, method: str, url: str, **options) -> Response:
+        """mode="auto": raw first; rendered when the raw page is not what a browser shows.
+
+        A request that needs a rendered page anyway (wait_for, evaluate, screenshot...),
+        a method other than GET (it must not be sent twice), and a section of a site
+        that needed rendering before go straight to fast mode.
+        """
+        options.pop("mode", None)
+        # Pages under one path prefix are usually built the same way (/product/1, /product/2),
+        # while a site can have plain pages in one section and a script-built app in another.
+        parts = urlsplit(self._address(url))
+        section = (parts.hostname or "", parts.path.lstrip("/").split("/", 1)[0])
+        render_only = any(options.get(name) for name in _RENDER_ONLY)
+        if method.upper() != "GET" or render_only or self._rendered_hosts.get(section):
+            return await self._fetch(method, url, mode="fast", **options)
+        raw = await self._fetch(method, url, mode="raw", **options)
+        rendered = needs_rendering(raw.status_code, raw.content_type, raw.text)
+        if len(self._rendered_hosts) >= _AUTO_HOSTS:
+            self._rendered_hosts.pop(next(iter(self._rendered_hosts)))
+        self._rendered_hosts[section] = rendered
+        if not rendered:
+            return raw
+        return await self._fetch(method, url, mode="fast", **options)
+
+    async def stream(
+        self,
+        urls,
+        *,
+        concurrency: int | None = None,
+        method: str = "GET",
+        return_exceptions: bool = True,
+        **options: "Unpack[RequestOptions]",
+    ):
+        """Load many addresses at once and yield `(url, response)` as each one finishes.
+
+            async for url, response in session.stream(urls, concurrency=16):
+                ...
+
+        `urls` can be any iterable, also a generator: addresses are taken as workers free
+        up, so a long list costs no memory up front. A failed load yields its exception
+        instead of a response; with `return_exceptions=False` it is raised and the rest is
+        cancelled. Request options apply to every load. `concurrency` defaults to the
+        browser's `max_pages`; more only queues.
+        """
+        async for _index, url, outcome in self._many(
+            urls, concurrency, method, return_exceptions, options
+        ):
+            yield url, outcome
+
+    async def map(
+        self,
+        urls,
+        *,
+        concurrency: int | None = None,
+        method: str = "GET",
+        return_exceptions: bool = True,
+        **options: "Unpack[RequestOptions]",
+    ) -> list:
+        """Load many addresses at once; responses (or exceptions) in the order of `urls`."""
+        results: dict[int, object] = {}
+        async for index, _url, outcome in self._many(
+            urls, concurrency, method, return_exceptions, options
+        ):
+            results[index] = outcome
+        return [results[index] for index in range(len(results))]
+
+    async def _many(self, urls, concurrency, method, return_exceptions, options):
+        if concurrency is None:
+            concurrency = self._attach().options.max_pages
+        if concurrency < 1:
+            raise ValueError("concurrency must be at least 1")
+        source = enumerate(urls)
+        done: asyncio.Queue = asyncio.Queue()
+        finished = object()
+
+        async def worker() -> None:
+            # One shared iterator: each worker takes the next address when it is free.
+            for index, url in source:
+                try:
+                    outcome = await self.request(method, url, **options)
+                except Exception as exc:
+                    outcome = exc
+                await done.put((index, url, outcome))
+
+        workers = [asyncio.ensure_future(worker()) for _ in range(concurrency)]
+        closer = asyncio.ensure_future(asyncio.gather(*workers, return_exceptions=True))
+        closer.add_done_callback(lambda _: done.put_nowait(finished))
+        try:
+            while (item := await done.get()) is not finished:
+                if isinstance(item[2], Exception) and not return_exceptions:
+                    raise item[2]
+                yield item
+        finally:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(closer, return_exceptions=True)
 
     def _cookies_for(self, plan: Plan, context: str) -> list[dict]:
         """Cookies to set before this navigation: the session's plain ones the first time a
@@ -885,10 +1057,10 @@ class AsyncSession:
             },
         )
 
-    async def get(self, url: str, **options) -> Response:
+    async def get(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return await self.request("GET", url, **options)
 
-    async def post(self, url: str, **options) -> Response:
+    async def post(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return await self.request("POST", url, **options)
 
     async def warm(self) -> None:
@@ -924,6 +1096,14 @@ class AsyncSession:
                     for cookie in result["cookies"]
                 ]
 
+    async def save_state(self, path=None) -> None:
+        """Write this session's cookies to `path` (default: the session's `state` file)."""
+        target = Path(path) if path else self._state
+        if target is None:
+            raise ValueError("No path: pass one, or create the session with state=...")
+        cookies = await self.get_cookies()
+        await asyncio.to_thread(save_state, target, cookies)
+
     async def get_cookies(self) -> list[dict]:
         """This session's cookies as Chromium reports them (name, value, domain, path, ...).
 
@@ -953,6 +1133,11 @@ class AsyncSession:
         for tab in tuple(self._tabs):
             tab.abort(BrowserClosedError("Session was closed during the request"))
         await asyncio.gather(*(page.close() for page in tuple(self._pages)), return_exceptions=True)
+        if self._state is not None and self._contexts:
+            try:
+                await self.save_state()
+            except (LeanpageError, TimeoutError, OSError) as exc:
+                log.warning("Could not save the session state to %s: %r", self._state, exc)
         engine = self._engine
         if engine is None:
             return
@@ -1059,7 +1244,7 @@ class Session:
             future.cancel()  # Ctrl+C in the waiting thread must also end the page load.
             raise
 
-    def request(self, method: str, url: str, **options) -> Response:
+    def request(self, method: str, url: str, **options: "Unpack[RequestOptions]") -> Response:
         """See `AsyncSession.request` for the options."""
         return self._call(self._async.request(method, url, **options))
 
@@ -1069,10 +1254,42 @@ class Session:
 
         return Page(self, self._call(self._async.open(url, **options)))
 
-    def get(self, url: str, **options) -> Response:
+    def get(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return self._call(self._async.request("GET", url, **options))
 
-    def post(self, url: str, **options) -> Response:
+    def map(self, urls, **options: "Unpack[RequestOptions]") -> list:
+        """Load many addresses at once; see `AsyncSession.map`."""
+        return self._call(self._async.map(urls, **options))
+
+    def stream(self, urls, **options: "Unpack[RequestOptions]"):
+        """Yield `(url, response)` as loads finish; see `AsyncSession.stream`.
+
+        Leaving the loop early cancels the loads still running.
+        """
+        if self._closed:
+            raise BrowserClosedError("Session is closed; create a new one")
+        arrived: queue.Queue = queue.Queue()
+        finished = object()
+
+        async def pump() -> None:
+            try:
+                async for item in self._async.stream(urls, **options):
+                    arrived.put(item)
+            except BaseException as exc:  # Handed to the caller's thread to raise there.
+                arrived.put(_Raised(exc))
+            finally:
+                arrived.put(finished)
+
+        future = asyncio.run_coroutine_threadsafe(pump(), self._loop)
+        try:
+            while (item := arrived.get()) is not finished:
+                if isinstance(item, _Raised):
+                    raise item.error
+                yield item
+        finally:
+            future.cancel()
+
+    def post(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return self._call(self._async.request("POST", url, **options))
 
     def warm(self) -> None:
@@ -1081,6 +1298,10 @@ class Session:
 
     def get_cookies(self) -> list[dict]:
         return self._call(self._async.get_cookies())
+
+    def save_state(self, path=None) -> None:
+        """Write the cookies to `path` (default: the session's `state` file)."""
+        self._call(self._async.save_state(path))
 
     def close(self) -> None:
         """Drop this session's tabs, cookies and cache. The last close stops Chromium."""
@@ -1100,6 +1321,11 @@ class Session:
 
     def __exit__(self, *_) -> None:
         self.close()
+
+
+class _Raised:
+    def __init__(self, error: BaseException):
+        self.error = error
 
 
 def _one_shot(method: str, url: str, options: dict) -> Response:

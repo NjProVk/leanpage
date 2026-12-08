@@ -16,3 +16,6 @@ htmlcov/
 proxies.txt
 *.proxies
 .env
+
+# Local tool state (editor agents, worktrees).
+.claude/

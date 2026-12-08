@@ -25,6 +25,7 @@ _EXPORTS = {
     "ProxyPool": ".proxypool",
     "ProxyStats": ".proxypool",
     "Retry": ".retry",
+    "RequestOptions": ".options",
     "RateLimit": ".retry",
     "TRACKERS": ".blocking",
     "configure": ".engine",
