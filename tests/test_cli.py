@@ -114,3 +114,31 @@ def test_exit_codes_tell_what_happened():
     assert wrong.returncode == 2 and "ValueError" in wrong.stderr
     assert cli("sweep").returncode == 0
     assert cli("--version").stdout.startswith("leanpage ")
+
+
+def test_fetch_writes_a_json_line_per_address(tmp_path):
+    with Served() as origin:
+        urls = tmp_path / "urls.txt"
+        paths = ("/static-list", "/shell", "/status/404")
+        urls.write_text("\n".join(origin.url(p) for p in paths) + "\n# a comment\nnot-a-url\n")
+        output = tmp_path / "out.jsonl"
+        done = cli("fetch", str(urls), "-o", str(output), "-c", "2")
+    lines = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    by_url = {line["url"].rsplit("/", 1)[-1]: line for line in lines}
+    assert len(lines) == 4 and done.returncode == 1, "one address failed"
+    assert by_url["static-list"]["mode"] == "raw" and by_url["static-list"]["title"] == "Shop"
+    assert by_url["shell"]["mode"] == "fast", "a script builds it: rendered"
+    assert by_url["404"]["status"] == 404
+    assert by_url["not-a-url"]["error"]["type"] == "ValueError"
+    assert "4/4 done, 1 failed" in done.stderr
+
+
+def test_api_lists_what_a_page_fetches():
+    with Served() as origin:
+        done = cli("api", origin.url("/spa"), "--wait-for", ".item")
+        found = cli("api", origin.url("/spa"), "--wait-for", ".item", "--json")
+    assert done.returncode == 0, done.stderr
+    assert "/api/items?page=1" in done.stdout and "POST" in done.stdout
+    assert "--mode raw" in done.stdout, "it says how to read the API directly"
+    records = json.loads(found.stdout)
+    assert {record["url"].rsplit("/", 1)[-1] for record in records} >= {"items?page=1", "meta"}
