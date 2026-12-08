@@ -1,0 +1,174 @@
+# Scaling: several browsers, and browsers that are replaced
+
+By default one Chromium serves every session of an event loop. Each session is an isolated
+browser context in it, and at most `max_pages` tabs load at a time. Two settings change that
+for large machines and long-running services:
+
+```python
+import leanpage
+
+leanpage.configure(
+    browsers=2,             # two Chromium processes per event loop
+    max_pages=6,            # tabs at once in each of them
+    recycle_after=5000,     # replace a browser after 5000 page loads
+    max_memory_mb=3000,     # or when its processes use more than 3000 MB together
+)
+```
+
+| Setting | Environment | Default | Meaning |
+| --- | --- | --- | --- |
+| `browsers` | `LEANPAGE_BROWSERS` | 1 | Chromium processes per event loop. |
+| `recycle_after` | `LEANPAGE_RECYCLE_AFTER` | off | Page loads after which a browser is replaced. |
+| `max_memory_mb` | `LEANPAGE_MAX_MEMORY_MB` | off | Memory of a browser's processes, in MB, above which it is replaced. Linux and Windows. |
+| `recycle_wait` | `LEANPAGE_RECYCLE_WAIT` | 60 | Seconds a replacement waits for busy tabs before it is put off. |
+
+Call `configure` before the first request. A browser takes the settings that were current
+when its first session attached to it. `0` in the environment or in `configure` turns
+`recycle_after` and `max_memory_mb` off.
+
+## Several browsers
+
+All tabs of one Chromium share its browser process: it routes their network traffic, their
+DevTools messages and their navigations. With many tabs at once that one process can become
+the limit while the machine still has CPU to spare. `browsers=N` gives each event loop up to
+N Chromium processes, each with its own process tree, temporary profile and `max_pages`
+slots.
+
+- A session is attached to a browser the first time it needs one: its first request, its
+  first `open()`, or `warm()`. It gets the browser with the fewest sessions and stays on it
+  until it is closed.
+- A browser is started only when a session needs it. While every running browser has at
+  least one session and there are fewer than N, a new session gets a new browser.
+- A browser whose last session closes is stopped and its profile removed, as with one browser.
+- `max_pages` applies to each browser: N browsers load up to N x `max_pages` pages at once.
+- Blocking `Session`s share one background event loop and are spread over its browsers the
+  same way. Each other event loop that uses sessions has browsers of its own.
+- Everything about cleanup holds for each browser: the exit hook, the Linux watchdog, the
+  Windows job object and the sweep of abandoned profiles (see [cleanup.md](cleanup.md)).
+
+A session never moves to another browser, so one session uses one browser however many
+there are. Several browsers help only when there are at least as many sessions working at
+the same time.
+
+`leanpage.stats()` returns one entry per browser:
+
+```python
+for state in leanpage.stats():
+    print(state["pid"], state["sessions"], state["open_tabs"], state["queued"])
+```
+
+## Replacing a browser
+
+A Chromium that runs for days grows: caches, the browser process's own bookkeeping, memory
+that its processes do not give back. Replacing it now and then keeps the footprint flat.
+leanpage does this at a quiet moment, without failing a request and without closing a page
+somebody has open.
+
+A browser is due for replacement when either is true:
+
+- it has loaded `recycle_after` pages since it started, or
+- its processes together use more than `max_memory_mb` MB.
+
+What happens then, for that browser only:
+
+1. New requests for it wait. They wait outside their `timeout`, as for a free tab.
+2. Requests in flight finish, and pages opened with `session.open()` stay open until they
+   are closed. Tabs given back meanwhile are closed instead of being kept for reuse.
+3. When no tab slot is in use, every session attached to it reads its cookies, for each of
+   its proxies.
+4. Chromium is stopped and its profile removed.
+5. The waiting requests go on. The first one starts a new Chromium. Each session gets new
+   contexts there, and each context starts with the cookies its session had for that proxy.
+
+What the sessions keep: their cookies, settings, proxies and fingerprint. What they lose, as
+when Chromium is restarted after a crash: the HTTP cache, `localStorage`, `IndexedDB` and
+other site storage, and emptied tabs kept for reuse. Other browsers of the same process are
+not affected and keep serving their sessions.
+
+The cost is one Chromium start, plus the wait for the requests that were in flight. A
+request that arrives meanwhile takes that much longer, once. On the machine this was written
+on, with nothing in flight, the request that found its browser due took about 0.3 s on Linux
+and 0.4 s on Windows, against about 12 ms for the same small page otherwise.
+
+### Pages that stay open
+
+A page from `session.open()` holds a tab slot until it is closed, and a replacement waits
+for it. If slots are still busy after `recycle_wait` seconds, the replacement is put off:
+the waiting requests go on in the old browser, which keeps working as before. It is tried
+again at the first moment no slot of that browser is in use, or else after a pause that
+starts at `recycle_wait` (at least one second) and doubles with each try that is put off,
+up to an hour.
+
+A page kept open while the same browser has requests to serve therefore costs up to
+`recycle_wait` seconds of waiting for those requests at each try. With recycling on, close
+pages when you are done with them, or lower `recycle_wait`.
+
+## What is measured, and how
+
+Page loads: every request and every `session.open()` counts when it gets its tab slot,
+whatever its outcome. `pages_since_start` in `stats()` is the count for the running
+Chromium, and `recycle_after` is compared with it. When several requests take slots at the
+same moment, a browser can serve up to `max_pages` loads more than `recycle_after` before
+the replacement begins.
+
+Memory: measured on a worker thread when a page load ends, at most every 10 seconds, so the
+event loop never waits for it. The result is `memory_mb` in `stats()`, and `max_memory_mb`
+is compared with it. It is `None` before the first measurement of the running Chromium,
+while none is running, and on systems where it is not measured.
+
+| System | What is summed |
+| --- | --- |
+| Linux | Every live process in Chromium's process group (Chromium is started as a group of its own, so that is its whole tree): the PSS from `/proc/<pid>/smaps_rollup`, which counts a page shared by several processes once in all. Where that file cannot be read, the RSS from `/proc/<pid>/status`, which counts shared pages in full. |
+| Windows | Every process in the job object that holds Chromium's tree: its private bytes (`PrivateUsage` from `GetProcessMemoryInfo`), the memory committed to it alone. |
+| Other systems | Not measured. `memory_mb` is `None`, and only `recycle_after` replaces browsers. |
+
+The two measures differ: PSS includes each process's share of the program code and other
+mapped files, private bytes do not. The same browser after one small page measured about
+310 MB on Linux and about 90 MB on Windows on the machine this was written on. Choose
+`max_memory_mb` from what `memory_mb` shows on your own system.
+
+Not counted on Linux: Chromium's two crash handler processes, which leave the process group
+when they start. They use about 1 MB each.
+
+## Choosing the numbers
+
+**max_pages.** The number of tabs that load at the same time in one browser. Each loading
+tab is a renderer process using a CPU core while it runs scripts, and 50 to 300 MB of
+memory for ordinary pages. Start near the number of cores, or lower when memory is the
+limit; see [server.md](server.md#memory). Raise it while throughput grows and the machine
+has CPU and memory to spare.
+
+**browsers.** Start with 1. Consider a second browser when raising `max_pages` no longer
+raises throughput although the machine has CPU to spare, and the browser process (the `pid`
+in `stats()`) is busy for most of a core. Keep `browsers x max_pages` near the number of
+cores. Each browser adds its own base memory, about 275 MB on Linux, and a browser is only
+used by the sessions attached to it, so `browsers` above the number of sessions that work at
+the same time adds nothing.
+
+**recycle_after.** The time between replacements is about `recycle_after` divided by the
+pages loaded per second by that browser. Every replacement costs a Chromium start and cold
+caches, so aim for minutes or hours, not seconds: at 10 pages per second, 10000 replaces the
+browser about every 17 minutes. Lower it if `memory_mb` keeps rising between replacements.
+
+**max_memory_mb.** Watch `memory_mb` under ordinary load for a while. Set the limit well
+above the level it settles at, so that it is not reached right after a start, and below
+what the machine can give each browser. It applies to each browser on its own.
+
+**recycle_wait.** At least the longest `timeout` your requests use, plus a few seconds, so
+that requests in flight can always finish. Lower it if pages are kept open with `open()` and
+short waits matter more to you than a timely replacement.
+
+## Monitoring
+
+`stats()` reports for each browser, in addition to the keys in
+[sessions.md](sessions.md#process-settings):
+
+| Key | Meaning |
+| --- | --- |
+| `pages_since_start` | Page loads since this Chromium started. |
+| `recycles` | Replacements made on purpose, by `recycle_after` or `max_memory_mb`. |
+| `memory_mb` | What its processes use, as last measured; `None` if not measured. |
+| `chromium_starts` | Starts, including those after a replacement. Above `recycles + 1`, Chromium died and was restarted. |
+
+A replacement is logged at `INFO` on the `leanpage` logger, with the reason, and so is a
+replacement that is put off because tabs stayed busy.

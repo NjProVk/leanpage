@@ -6,6 +6,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +19,8 @@ class ProcessTree:
         self._job = None
         self.pid = None
         self._group = None
+        # `memory` runs on a worker thread; the job handle must not be closed under it.
+        self._guard = threading.Lock()
         if sys.platform == "win32":
             import ctypes
             from ctypes import wintypes
@@ -57,6 +60,23 @@ class ProcessTree:
                 ]
 
             self._process_ids = ProcessIds
+
+            class MemoryCounters(ctypes.Structure):  # PROCESS_MEMORY_COUNTERS_EX
+                _fields_ = [
+                    ("size", wintypes.DWORD),
+                    ("page_faults", wintypes.DWORD),
+                    ("peak_working_set", ctypes.c_size_t),
+                    ("working_set", ctypes.c_size_t),
+                    ("peak_paged_pool", ctypes.c_size_t),
+                    ("paged_pool", ctypes.c_size_t),
+                    ("peak_nonpaged_pool", ctypes.c_size_t),
+                    ("nonpaged_pool", ctypes.c_size_t),
+                    ("pagefile", ctypes.c_size_t),
+                    ("peak_pagefile", ctypes.c_size_t),
+                    ("private", ctypes.c_size_t),
+                ]
+
+            self._memory_counters = MemoryCounters
 
             class ExtendedLimits(ctypes.Structure):
                 _fields_ = [
@@ -98,6 +118,12 @@ class ProcessTree:
             kernel.WaitForSingleObject.restype = wintypes.DWORD
             kernel.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
             kernel.SetPriorityClass.restype = wintypes.BOOL
+            kernel.K32GetProcessMemoryInfo.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            kernel.K32GetProcessMemoryInfo.restype = wintypes.BOOL
             self._dying: list = []  # Handles of the job's processes, to wait for their end.
             self._kernel = kernel
             job = kernel.CreateJobObjectW(None, None)  # Non-inheritable, unnamed handle.
@@ -163,7 +189,8 @@ class ProcessTree:
         group, self._group = self._group, None
         if group is not None:
             _wait(-group, patience)
-        job, self._job = self._job, None
+        with self._guard:
+            job, self._job = self._job, None
         if job:
             try:
                 self._await_members(patience=15.0)
@@ -213,6 +240,79 @@ class ProcessTree:
             if not asked or accounting.active_processes == 0:
                 return
             time.sleep(0.02)
+
+    def memory(self) -> int | None:
+        """Bytes the whole tree uses, or None where that cannot be measured. Blocking.
+
+        Linux: the PSS of every process in the group, which counts a page shared by several
+        processes once in all; RSS where PSS cannot be read. Windows: the private bytes of
+        every process in the job. Elsewhere None.
+        """
+        if sys.platform == "win32":
+            with self._guard:
+                return self._job_memory() if self._job else None
+        group = self._group
+        if group is None or not sys.platform.startswith("linux"):
+            return None
+        return _group_memory(group)
+
+    def _job_memory(self) -> int | None:
+        import ctypes
+
+        listing = self._process_ids()
+        asked = self._kernel.QueryInformationJobObject(
+            self._job, 3, ctypes.byref(listing), ctypes.sizeof(listing), None
+        )  # 3: JobObjectBasicProcessIdList
+        if not asked and not listing.listed:
+            return None
+        counters = self._memory_counters()
+        counters.size = ctypes.sizeof(counters)
+        total = 0
+        for index in range(listing.listed):
+            handle = self._kernel.OpenProcess(0x1000, False, listing.ids[index])
+            if not handle:  # PROCESS_QUERY_LIMITED_INFORMATION; it may have just exited.
+                continue
+            try:
+                if self._kernel.K32GetProcessMemoryInfo(
+                    handle, ctypes.byref(counters), counters.size
+                ):
+                    total += counters.private
+            finally:
+                self._kernel.CloseHandle(handle)
+        return total
+
+
+def _group_memory(group: int) -> int | None:
+    """Linux: bytes used by the live processes of a process group, None if it has none."""
+    total = 0
+    found = False
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry.name}/stat", "rb") as handle:
+                fields = handle.read().rsplit(b")", 1)[1].split()
+            if int(fields[2]) != group or fields[0] == b"Z":
+                continue
+        except (OSError, ValueError, IndexError):
+            continue
+        found = True
+        total += _process_memory(entry.name)
+    return total if found else None
+
+
+def _process_memory(pid: str) -> int:
+    # smaps_rollup needs Linux 4.14 and the right to inspect the process; status needs
+    # neither. Its RSS then stands in, counting shared pages in full.
+    for name, key in (("smaps_rollup", b"Pss:"), ("status", b"VmRSS:")):
+        try:
+            with open(f"/proc/{pid}/{name}", "rb") as handle:
+                for line in handle:
+                    if line.startswith(key):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            continue
+    return 0
 
 
 def _wait(target: int, patience: float) -> None:
