@@ -3,6 +3,7 @@
 import asyncio
 import math
 
+from . import compat
 from .errors import BrowserClosedError
 
 
@@ -95,7 +96,7 @@ class NetworkIdle(_EventWaiter):
                 await self.changed.wait()
             else:
                 try:
-                    async with asyncio.timeout(delay):
+                    async with compat.timeout(delay):
                         await self.changed.wait()
                 except TimeoutError:
                     pass

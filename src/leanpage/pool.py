@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from . import compat
 from .browser import AsyncBrowser
 from .chromium import Chromium
 from .errors import BrowserClosedError, ProtocolError
@@ -203,7 +204,7 @@ class AsyncBrowserPool:
         self._hosts.clear()
         self._sessions.clear()
         if errors:
-            raise ExceptionGroup("Browser pool cleanup failed", errors)
+            raise compat.ExceptionGroup("Browser pool cleanup failed", errors)
 
     async def __aenter__(self):
         self._check()

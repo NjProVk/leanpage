@@ -12,6 +12,8 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from leanpage import compat
+
 
 async def _read_request(reader):
     line = await reader.readline()
@@ -67,7 +69,7 @@ class Origin:
         self._hang.set()
         self._server.close()
         with contextlib.suppress(Exception):
-            async with asyncio.timeout(2):
+            async with compat.timeout(2):
                 await self._server.wait_closed()
 
     def paths(self) -> list[str]:
@@ -260,7 +262,7 @@ class AuthProxy:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         with contextlib.suppress(Exception):
-            async with asyncio.timeout(2):
+            async with compat.timeout(2):
                 await self._server.wait_closed()
 
     def _user(self, headers) -> str | None:

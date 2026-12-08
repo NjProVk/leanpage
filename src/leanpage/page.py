@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import compat
 from .cdp import CDP
 from .document import Document
 from .emulation import apply_identity
@@ -237,7 +238,7 @@ class AsyncPage:
             self._auth_attempts.clear()
             started = time.perf_counter()
             try:
-                async with asyncio.timeout(deadline):
+                async with compat.timeout(deadline):
                     navigation = await self.send("Page.navigate", {"url": url}, timeout=deadline)
                     if navigation.get("errorText"):
                         raise NavigationError(navigation["errorText"])
@@ -300,7 +301,7 @@ class AsyncPage:
         """
         idle = NetworkIdle(self, idle_time, max_inflight)
         try:
-            async with asyncio.timeout(self.timeout if timeout is None else timeout):
+            async with compat.timeout(self.timeout if timeout is None else timeout):
                 await idle.wait()
         finally:
             idle.close()
@@ -330,7 +331,7 @@ class AsyncPage:
             navigation = Navigation(self, wait_until, deadline)
 
             async def watch():
-                async with asyncio.timeout_at(deadline):
+                async with compat.timeout_at(deadline):
                     while True:
                         await navigation.wait()
                         if idle:
@@ -422,7 +423,7 @@ class AsyncPage:
             SELECTOR=selector,
             VISIBLE=visible,
         )
-        async with asyncio.timeout(self.timeout if timeout is None else timeout):
+        async with compat.timeout(self.timeout if timeout is None else timeout):
             while not await self.evaluate(expression):
                 await asyncio.sleep(0.05)
 
@@ -443,7 +444,7 @@ class AsyncPage:
                 idle_time=idle_time,
                 max_inflight=max_inflight,
             ):
-                async with asyncio.timeout(self.timeout if timeout is None else timeout):
+                async with compat.timeout(self.timeout if timeout is None else timeout):
                     await self.click(selector, timeout=timeout)
             return
         await self.wait_for(selector, visible=True, timeout=timeout)

@@ -8,6 +8,7 @@ import os
 from collections import Counter
 from dataclasses import dataclass, field, replace
 
+from . import compat
 from .chromium import Chromium
 from .errors import BrowserClosedError, LeanpageError
 
@@ -262,7 +263,7 @@ class Engine:
         try:
             return await asyncio.shield(task)  # One request being cancelled must not cancel it.
         except asyncio.CancelledError:
-            if task.cancelled() and not asyncio.current_task().cancelling():
+            if task.cancelled() and not compat.cancelling(asyncio.current_task()):
                 return None  # The browser is being stopped; the request finds that out next.
             raise
 

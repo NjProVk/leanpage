@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, replace
 from urllib.parse import urlsplit
 
+from . import compat
 from .errors import BrowserClosedError, NavigationError, ProtocolError
 
 
@@ -170,7 +171,7 @@ class Turnstile:
         if timeout is not None and timeout <= 0:
             raise ValueError("timeout must be positive")
         try:
-            async with asyncio.timeout(self.timeout if timeout is None else timeout):
+            async with compat.timeout(self.timeout if timeout is None else timeout):
                 await self._refresh()
                 self._wake.set()
                 await self._finished.wait()
@@ -194,7 +195,8 @@ class Turnstile:
             if self._active:
                 # Poll only while a recognized challenge is present, never on idle pages.
                 try:
-                    await asyncio.wait_for(self._wake.wait(), 0.5)
+                    async with compat.timeout(0.5):
+                        await self._wake.wait()
                 except TimeoutError:
                     self._wake.set()
 
@@ -203,7 +205,7 @@ class Turnstile:
             if self._suspended:
                 return
             try:
-                async with asyncio.timeout(3):
+                async with compat.timeout(3):
                     await self._scan()
             except (ProtocolError, BrowserClosedError, TimeoutError) as exc:
                 # Frames/documents can disappear between discovery and geometry lookup.

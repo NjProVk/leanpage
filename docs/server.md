@@ -17,7 +17,7 @@ Chromium needs. A browser unpacked from an archive usually fails with a missing 
 
 ```json
 {
-  "leanpage": "0.2.0",
+  "leanpage": "0.2.1",
   "python": "3.12.3",
   "platform": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.39",
   "max_pages": 8,

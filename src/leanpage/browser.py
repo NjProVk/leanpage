@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from curl_cffi import CurlOpt
 from curl_cffi.requests import AsyncSession
 
+from . import compat
 from .document import Document
 from .downloads import Download
 from .errors import BrowserClosedError
@@ -252,7 +253,7 @@ class AsyncBrowser:
                     results[index] = exc
 
         # A bounded worker pool, not one Task for every URL in a large input list.
-        async with asyncio.TaskGroup() as group:
+        async with compat.TaskGroup() as group:
             for _ in range(min(count, len(items))):
                 group.create_task(worker())
         return results

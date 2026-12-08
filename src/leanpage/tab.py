@@ -8,6 +8,7 @@ import json
 import re
 from dataclasses import dataclass
 
+from . import compat
 from .engine import create
 from .errors import (
     BrowserClosedError,
@@ -565,7 +566,7 @@ class Tab:
             # github.com has; so the tab counts as empty only once that page has loaded.
             loader = reply.get("loaderId")
             if loader:
-                async with asyncio.timeout(2):
+                async with compat.timeout(2):
                     while "load" not in self.reached.get(loader, ()):
                         self.changed.clear()
                         if "load" in self.reached.get(loader, ()):

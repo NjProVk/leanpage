@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
+from . import compat
 from .cdp import CDP
 from .errors import BrowserNotFoundError, LeanpageError, ProtocolError
 from .fonts import FontPreferences
@@ -207,7 +208,7 @@ class Chromium:
                 removers.append(cdp.on("Page.loadEventFired", lambda _: loaded.set(), session))
                 await cdp.send("Page.enable", session=session)
                 await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}, session)
-                async with asyncio.timeout(self.timeout):
+                async with compat.timeout(self.timeout):
                     navigation = asyncio.create_task(
                         cdp.send(
                             "Page.navigate",
@@ -419,7 +420,7 @@ class Chromium:
             self._watchdog.guard(self.process.pid)
             (profile / PID).write_text(str(self.process.pid), encoding="ascii")
             try:
-                async with asyncio.timeout(self.timeout):
+                async with compat.timeout(self.timeout):
                     port_file = profile / "DevToolsActivePort"
                     while True:
                         if self.process.poll() is not None:
@@ -466,7 +467,7 @@ class Chromium:
         try:
             if self.workers:
                 with contextlib.suppress(Exception):
-                    async with asyncio.timeout(2.5):
+                    async with compat.timeout(2.5):
                         await self.workers.close()
                 self.workers = None
             if self.cdp:

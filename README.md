@@ -46,7 +46,7 @@ problems. leanpage exists to make them go away.
 
 ## Install
 
-leanpage needs Python 3.11 or newer and an installed Chrome, Chromium or Edge.
+leanpage needs Python 3.10 or newer and an installed Chrome, Chromium or Edge.
 It does not download a browser.
 
 ```bash

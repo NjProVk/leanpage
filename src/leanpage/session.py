@@ -24,6 +24,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Mapping
 from urllib.parse import urldefrag, urlencode, urlsplit
 
+from . import compat
 from .blocking import FAST_RESOURCES, TRACKERS
 from .engine import Engine, create, engine_for_running_loop, spawn
 from .errors import (
@@ -535,7 +536,7 @@ class AsyncSession:
                     self._pool._report(proxy, False)
                 if attempt > policy.total or not repeatable or not policy.covers_error(error):
                     if attempt > 1:
-                        error.add_note(f"leanpage: gave up after {attempt} attempts")
+                        compat.add_note(error, f"leanpage: gave up after {attempt} attempts")
                     raise
                 log.info("Attempt %d for %s failed: %s", attempt, plan.url, error)
                 tried.append(proxy)
@@ -570,7 +571,7 @@ class AsyncSession:
             started = time.perf_counter()
             complete = True
             try:
-                async with asyncio.timeout(plan.timeout) as budget:
+                async with compat.timeout(plan.timeout) as budget:
                     tab = await engine.checkout(context, lambda: Tab(cdp, context, proxy, self))
                     self._tabs.add(tab)
                     # Reading the browser's own User-Agent is part of its start, which no
@@ -750,7 +751,7 @@ class _Worker:
                 ready = threading.Event()
 
                 def serve() -> None:
-                    with asyncio.Runner() as runner:  # Cancels leftovers and joins helpers.
+                    with compat.Runner() as runner:  # Cancels leftovers and joins helpers.
                         self._loop = runner.get_loop()
                         self._stop = asyncio.Event()
                         ready.set()

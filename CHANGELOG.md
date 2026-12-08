@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+### Added
+
+- Python 3.10, the default on Ubuntu 22.04. On 3.10 leanpage also installs `exceptiongroup`;
+  newer Pythons need nothing beyond `websockets`.
+
 ## 0.2.0
 
 ### Changed

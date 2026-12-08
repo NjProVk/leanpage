@@ -11,6 +11,7 @@ from typing import Any
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
+from . import compat
 from .errors import BrowserClosedError, ProtocolError
 
 log = logging.getLogger(__name__)
@@ -32,14 +33,17 @@ class CDP:
 
     @classmethod
     async def open(cls, url: str, timeout: float) -> "CDP":
-        websocket = await connect(
-            url,
-            proxy=None,
-            max_size=64 * 1024 * 1024,
-            open_timeout=timeout,
-            close_timeout=2,
-            compression=None,
-        )
+        try:
+            websocket = await connect(
+                url,
+                proxy=None,
+                max_size=64 * 1024 * 1024,
+                open_timeout=timeout,
+                close_timeout=2,
+                compression=None,
+            )
+        except asyncio.TimeoutError as exc:  # On Python 3.10 not the built-in TimeoutError.
+            raise TimeoutError(f"No DevTools connection within {timeout:g} s") from exc
         return cls(websocket, timeout)
 
     def on(self, method: str, callback: Callable, session: str | None = None) -> Callable:
@@ -75,7 +79,7 @@ class CDP:
         future = asyncio.get_running_loop().create_future()
         self._pending[message_id] = future
         try:
-            async with asyncio.timeout(self.timeout if timeout is None else timeout):
+            async with compat.timeout(self.timeout if timeout is None else timeout):
                 await self.websocket.send(json.dumps(message))
                 reply = await future
             if "error" in reply:
@@ -133,7 +137,7 @@ class CDP:
     async def close(self) -> None:
         self._closed = True
         try:
-            async with asyncio.timeout(2.5):
+            async with compat.timeout(2.5):
                 await self.websocket.close()
         finally:
             self._reader.cancel()
