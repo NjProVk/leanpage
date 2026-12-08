@@ -519,6 +519,14 @@ class Chromium:
             adopted, self._adopted = self._adopted, []
             kill_strays(self.profile_path, adopted)
 
+    def memory(self) -> int | None:
+        """Bytes the browser's whole process tree uses; None where it cannot be measured.
+
+        Blocking (it reads every member's accounts): call it off the event loop.
+        """
+        tree = self._tree
+        return tree.memory() if tree else None
+
     def _release_watchdog(self) -> None:
         watchdog, self._watchdog = self._watchdog, None
         if watchdog:

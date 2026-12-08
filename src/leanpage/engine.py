@@ -1,10 +1,12 @@
-"""The shared Chromium behind every session: started on demand, restarted after a crash."""
+"""The shared Chromium behind every session: started on demand, restarted after a crash,
+replaced when it has served enough pages or grown too large."""
 
 import asyncio
 import atexit
 import contextlib
 import logging
 import os
+import sys
 from collections import Counter
 from dataclasses import dataclass, field, replace
 
@@ -109,11 +111,28 @@ def _default_ttl() -> float:
         return 3.0
 
 
+def _env_count(name: str) -> int | None:
+    asked = os.environ.get(name, "").strip()
+    return int(asked) if asked.isdigit() and int(asked) > 0 else None
+
+
+def _env_amount(name: str) -> float | None:
+    try:
+        value = float(os.environ[name])
+    except (KeyError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
 def _default_pages() -> int:
-    asked = os.environ.get("LEANPAGE_MAX_PAGES", "").strip()
-    if asked.isdigit() and int(asked) > 0:
-        return int(asked)
-    return max(2, min(8, os.cpu_count() or 2))
+    return _env_count("LEANPAGE_MAX_PAGES") or max(2, min(8, os.cpu_count() or 2))
+
+
+def _default_recycle_wait() -> float:
+    try:
+        return max(0.0, float(os.environ["LEANPAGE_RECYCLE_WAIT"]))
+    except (KeyError, ValueError):
+        return 60.0
 
 
 @dataclass(frozen=True)
@@ -125,6 +144,12 @@ class Options:
     sandbox: bool | None = field(default_factory=lambda: _env_flag("LEANPAGE_SANDBOX"))
     args: tuple[str, ...] = ()
     tab_ttl: float = field(default_factory=_default_ttl)
+    browsers: int = field(default_factory=lambda: _env_count("LEANPAGE_BROWSERS") or 1)
+    recycle_after: int | None = field(default_factory=lambda: _env_count("LEANPAGE_RECYCLE_AFTER"))
+    max_memory_mb: float | None = field(
+        default_factory=lambda: _env_amount("LEANPAGE_MAX_MEMORY_MB")
+    )
+    recycle_wait: float = field(default_factory=_default_recycle_wait)
 
 
 _options: Options | None = None
@@ -140,8 +165,9 @@ def options() -> Options:
 def configure(**changes) -> None:
     """Process-wide engine settings. They apply to the next Chromium start.
 
-    max_pages   tabs loading at the same time, across all sessions; more requests queue.
-                Default: the CPU count, between 2 and 8. Environment: LEANPAGE_MAX_PAGES.
+    max_pages   tabs loading at the same time in one browser, across its sessions; more
+                requests queue. Default: the CPU count, between 2 and 8.
+                Environment: LEANPAGE_MAX_PAGES.
     executable  path to Chrome/Chromium/Edge. Default: found automatically.
                 Environment: LEANPAGE_EXECUTABLE.
     headless    False shows a window; needs a display.
@@ -155,6 +181,18 @@ def configure(**changes) -> None:
                 a page load's overhead; a waiting tab holds about 55 MB. 0 closes tabs at
                 once: every request then gets a new one. Default 3.
                 Environment: LEANPAGE_TAB_TTL.
+    browsers    Chromium processes per event loop, each with its own max_pages. A session
+                uses the one with the fewest sessions, for its whole life; each starts when
+                a session first needs it. Default 1. Environment: LEANPAGE_BROWSERS.
+    recycle_after   page loads after which a browser is replaced by a new one, at a moment
+                when none of its tabs is in use. Cookies are carried over. Default None: never.
+                Environment: LEANPAGE_RECYCLE_AFTER.
+    max_memory_mb   replace a browser whose processes use more than this many MB together,
+                measured at most every 10 s when a page load ends (Linux and Windows).
+                Default None: never. Environment: LEANPAGE_MAX_MEMORY_MB.
+    recycle_wait    seconds a replacement waits for busy tabs, new requests held meanwhile,
+                before it is put off and requests flow again. Default 60.
+                Environment: LEANPAGE_RECYCLE_WAIT.
     """
     global _options
     unknown = changes.keys() - Options.__dataclass_fields__.keys()
@@ -165,7 +203,16 @@ def configure(**changes) -> None:
     updated = replace(options(), **changes)
     if updated.max_pages < 1 or updated.tab_ttl < 0:
         raise ValueError("max_pages must be positive and tab_ttl not negative")
-    _options = updated
+    if updated.browsers < 1:
+        raise ValueError("browsers must be positive")
+    if min(updated.recycle_after or 0, updated.max_memory_mb or 0, updated.recycle_wait) < 0:
+        raise ValueError("recycle_after, max_memory_mb and recycle_wait must not be negative")
+    # 0 means off, as it does in the environment.
+    _options = replace(
+        updated,
+        recycle_after=updated.recycle_after or None,
+        max_memory_mb=updated.max_memory_mb or None,
+    )
 
 
 _background: set[asyncio.Task] = set()
@@ -208,13 +255,35 @@ async def create(cdp, method: str, params: dict, undo) -> dict:
         raise
 
 
+# Memory is measured at most this often (seconds): reading every process's accounts costs a
+# few milliseconds of a worker thread, and a browser grows over minutes, not seconds.
+_MEASURE_EVERY = 10.0
+_MEASURABLE = sys.platform == "win32" or sys.platform.startswith("linux")
+# A replacement put off because tabs stayed busy is retried after a pause that doubles each
+# time, so that a page kept open for hours does not hold up requests again and again.
+_LONGEST_PAUSE = 3600.0
+
+
+class _Slots(asyncio.Semaphore):
+    """The engine's tab slots. Sessions give them back directly; the engine hears of it."""
+
+    def __init__(self, value: int, returned):
+        super().__init__(value)
+        self._returned = returned
+
+    def release(self) -> None:
+        super().release()
+        self._returned()
+
+
 class Engine:
-    """The Chromium of one event loop, shared by all its sessions."""
+    """One Chromium of an event loop, shared by the sessions attached to it."""
 
     def __init__(self, loop: asyncio.AbstractEventLoop):
         self.loop = loop
         self.options = options()
-        self.slots = asyncio.Semaphore(self.options.max_pages)
+        self._capacity = self.options.max_pages
+        self.slots = _Slots(self._capacity, self._returned)
         self.lock = asyncio.Lock()
         self.sessions: set = set()
         self.closing: set[asyncio.Task] = set()
@@ -233,10 +302,28 @@ class Engine:
         self.emptying: dict[str, list[asyncio.Future]] = {}
         self._reaper: asyncio.TimerHandle | None = None
         self._identity: asyncio.Task | None = None
+        self.since_start = 0  # Page loads given to the current Chromium.
+        self.recycles = 0  # Replacements done on purpose: recycle_after, max_memory_mb.
+        self.memory: int | None = None  # Bytes, as last measured; None before that.
+        self._measured = float("-inf")
+        self._measuring: asyncio.Task | None = None
+        # Requests take slots while this is set. A replacement clears it: new requests wait
+        # while the slots in use come back, and the old browser is stopped.
+        self._open = asyncio.Event()
+        self._open.set()
+        self._replacing: asyncio.Task | None = None
+        self._drained: asyncio.Event | None = None  # Set when the last busy slot came back.
+        self._failures = 0  # Replacements put off in a row.
+        self._next_try = 0.0
 
     @property
     def alive(self) -> bool:
         return self.cdp is not None and not self.cdp._closed
+
+    @property
+    def in_use(self) -> int:
+        """Slots taken: loads in flight, tabs being emptied, pages from `session.open()`."""
+        return self._capacity - self.slots._value
 
     async def connect(self):
         if self.alive:
@@ -269,6 +356,8 @@ class Engine:
             )
             self.cdp = cdp
             self.generation += 1
+            # The requests that hold a slot now are the first ones this browser loads.
+            self.since_start = self.in_use
             return cdp
 
     @staticmethod
@@ -324,6 +413,7 @@ class Engine:
                     handoff.set_result(None)
         self.emptying.clear()
         self.tabs = 0
+        self.memory = None
         identity, self._identity = self._identity, None
         if identity is not None and not identity.done():
             identity.cancel()  # It talks to the browser that is about to go.
@@ -339,13 +429,118 @@ class Engine:
         self.waiting += 1
         self.wanted[key] += 1
         try:
-            await self.slots.acquire()
+            while True:
+                self._consider()
+                await self._open.wait()
+                try:
+                    await self.slots.acquire()
+                except asyncio.CancelledError:
+                    # A slot handed to us just now goes back without release(): if it was
+                    # the last one a replacement waited for, nothing else would say so.
+                    if self._drained is not None and not self.in_use:
+                        self._drained.set()
+                    raise
+                if self._open.is_set():
+                    break
+                # A replacement began while this request queued: its turn comes after it.
+                self.slots.release()
         finally:
             self.waiting -= 1
             self.wanted[key] -= 1
             if not self.wanted[key]:
                 del self.wanted[key]
         self.pages += 1
+        self.since_start += 1
+
+    def _returned(self) -> None:
+        """A slot came back: a load ended, a page closed, or a request let its turn pass."""
+        if self._drained is not None:
+            if not self.in_use:
+                self._drained.set()
+            return
+        if self._replacing is not None or not self.alive:
+            return
+        now = self.loop.time()
+        if _MEASURABLE and self._measuring is None and now >= self._measured + _MEASURE_EVERY:
+            self._measured = now
+            self._measuring = spawn(self._measure(self.chromium))
+        self._consider()
+
+    def _due(self) -> str | None:
+        """Why the running browser should be replaced, if it should."""
+        chosen = self.options
+        if chosen.recycle_after and self.since_start >= chosen.recycle_after:
+            return f"{self.since_start} pages"
+        limit = chosen.max_memory_mb
+        if limit and self.memory is not None and self.memory > limit * 1048576:
+            return f"growing to {self.memory / 1048576:.0f} MB"
+        return None
+
+    def _consider(self) -> None:
+        """Begin a replacement if one is due and now is a moment to try."""
+        if self._replacing is not None or not self.alive:
+            return
+        reason = self._due()
+        if reason is None or (self.in_use and self.loop.time() < self._next_try):
+            return  # A try that found tabs busy for too long waits for a quiet moment.
+        self._open.clear()  # Before any other request can take a slot.
+        self._replacing = spawn(self._replace(reason))
+
+    async def _measure(self, chromium: Chromium) -> None:
+        try:
+            used = await asyncio.to_thread(chromium.memory)
+        except Exception as exc:  # A failed measurement must not fail a page load.
+            log.debug("Could not measure Chromium's memory: %r", exc)
+            used = None
+        finally:
+            self._measuring = None
+        if chromium is self.chromium and self.alive:
+            self.memory = used
+            self._consider()
+
+    async def _replace(self, reason: str) -> None:
+        """Stop Chromium once no slot is in use; the next request starts a new one.
+
+        A page a user has open is never closed under them: if slots stay busy for longer
+        than `recycle_wait`, requests flow again and the replacement is tried later.
+        """
+        try:
+            if self.in_use:
+                patience = self.options.recycle_wait
+                self._drained = drained = asyncio.Event()
+                try:
+                    async with compat.timeout(patience):
+                        await drained.wait()
+                except TimeoutError:
+                    self._failures += 1
+                    pause = max(patience, 1.0) * 2 ** min(self._failures - 1, 12)
+                    self._next_try = self.loop.time() + min(pause, _LONGEST_PAUSE)
+                    log.info(
+                        "Replacing Chromium after %s is put off: %d tab(s) still busy after %g s",
+                        reason,
+                        self.in_use,
+                        patience,
+                    )
+                    return
+                finally:
+                    self._drained = None
+            self._failures = 0
+            log.info("Replacing Chromium after %s", reason)
+            # Each session reads its cookies now; its contexts in the new browser get them.
+            kept = await asyncio.gather(
+                *(session._snapshot() for session in tuple(self.sessions)),
+                return_exceptions=True,
+            )
+            for outcome in kept:
+                if isinstance(outcome, Exception):
+                    log.warning("Cookies of a session were not carried over: %r", outcome)
+            async with self.lock:
+                await self._stop()
+            self.recycles += 1
+            self.since_start = 0
+        finally:
+            self._replacing = None
+            self._open.set()
 
     def _gone(self, tab) -> None:
         if tab.cdp is self.cdp:  # A tab of an earlier Chromium was never counted here.
@@ -439,6 +634,7 @@ class Engine:
             and tab.cdp is self.cdp
             and tab.reusable
             and not getattr(tab.owner, "_closed", False)
+            and self._replacing is None  # Its browser is about to go: no use emptying it.
         )
 
     async def _settle(self, tab, handoff: asyncio.Future | None) -> None:
@@ -506,14 +702,21 @@ class Engine:
         self.sessions.discard(session)
         if self.sessions:
             return
+        replacing = self._replacing
+        if replacing is not None:  # Nobody is left to use a new browser.
+            replacing.cancel()
+            await asyncio.gather(replacing, return_exceptions=True)
         async with self.lock:
             if self.sessions:
                 return  # A new session arrived while we waited: keep its browser.
             if self.closing:
                 await asyncio.gather(*tuple(self.closing), return_exceptions=True)
             await self._stop()
-        if not self.sessions and _engines.get(self.loop) is self:
-            del _engines[self.loop]
+        engines = _engines.get(self.loop, [])
+        if not self.sessions and self in engines:
+            engines.remove(self)
+            if not engines:
+                del _engines[self.loop]
 
     def abandon(self) -> None:
         """No event loop any more: kill the tree and remove the profile synchronously."""
@@ -529,41 +732,56 @@ class Engine:
             "pid": chromium.process.pid if self.alive and chromium.process else None,
             "profile": str(chromium.profile_path) if self.alive else None,
             "sessions": len(self.sessions),
-            "open_tabs": self.options.max_pages - self.slots._value,
+            "open_tabs": self.in_use,
             "idle_tabs": sum(len(tabs) for tabs in self.parked.values()),
             "queued": self.waiting,
             "max_pages": self.options.max_pages,
             "pages_loaded": self.pages,
+            "pages_since_start": self.since_start,
             "chromium_starts": self.generation,
+            "recycles": self.recycles,
+            "memory_mb": None if self.memory is None else round(self.memory / 1048576),
         }
 
 
-_engines: dict[asyncio.AbstractEventLoop, Engine] = {}
+# The engines of each event loop: one per browser, at most `browsers` of them.
+_engines: dict[asyncio.AbstractEventLoop, list[Engine]] = {}
 
 
 def engine_for_running_loop() -> Engine:
+    """The engine a new session of this loop attaches to: the one with the fewest sessions,
+    or a new one while that one is in use and the loop has fewer than `browsers`."""
     loop = asyncio.get_running_loop()
     for stale in [known for known in _engines if known.is_closed()]:
-        _engines.pop(stale).abandon()  # Sessions left open when their loop ended.
-    engine = _engines.get(loop)
-    if engine is None:
-        engine = _engines[loop] = Engine(loop)
-    return engine
+        for engine in _engines.pop(stale):
+            engine.abandon()  # Sessions left open when their loop ended.
+    engines = _engines.setdefault(loop, [])
+    # An engine without sessions is one being released: taking it keeps its browser.
+    chosen = min(engines, key=lambda engine: len(engine.sessions), default=None)
+    if chosen is None or (chosen.sessions and len(engines) < options().browsers):
+        chosen = Engine(loop)
+        engines.append(chosen)
+    return chosen
 
 
 def stats() -> list[dict]:
-    """What the shared Chromium is doing right now, one entry per event loop in use.
+    """What each Chromium is doing right now: one entry per browser of each event loop.
 
-    Normally that is one entry, or none while no session has made a request. Keys: running,
-    pid, profile, sessions, open_tabs (loading now), idle_tabs (emptied, waiting for their
-    session's next request), queued, max_pages, pages_loaded, chromium_starts (above 1 means
-    Chromium died and was replaced).
+    Normally that is one entry per browser in use (see `configure(browsers=...)`), or none
+    while no session has made a request. Keys: running, pid, profile, sessions, open_tabs
+    (loading now, and pages from `session.open()`), idle_tabs (emptied, waiting for their
+    session's next request), queued, max_pages, pages_loaded, pages_since_start (since this
+    Chromium started), chromium_starts (above 1 + recycles means Chromium died and was
+    replaced), recycles (replaced on purpose: recycle_after, max_memory_mb), memory_mb (what
+    its processes use, measured at most every 10 s when a page load ends; None before the
+    first measurement and where it cannot be measured).
     """
-    return [engine.snapshot() for engine in tuple(_engines.values())]
+    return [engine.snapshot() for engines in tuple(_engines.values()) for engine in tuple(engines)]
 
 
 @atexit.register
 def _shutdown() -> None:
-    for engine in tuple(_engines.values()):
-        engine.abandon()
+    for engines in tuple(_engines.values()):
+        for engine in tuple(engines):
+            engine.abandon()
     _engines.clear()
