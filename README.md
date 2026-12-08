@@ -54,11 +54,7 @@ Driving a headless browser from a long-running service tends to end in the same 
 
 ## Install
 
-```bash
-pip install leanpage
-leanpage install          # a current Chrome for this machine, if you want one
-leanpage doctor           # starts the browser once and reports what it found
-```
+The two commands at the top are all most machines need. What each package brings:
 
 | Package | Adds | Dependencies |
 | --- | --- | --- |
@@ -70,7 +66,8 @@ leanpage needs Python 3.10 or newer and a Chrome, Chromium or Edge. It finds one
 the system, or uses the one `leanpage install` downloaded: Google's Chrome for Testing for
 Linux x64, Windows or macOS, kept in the user's cache folder. On a fresh Linux server
 `leanpage install --with-deps` also takes care of the system libraries Chrome needs; see
-[On a server](#on-a-server).
+[On a server](#on-a-server). `leanpage doctor` starts the browser once and says whether this
+machine is ready.
 
 ## Usage
 
@@ -378,7 +375,7 @@ here):
 
 ```json
 {
-  "leanpage": "0.3.0",
+  "leanpage": "0.3.1",
   "browser": "/home/app/.cache/leanpage/browsers/chrome-158.0.8127.107-linux64/chrome-linux64/chrome",
   "sandbox": "on",
   "shared_memory": "ok",

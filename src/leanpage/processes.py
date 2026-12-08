@@ -9,6 +9,9 @@ import sys
 import time
 from pathlib import Path
 
+# Windows: CreateProcess flags for a child that waits until `ProcessTree.attach` lets it run.
+SUSPENDED = 0x00000004  # CREATE_SUSPENDED
+
 
 class ProcessTree:
     def __init__(self):
@@ -31,6 +34,29 @@ class ProcessTree:
                     ("priority", wintypes.DWORD),
                     ("scheduling", wintypes.DWORD),
                 ]
+
+            class Accounting(ctypes.Structure):
+                _fields_ = [
+                    ("user_time", ctypes.c_longlong),
+                    ("kernel_time", ctypes.c_longlong),
+                    ("period_user_time", ctypes.c_longlong),
+                    ("period_kernel_time", ctypes.c_longlong),
+                    ("page_faults", wintypes.DWORD),
+                    ("total_processes", wintypes.DWORD),
+                    ("active_processes", wintypes.DWORD),
+                    ("terminated_processes", wintypes.DWORD),
+                ]
+
+            self._accounting = Accounting
+
+            class ProcessIds(ctypes.Structure):
+                _fields_ = [
+                    ("assigned", wintypes.DWORD),
+                    ("listed", wintypes.DWORD),
+                    ("ids", ctypes.c_size_t * 256),
+                ]
+
+            self._process_ids = ProcessIds
 
             class ExtendedLimits(ctypes.Structure):
                 _fields_ = [
@@ -56,6 +82,23 @@ class ProcessTree:
             kernel.AssignProcessToJobObject.restype = wintypes.BOOL
             kernel.CloseHandle.argtypes = [wintypes.HANDLE]
             kernel.CloseHandle.restype = wintypes.BOOL
+            kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel.TerminateJobObject.restype = wintypes.BOOL
+            kernel.QueryInformationJobObject.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+            ]
+            kernel.QueryInformationJobObject.restype = wintypes.BOOL
+            kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel.OpenProcess.restype = wintypes.HANDLE
+            kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel.WaitForSingleObject.restype = wintypes.DWORD
+            kernel.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel.SetPriorityClass.restype = wintypes.BOOL
+            self._dying: list = []  # Handles of the job's processes, to wait for their end.
             self._kernel = kernel
             job = kernel.CreateJobObjectW(None, None)  # Non-inheritable, unnamed handle.
             if not job:
@@ -71,19 +114,39 @@ class ProcessTree:
             self._job = job
 
     def attach(self, process: subprocess.Popen) -> None:
+        """Take `process` into the tree. On Windows it must have been started suspended
+        (`SUSPENDED`): it runs only once it is in the job, so every process it starts is
+        in the job too. Started running, its first helpers could be out before it is in."""
         self.pid = process.pid
         if sys.platform != "win32":
             self._group = process.pid
         if self._job:
             import ctypes
 
-            if not self._kernel.AssignProcessToJobObject(self._job, int(process._handle)):
-                raise ctypes.WinError(ctypes.get_last_error())
+            handle = int(process._handle)
+            if not self._kernel.AssignProcessToJobObject(self._job, handle):
+                error = ctypes.get_last_error()
+                with contextlib.suppress(OSError):
+                    process.kill()  # Suspended: it would wait for ever.
+                raise ctypes.WinError(error)
+            ntdll = ctypes.WinDLL("ntdll")
+            ntdll.NtResumeProcess.argtypes = [ctypes.c_void_p]
+            ntdll.NtResumeProcess.restype = ctypes.c_long
+            status = ntdll.NtResumeProcess(handle)
+            if status != 0:
+                with contextlib.suppress(OSError):
+                    process.kill()
+                raise OSError(f"Could not resume Chromium (NTSTATUS {status & 0xFFFFFFFF:#x})")
 
     def kill(self) -> None:
         if self._job:
-            self._kernel.CloseHandle(self._job)
-            self._job = None
+            # Ends every process of the job; `reap` waits for them and closes the handle.
+            # A process leaves the job's count before it has closed its files, and on a busy
+            # machine that can take seconds: each of its threads must get the CPU once more to
+            # exit. Only its own handle says when it is really over, so one is taken for each
+            # before they are told to end, and they are moved ahead of the work around them.
+            self._dying = [*self._dying, *self._open_members()]
+            self._kernel.TerminateJobObject(self._job, 1)
         elif sys.platform != "win32" and self.pid is not None:
             # Popen uses start_new_session, so this group belongs only to us.
             with contextlib.suppress(ProcessLookupError):
@@ -100,6 +163,56 @@ class ProcessTree:
         group, self._group = self._group, None
         if group is not None:
             _wait(-group, patience)
+        job, self._job = self._job, None
+        if job:
+            try:
+                self._await_members(patience=15.0)
+                self._drain(job, patience=2.0)
+            finally:
+                self._kernel.CloseHandle(job)
+
+    def _open_members(self) -> list:
+        """Windows: a handle to every process of the job, for waiting on its end. Each is
+        raised to high priority on the way: it is about to be ended, and ends sooner so."""
+        import ctypes
+
+        listing = self._process_ids()
+        asked = self._kernel.QueryInformationJobObject(
+            self._job, 3, ctypes.byref(listing), ctypes.sizeof(listing), None
+        )  # 3: JobObjectBasicProcessIdList
+        if not asked:
+            return []
+        handles = []
+        for index in range(listing.listed):
+            # SYNCHRONIZE | PROCESS_SET_INFORMATION
+            handle = self._kernel.OpenProcess(0x00100200, False, listing.ids[index])
+            if handle:
+                self._kernel.SetPriorityClass(handle, 0x00000080)  # HIGH_PRIORITY_CLASS
+                handles.append(handle)
+        return handles
+
+    def _await_members(self, patience: float) -> None:
+        """Windows: wait until every process the job had has ended and let go of its files."""
+        dying, self._dying = self._dying, []
+        deadline = time.monotonic() + patience
+        for handle in dying:
+            remaining = max(0, int((deadline - time.monotonic()) * 1000))
+            self._kernel.WaitForSingleObject(handle, remaining)
+            self._kernel.CloseHandle(handle)
+
+    def _drain(self, job, patience: float) -> None:
+        """Windows: wait until no process of the job is left running."""
+        import ctypes
+
+        accounting = self._accounting()
+        deadline = time.monotonic() + patience
+        while time.monotonic() < deadline:
+            asked = self._kernel.QueryInformationJobObject(
+                job, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None
+            )  # 1: JobObjectBasicAccountingInformation
+            if not asked or accounting.active_processes == 0:
+                return
+            time.sleep(0.02)
 
 
 def _wait(target: int, patience: float) -> None:

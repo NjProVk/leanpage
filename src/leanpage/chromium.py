@@ -14,7 +14,7 @@ from . import compat
 from .cdp import CDP
 from .errors import BrowserNotFoundError, LeanpageError, ProtocolError
 from .fonts import FontPreferences
-from .processes import ProcessTree, Watchdog, adopted_helpers, kill_strays
+from .processes import SUSPENDED, ProcessTree, Watchdog, adopted_helpers, kill_strays
 from .proxy import Proxy
 from .storage import PID, ProfileDirectory
 from .workers import Workers
@@ -141,6 +141,10 @@ def find_browser(executable: str | Path | None = None) -> str:
         "No Chrome, Chromium or Edge found. `leanpage install` downloads Chrome; or set "
         "executable=... / LEANPAGE_EXECUTABLE. HTTP mode works without a browser."
     )
+
+
+# Waits between attempts to remove a profile, about 3.5 s in all; most need none.
+_REMOVAL_PAUSES = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.0)
 
 
 class Chromium:
@@ -416,7 +420,9 @@ class Chromium:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=self._stderr,
-                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+                creationflags=(
+                    subprocess.CREATE_NO_WINDOW | SUSPENDED if sys.platform == "win32" else 0
+                ),
                 start_new_session=sys.platform != "win32",
                 env=environment,
             )
@@ -531,7 +537,7 @@ class Chromium:
             self._stderr = None
         profile, self._profile = self._profile, None
         if profile and self.cleanup:
-            for _ in range(5):
+            for pause in (*_REMOVAL_PAUSES, None):
                 try:
                     profile.cleanup()
                     break
@@ -539,7 +545,8 @@ class Chromium:
                     break
                 except OSError:
                     # If it keeps failing, its lock is released: the next start sweeps it.
-                    time.sleep(0.1)  # noqa: ASYNC251 - not on a live event loop.
+                    if pause is not None:
+                        time.sleep(pause)  # noqa: ASYNC251 - not on a live event loop.
         self._release_watchdog()
 
     async def _clean_profile(self) -> None:
@@ -549,15 +556,16 @@ class Chromium:
         if self._profile and self.cleanup:
             # Only this instance's verified generated directory is ever removed.
             # A process that was just killed can hold or still be writing a file for a moment:
-            # PermissionError on Windows, "directory not empty" elsewhere.
-            for attempt in range(5):
+            # PermissionError on Windows, "directory not empty" elsewhere. On Windows a virus
+            # scanner or the search indexer may also have a file open for a moment.
+            for pause in (*_REMOVAL_PAUSES, None):
                 try:
                     await asyncio.to_thread(self._profile.cleanup)
                     break
                 except RuntimeError:
                     raise
                 except OSError:
-                    if attempt == 4:
+                    if pause is None:
                         raise
-                    await asyncio.sleep(0.1)
+                    await asyncio.sleep(pause)
         self._profile = None

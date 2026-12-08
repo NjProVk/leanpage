@@ -31,7 +31,7 @@ about six versions behind current Chrome, the first session logs a warning, and
 
 ```json
 {
-  "leanpage": "0.3.0",
+  "leanpage": "0.3.1",
   "python": "3.12.3",
   "platform": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.39",
   "max_pages": 8,

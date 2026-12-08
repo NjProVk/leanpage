@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.3.1
+
+### Fixed
+
+- Windows: on a busy machine a closed session's temporary profile could stay on disk until
+  the next start swept it, and Chrome processes could outlive the session for seconds.
+  Three causes, all fixed:
+  - Chrome is started suspended and resumed only once it is in the process job, so the
+    helpers it starts first can no longer end up outside the job.
+  - Closing waits on every process of the job until it has really ended and let go of its
+    files; a process leaves the job's count before that. The processes are raised to high
+    priority first, which halves how long a loaded machine takes to end them.
+  - A file still held for a moment gets a few seconds more before removal gives up.
+
+### Changed
+
+- The README shows the install commands once, at the top.
+- The PyPI page links to the repository.
+
 ## 0.3.0
 
 ### Added
