@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import random
+import shutil
 import signal
 import sys
 import time
@@ -246,12 +247,13 @@ def test_sweep_spares_live_and_foreign_directories():
     grace, storage.GRACE = storage.GRACE, 0
     try:
         assert storage.sweep_stale(TEMP) == 1
+        assert live.path.is_dir() and kept.path.is_dir() and foreign.is_dir()
+        assert not dead.path.exists()
     finally:
+        # A failure here must not leave directories that every later test then trips over.
         storage.GRACE = grace
-    assert live.path.is_dir() and kept.path.is_dir() and foreign.is_dir()
-    assert not dead.path.exists()
-    live.cleanup()
-    kept.cleanup()
-    (foreign / "data").unlink()
-    foreign.rmdir()
+        live.cleanup()
+        kept.cleanup()
+        shutil.rmtree(foreign, ignore_errors=True)
+        shutil.rmtree(dead.path, ignore_errors=True)
     assert not profiles()

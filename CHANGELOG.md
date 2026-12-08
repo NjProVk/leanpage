@@ -12,7 +12,8 @@
   - Closing waits on every process of the job until it has really ended and let go of its
     files; a process leaves the job's count before that. The processes are raised to high
     priority first, which halves how long a loaded machine takes to end them.
-  - A file still held for a moment gets a few seconds more before removal gives up.
+  - A file still held for a moment gets a few seconds more before removal gives up, also
+    when the next start sweeps a profile a killed process left behind.
 
 ### Changed
 

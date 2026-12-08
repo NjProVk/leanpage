@@ -85,9 +85,28 @@ def sweep_stale(root: Path) -> int:
                 _kill_orphan(path)
             finally:
                 handle.close()  # Windows cannot delete an open file.
-            _remove(path)
+            _remove_patiently(path)
             removed += 1
     return removed
+
+
+def _remove_patiently(path: Path) -> None:
+    """`_remove`, given a few seconds where something still holds a file for a moment.
+
+    On Windows a virus scanner or the search indexer opens files that were just written. A
+    file deleted meanwhile only disappears when they let go, and until then its directory
+    cannot be removed.
+    """
+    for pause in (0.05, 0.1, 0.2, 0.4, 0.8, None):
+        try:
+            _remove(path)
+            return
+        except FileNotFoundError:
+            return
+        except OSError:
+            if pause is None:
+                raise
+            time.sleep(pause)
 
 
 class ProfileDirectory:
