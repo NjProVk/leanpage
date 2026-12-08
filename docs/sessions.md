@@ -114,6 +114,7 @@ response = session.request("GET", url, ...)
 | `mode`, `timeout`, `wait_until`, `verify`, `block_resources`, `block_urls`, `fresh`, `viewport`, `retry` (or `retries`) | Override the session's setting for this request. |
 | `evaluate`, `screenshot`, `pdf` | See [capture.md](capture.md). |
 | `capture` | URL patterns (`*` wildcards) of the page's own requests whose responses to keep in `response.captured`. See [The page's own API calls](#the-pages-own-api-calls). |
+| `extract` | A spec of the fields to pick from the page; the result is `response.data`. See [parsing.md](parsing.md). |
 
 A `post` is a real browser navigation with that method and body. The URL must be `http` or `https`.
 `wait_for`, `evaluate`, `screenshot`, `pdf`, `viewport` and `capture` need a rendered page; in
@@ -260,6 +261,9 @@ if not response.complete:
 | `encoding` | The encoding of `content`: UTF-8 for rendered pages; the server's, for raw ones. |
 | `content_type` | The media type without parameters, in lower case: `"text/html"`. |
 | `title` | The page's `<title>`, as a browser tab shows it, or `None`: for JSON, in status mode, and for pages without one. |
+| `data` | What an `extract` spec found. |
+| `captured` | The page's own responses that matched `capture`. |
+| `links()`, `meta`, `json_ld()`, `tables()`, `markdown()` | Links, metadata, structured data, tables and readable Markdown of the page. See [parsing.md](parsing.md). |
 | `is_success`, `is_redirect`, `is_error` | Status 2xx; a 3xx with a `location`; 4xx or 5xx. |
 | `json(**options)` | `text` parsed as JSON; options go to `json.loads`. |
 | `raise_for_status()` | Raises `HTTPError` for a status of 400 or more; returns the response otherwise. |

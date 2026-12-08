@@ -37,7 +37,15 @@ asyncio.run(main())
 ```
 
 From the command line, `leanpage serve` runs the same server; `leanpage serve --help` lists its
-flags, which correspond to the arguments below.
+flags, which correspond to the arguments below:
+
+```bash
+LEANPAGE_TOKEN=change-me leanpage serve --port 8000 --proxy-file proxies.txt --mode auto
+leanpage serve --host 0.0.0.0 --token "$TOKEN" --max-pages 8 --timezone auto --warm
+```
+
+The token is read from `LEANPAGE_TOKEN` when `--token` is not given, so it stays out of the
+process list. Request bodies can use every request option, `extract` and `capture` included.
 
 | Argument | Default | Meaning |
 | --- | --- | --- |

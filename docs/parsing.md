@@ -179,6 +179,21 @@ spec = {
 Anything else (a number, a list of two rules, a dict without `"_"` inside a spec, `"a@"`)
 raises `ValueError` naming the field, as in `spec['products'][0]['price']: ...`.
 
+### With a request
+
+```python
+response = session.get(url, extract=spec)
+response.data          # the result, shaped like the spec
+```
+
+In fast and full mode the spec runs in the page, on the live DOM, in one call. In raw mode it
+runs in Python on the HTML as sent, which needs `selectolax` (`pip install "leanpage[parse]"`);
+in auto mode a page read raw is extracted that way too, and without selectolax auto mode renders
+the page instead. Status mode has no HTML and rejects `extract`. A wrong spec raises
+`ValueError` before anything is sent. From the command line: `leanpage get URL --extract
+spec.json`, or `leanpage fetch urls.txt --extract '{"title": "h1"}'` for a field `data` on
+every line.
+
 ### In the page or in Python
 
 The same spec runs in two places, with the same result on the same document:
@@ -186,11 +201,11 @@ The same spec runs in two places, with the same result on the same document:
 ```python
 from leanpage.extract import compile_spec, extract_html
 
-# In the page: JavaScript, evaluated in the browser.
+# In the page: JavaScript, evaluated in the browser (what extract= does when rendering).
 response = session.get(url, evaluate=compile_spec(spec))
 response.result
 
-# In Python: on HTML you already have.
+# In Python: on HTML you already have (what extract= does in raw mode).
 extract_html(response.text, spec, response.url)
 ```
 

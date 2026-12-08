@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- `capture=`: the responses of a page's own requests that match a URL pattern, with their
+  JSON parsed, in `response.captured`. `leanpage api URL` lists what a page fetches and how to
+  read it directly.
+- `mode="auto"`: a raw read, rendered only when the page's HTML is an app shell, asks for
+  JavaScript or is a browser check; remembered per site section. `response.mode` says what
+  was used.
+- `session.stream(urls)` and `session.map(urls)`: many pages at once, from any iterable, with
+  failures as results instead of exceptions; also on the blocking `Session`.
+  `leanpage fetch urls.txt` writes one JSON line per address.
+- Parsing: `extract=` with a small spec of fields (`response.data`), the same result whether it
+  runs in the page or on raw HTML; `response.links()`, `meta`, `json_ld()`, `tables()` and
+  `markdown()`, also on `Document`. `--extract` on the command line.
+- `leanpage serve`: an HTTP API (`/fetch`, `/batch`, `/health`, `/metrics`) with named sessions,
+  a token and Prometheus metrics.
+- Proxy statistics: requests, failures, 403, 429 and 5xx answers, response time and the last
+  error per proxy; `pool.report()`.
+- `configure(browsers=N)`: several Chromes in one process, sessions spread over them.
+- `configure(recycle_after=..., max_memory_mb=...)`: a Chrome is replaced after a number of
+  pages or above a memory limit, at a quiet moment and with every session's cookies kept.
+  `stats()` reports `memory_mb`, `recycles` and `pages_since_start`.
+- `state="file.json"`: a session's cookies kept between runs; `save_state()`.
+- `debug_dir=`: evidence (info.json, HTML, screenshot) of every failed or doubtful load.
+- `dev_cache=`: GET responses kept on disk while a parser is written.
+- Type hints for every request option (`RequestOptions`).
+
+### Fixed
+
+- Test servers no longer pick a port Chromium refuses to use.
+
 ## 0.3.1
 
 ### Fixed

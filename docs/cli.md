@@ -88,6 +88,7 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | `--eval JS` | Run JavaScript in the page and print its JSON result instead of the HTML. |
 | `--selector CSS` | Print the text of matching elements as JSON. Needs the `parse` extra. |
 | `--capture PATTERN` | Print the page's own responses whose URL matches (`*` wildcards) as JSON instead of the HTML. Repeatable. |
+| `--extract SPEC` | Print what an extraction spec found, as JSON. The spec is JSON or a `.json` file; see [parsing.md](parsing.md). |
 
 `--eval`, `--screenshot`, `--pdf`, `--viewport`, `--capture` and `--wait-for` need a rendered page: with
 `--mode raw` or `--mode status` they end with exit code 2 before anything is loaded.
@@ -127,7 +128,7 @@ cat urls.txt | leanpage fetch - --proxy-file proxies.txt --retries 2
 ```
 
 The default mode is `auto`. `--text` adds the HTML, `--capture PATTERN` the page's own API
-responses. Progress goes to standard error. The exit code is 0 when every address loaded, 1
+responses, `--extract SPEC` the fields a spec picks (as `data`). Progress goes to standard error. The exit code is 0 when every address loaded, 1
 otherwise.
 
 ## `leanpage api URL`
@@ -139,6 +140,19 @@ and the command that reads one directly:
 leanpage api https://shop.example/catalog --wait-for ".product"
 leanpage api https://shop.example/catalog --json      # the responses themselves
 ```
+
+## `leanpage serve`
+
+Answers an HTTP API, so that programs in any language can use leanpage: `POST /fetch`,
+`POST /batch` (JSON Lines as results arrive), `GET /health`, `GET /metrics` (Prometheus).
+
+```bash
+LEANPAGE_TOKEN=change-me leanpage serve --port 8000 --proxy-file proxies.txt
+curl -s localhost:8000/fetch -H "Authorization: Bearer change-me"      -d '{"url": "https://example.com", "extract": {"title": "h1"}}'
+```
+
+It listens on 127.0.0.1 unless `--host` says otherwise. Every endpoint, flag and answer is in
+[serve.md](serve.md).
 
 ## `leanpage sweep`
 
