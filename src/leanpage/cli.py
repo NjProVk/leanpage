@@ -29,14 +29,20 @@ def _parser() -> argparse.ArgumentParser:
                      help="one proxy; default: $LEANPAGE_PROXY (keeps passwords out of ps)")  # fmt: skip
     get.add_argument("--proxy-file", type=Path, help="a file with one proxy per line to rotate")
     get.add_argument("-H", "--header", action="append", default=[], metavar="NAME:VALUE")
+    get.add_argument("-b", "--cookie", action="append", default=[], metavar="NAME=VALUE",
+                     help="a cookie for this address; repeatable")  # fmt: skip
     get.add_argument("--timeout", type=float, default=30.0, help="seconds per attempt (30)")
-    get.add_argument("--mode", default="full", choices=("full", "fast", "raw"),
-                     help="full page (default), fast page, or the raw bytes without rendering")  # fmt: skip
+    get.add_argument("--mode", default="fast", choices=("fast", "full", "raw", "status"),
+                     help="fast page (default), full page, the raw bytes without rendering, "
+                          "or only the status code")  # fmt: skip
     get.add_argument("--wait-until", default=None,
                      choices=("commit", "domcontentloaded", "load", "networkidle"))  # fmt: skip
     get.add_argument("--wait-for", metavar="CSS", help="wait until this selector appears")
-    get.add_argument("--retry", type=int, default=0, help="extra attempts on failure (0)")
+    get.add_argument("--retry", "--retries", dest="retry", type=int, default=0,
+                     help="extra attempts on failure (0)")  # fmt: skip
     get.add_argument("--insecure", action="store_true", help="accept invalid TLS certificates")
+    get.add_argument("--no-redirects", action="store_true",
+                     help="return a redirect as it is instead of following it")  # fmt: skip
     get.add_argument("--all-resources", action="store_true", help="also load images and fonts")
     get.add_argument("--viewport", metavar="WxH", help="page size in CSS pixels, e.g. 1280x800")
     get.add_argument("-o", "--output", type=Path, help="write the HTML here instead of stdout")
@@ -111,6 +117,16 @@ def _get(args) -> int:
         width, _, height = args.viewport.lower().partition("x")
         options["viewport"] = (int(width), int(height))
     request: dict = {"wait_for": args.wait_for, "evaluate": args.evaluate, "pdf": bool(args.pdf)}
+    if args.no_redirects:
+        request["allow_redirects"] = False
+    if args.cookie:
+        cookies = {}
+        for item in args.cookie:
+            name, separator, value = item.partition("=")
+            if not separator or not name.strip():
+                raise ValueError(f"--cookie must look like 'name=value', got {item!r}")
+            cookies[name.strip()] = value.strip()
+        request["cookies"] = cookies
     if args.screenshot:
         request["screenshot"] = "full" if args.full_page else True
 
@@ -120,7 +136,9 @@ def _get(args) -> int:
         args.screenshot.write_bytes(response.screenshot or b"")
     if args.pdf:
         args.pdf.write_bytes(response.pdf or b"")
-    if args.evaluate is not None:
+    if args.mode == "status":
+        content = str(response.status_code)  # There is no body: the code is the result.
+    elif args.evaluate is not None:
         content = json.dumps(response.result, ensure_ascii=False, indent=2)
     elif args.selector:
         found = [node.text() for node in response.css(args.selector)]

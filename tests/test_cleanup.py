@@ -137,7 +137,9 @@ def test_many_requests_with_failures_leak_nothing():
                     outcomes["ok"] += 1
                 elif roll < 0.85:
                     try:
-                        response = await session.get(origin.url("/never-loads"), timeout=0.6)
+                        response = await session.get(
+                            origin.url("/never-loads"), mode="full", timeout=0.6
+                        )
                     except RequestTimeout:  # A busy machine: not even the document in time.
                         outcomes["timeout"] += 1
                     else:

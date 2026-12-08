@@ -182,7 +182,7 @@ def test_proxy_failures_are_proxy_errors():
 
 def test_timeouts():
     async def scenario(origin):
-        async with AsyncSession(timeout=20) as session:
+        async with AsyncSession(mode="full", timeout=20) as session:  # Waits for `load`.
             started = time.perf_counter()
             with pytest.raises(RequestTimeout) as raised:
                 await session.get(origin.url("/hang"), timeout=1.5)

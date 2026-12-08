@@ -1,31 +1,32 @@
-# Speed: three modes
+# Speed: four modes
 
 A browser is slow when it does work nobody asked for. `mode` says how much of a browser
 each request should use.
 
 ```python
-session.get(url)                  # mode="full": the page, loaded
-session.get(url, mode="fast")     # the page, as soon as its content exists
-session.get(url, mode="raw")      # no page at all: the bytes the server sent
+session.get(url)                    # mode="fast": the page, as soon as its content exists
+session.get(url, mode="full")       # the page, completely loaded
+session.get(url, mode="raw")        # no page at all: the bytes the server sent
+session.get(url, mode="status")     # only the status code and headers; no body at all
 ```
 
-| | `full` (default) | `fast` | `raw` |
-| --- | --- | --- | --- |
-| Scripts run | yes | yes | no |
-| `response.text` | rendered HTML | rendered HTML | the server's HTML, decoded |
-| `response.content` | `text` as UTF-8 | `text` as UTF-8 | the exact bytes |
-| Read when | `load` fired | HTML parsed, scripts ran | the response body arrived |
-| Not downloaded | images, media, fonts | + stylesheets, trackers | everything but the document |
-| `wait_for`, `evaluate`, screenshots, PDF | yes | yes | no |
-| Cookies, proxy, TLS, headers | the session's, a real Chromium's | same | same |
+| | `fast` (default) | `full` | `raw` | `status` |
+| --- | --- | --- | --- | --- |
+| Scripts run | yes | yes | no | no |
+| `response.text` | rendered HTML | rendered HTML | the server's HTML, decoded | empty |
+| `response.content` | `text` as UTF-8 | `text` as UTF-8 | the exact bytes | empty |
+| Done when | HTML parsed, scripts ran | `load` fired | the body arrived | the headers arrived |
+| Not downloaded | images, media, fonts, stylesheets, trackers | images, media, fonts | everything but the document | everything, the body included |
+| `wait_for`, `evaluate`, screenshots, PDF | yes | yes | no | no |
+| Cookies, proxy, TLS, headers | the session's, a real Chromium's | same | same | same |
 
-Set the mode for a session, `Session(mode="fast")`, or for one request.
+Set the mode for a session, `Session(mode="full")`, or for one request.
 
 ## What it costs
 
 Measured with [benchmarks/speed.py](../benchmarks/speed.py) on Linux (WSL2, 16 cores,
-Chrome 158), medians of repeated requests on a warm session. The ranges span several runs,
-some of them with the machine in a power-saving mode.
+Chrome 158), medians of repeated requests on a warm session. Timings on this machine moved by
+up to half between runs; compare within a row.
 
 A local page of ordinary weight: a stylesheet, four images, a script, a slow third-party-style
 script, and content that a script fetches and inserts. Every resource answers after an
@@ -34,30 +35,66 @@ artificial delay, so the numbers show what each mode waits for:
 | | Time | Content from scripts |
 | --- | --- | --- |
 | Plain HTTP client (`curl_cffi`) | 0.3 to 0.5 ms | no |
+| `mode="status"` | about 7 ms | no body at all |
 | `mode="raw"` | 4 to 9 ms | no |
 | `mode="fast"` | 57 to 74 ms | what synchronous scripts built |
 | `mode="fast", wait_for="#data"` | 110 to 135 ms | yes, including the fetched data |
 | `mode="full"` | 320 to 380 ms | yes |
 
-Real sites, where the network dominates. Every request asks the server again; a page that has
-not changed may come back as `304 Not Modified` and be taken from the browser's cache, as in
-any browser. That is why Chromium can beat a client that downloads the whole page every time:
+Real sites, where the network dominates, in one run. Every request asks the server again; a
+page that has not changed may come back as `304 Not Modified` and be taken from the browser's
+cache, as in any browser. That is why Chromium can beat a client that downloads the whole
+page every time:
 
-| | `curl_cffi` | `raw` | `fast` | `full` |
-| --- | --- | --- | --- | --- |
-| example.com | 36 ms | 41 ms | 51 ms | 52 ms |
-| python.org | 34 ms | 41 ms | 74 ms | 82 ms |
-| A Wikipedia article, 420 KB | 66 ms | 56 ms | 131 ms | 123 ms |
+| | `curl_cffi` | `status` | `raw` | `fast` | `full` |
+| --- | --- | --- | --- | --- | --- |
+| example.com | 36 ms | 43 ms | 43 ms | 62 ms | 62 ms |
+| python.org | 32 ms | 36 ms | 39 ms | 91 ms | 111 ms |
+| A Wikipedia article, 420 KB | 66 ms | 55 ms | 60 ms | 168 ms | 181 ms |
 
-So a raw request costs a few milliseconds more than an HTTP client. A rendered page costs what
-its scripts and resources cost; `fast` removes the part of that which content does not need.
-On light pages `fast` and `full` are close. The difference appears with slow stylesheets,
-fonts, and third-party scripts, which is most of the commercial web.
+So a status or raw request costs a few milliseconds more than an HTTP client. A rendered page
+costs what its scripts and resources cost; `fast` removes the part of that which content does
+not need. On light pages `fast` and `full` are close. The difference appears with slow
+stylesheets, fonts, and third-party scripts, which is most of the commercial web.
 
 Run the benchmark against your own target, with a string that only appears once scripts ran:
 
 ```bash
 python benchmarks/speed.py https://your.site/page --marker 'class="price"'
+```
+
+## Status mode
+
+A status request is a real top-level navigation by Chromium that is cut off the moment the
+status line and headers have arrived. The body is never read, nothing is rendered, no other
+request is made.
+
+```python
+with Session(mode="status", proxy=pool) as session:
+    for url in urls:
+        response = session.get(url)
+        print(url, response.status_code, response.headers.get("content-type"))
+```
+
+- The server sees an ordinary browser navigation: the same TLS, headers and cookies as for
+  any other mode. It is a `GET`, not a `HEAD`, so the status is the one a visitor gets; many
+  servers answer `HEAD` differently, or not at all.
+- What it saves is the body. On a 20 MB response over loopback a status request took 9 ms and
+  a raw request 350 to 390 ms; the server had sent about 2 MB of the 20 before the cut. Over a
+  real network less is in flight. Through a metered proxy, that is traffic you do not pay for.
+- A server that sends its headers and then takes forever with the body is no obstacle: the
+  answer is there with the headers.
+- Redirects are followed and the final status is returned. To see the redirect itself, pass
+  `allow_redirects=False`: you get the `301` or `302` and its `location` header, and its
+  target is never requested. This works in every mode.
+- `text` and `content` are empty. Everything else (`status_code`, `headers`, `url`, retries,
+  proxy rotation) works as usual.
+
+From the command line, the status code is printed and the exit code tells success:
+
+```bash
+leanpage get https://example.com --mode status                  # prints 200
+leanpage get https://your.site/old-page --mode status --no-redirects   # prints 301
 ```
 
 ## Raw mode
@@ -82,11 +119,13 @@ with Session(proxy=proxy) as session:
         items = listing.json()                                     # same cookies, same proxy
 ```
 
-Limits: the whole body is held in memory; options that need a page (`wait_for`, `evaluate`,
-`screenshot`, `pdf`, `viewport`) raise `ValueError`; a request still occupies one tab while it
-is in flight, so `max_pages` bounds concurrency in raw mode too.
+Limits of raw and status mode: options that need a page (`wait_for`, `evaluate`, `screenshot`,
+`pdf`, `viewport`) raise `ValueError`; a request still occupies one tab while it is in flight,
+so `max_pages` bounds concurrency in these modes too. Raw mode holds the whole body in memory,
+and with `allow_redirects=False` it returns a redirect with an empty body, because Chromium
+keeps none.
 
-## Fast mode
+## Fast mode, the default
 
 Fast mode still runs the page's scripts, because scripts are what build the content. It drops
 the waiting and the downloads that content does not depend on:
@@ -100,24 +139,28 @@ the waiting and the downloads that content does not depend on:
 Content that a script inserts after loading is not there yet at `DOMContentLoaded`. Name it:
 
 ```python
-session.get(url, mode="fast", wait_for=".product")
+session.get(url, wait_for=".product")
 ```
 
 That is usually the fastest correct way to load a script-built page: return the moment the
 content exists, and not one request later.
 
 Trade-offs to know. Without stylesheets, a script that measures layout sees different numbers.
-A site that loads something it needs through a tag manager loses it. Every default can be
-overridden for a session or a request:
+A site that loads something it needs through a tag manager loses it. A page whose content
+appears only after `load` needs `wait_for`, or `mode="full"`. Every default can be overridden
+for a session or a request:
 
 ```python
-Session(mode="fast", block_resources=("Image", "Media", "Font"))    # keep stylesheets
-Session(mode="fast", block_urls=())                                 # block no URLs
-Session(mode="fast", block_urls=[*leanpage.TRACKERS, "*://ads.example.com/*"])
-session.get(url, mode="fast", wait_until="load")
+Session(mode="full")                                                # load everything, read at load
+Session(block_resources=("Image", "Media", "Font"))                 # fast, but keep stylesheets
+Session(block_urls=())                                              # fast, but block no URLs
+Session(block_urls=[*leanpage.TRACKERS, "*://ads.example.com/*"])
+session.get(url, wait_until="load")
 ```
 
 `block_urls` takes patterns with `*` and `?` wildcards and works in `full` mode as well.
+A request that takes a screenshot or a PDF waits for `load` and downloads images in fast mode
+too, because a picture of a page without them helps nobody.
 
 ## Fresh pages, cached resources
 
@@ -129,6 +172,15 @@ So an address the session has loaded before is requested again, with the header 
 sends when a page is refreshed (`Cache-Control: max-age=0`). A first visit is sent exactly as
 Chromium makes it. `fresh=False`, for a session or a request, leaves the page to the cache
 whenever the server allowed caching. A `Cache-Control` header of your own is never replaced.
+
+Service workers never answer in the server's place. A site's service worker would serve later
+visits from its own offline copy, without a status code or headers from the server; every
+navigation of a session bypasses them and goes to the network.
+
+An `http://` address is fetched over http, as an HTTP client would, unless the site demands
+https itself (HSTS, or an HTTPS record in its DNS). Chromium then upgrades the request before
+it is sent; that is not a redirect from the server, so it does not appear in `history` and
+is followed even with `allow_redirects=False`. `response.url` shows where the page came from.
 
 ## What makes a request cheap
 
@@ -151,8 +203,9 @@ whenever the server allowed caching. A `Cache-Control` header of your own is nev
 - **Chromium does not swap processes on navigation.** Its back-forward cache would start a new
   renderer for every page in a reused tab and keep the old page in memory. It is off.
 - **Only the document request is intercepted.** Status and headers come from that one request.
-  The stream of network events, which costs CPU on every resource of every page, is never
-  subscribed.
+- **Events nobody asked for are dropped unread.** Chromium reports every request of a page;
+  those events are recognised by their first bytes and discarded before they are parsed. On
+  github.com that is about 400 messages per page that are never parsed.
 - **Settings are sent as differences.** A reused tab is told only what changed since its
   last request.
 
@@ -175,13 +228,14 @@ session = Session(proxy=proxy)
 session.warm()              # await session.warm() for an AsyncSession
 ```
 
-Chromium stays up while any session is open.
+Chromium stays up while any session is open. Neither the start nor reading the browser's own
+User-Agent counts against a request's `timeout`.
 
 ## Throughput
 
-On the benchmark page with eight tabs, eight sessions loaded 100 to 240 raw pages per second
-and 30 to 55 fast pages per second, depending on the run and the platform. Three things bound
-it in practice:
+On the benchmark page with eight tabs, eight sessions loaded 100 to 240 raw or status pages
+per second and 30 to 55 fast pages per second, depending on the run and the platform. Three
+things bound it in practice:
 
 - `max_pages`, the number of tabs loading at once.
 - Chromium opens at most six connections per host for one session. Many requests to one host

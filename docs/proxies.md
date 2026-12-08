@@ -15,7 +15,9 @@ Session(proxies={"https": "http://user:password@host:8080"})   # requests / curl
 ```
 
 Every session keeps its proxy for all its requests, including the scripts, images and XHR
-the page loads, and its raw requests. A proxy failure never falls back to a direct connection.
+the page loads, and its raw and status requests. A proxy failure never falls back to a direct
+connection. Through a metered proxy, `mode="status"` is the cheapest check of an address: the
+body is never downloaded.
 
 Things to know:
 

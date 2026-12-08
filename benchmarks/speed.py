@@ -1,4 +1,4 @@
-"""How close to a plain HTTP request? The three modes against an HTTP client, same pages.
+"""How close to a plain HTTP request? The four modes against an HTTP client, same pages.
 
     python benchmarks/speed.py                       # a local page with realistic weight
     python benchmarks/speed.py https://example.com   # any URL you are allowed to load
@@ -83,6 +83,9 @@ async def main(url: str | None, rounds: int, marker: str | None) -> None:
         name, times = await plain_http(url, rounds)
         row(f"plain HTTP ({name})", times, "raw HTML, no scripts")
 
+        times, response = await measure(session, url, rounds, mode="status")
+        row('mode="status"', times, f"status {response.status_code} only, body not downloaded")
+
         times, response = await measure(session, url, rounds, mode="raw")
         row('mode="raw"', times, f"raw HTML through Chromium, {len(response.content)} bytes")
 
@@ -105,7 +108,7 @@ async def main(url: str | None, rounds: int, marker: str | None) -> None:
         count = 96
         peers = [AsyncSession() for _ in range(tabs)]
         try:
-            for mode in ("raw", "fast"):
+            for mode in ("status", "raw", "fast"):
                 await asyncio.gather(*(peer.get(url, mode=mode) for peer in peers))
                 started = time.perf_counter()
                 loads = (peers[index % tabs].get(url, mode=mode) for index in range(count))

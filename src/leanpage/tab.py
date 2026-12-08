@@ -27,6 +27,8 @@ LIFECYCLE = {
 }
 BLOCKABLE = frozenset({"Image", "Media", "Font", "Stylesheet", "Script", "Other"})
 _REDIRECTS = {301, 302, 303, 307, 308}
+# Modes that stop at the response: nothing is rendered, the tab keeps its empty page.
+EARLY = frozenset({"status", "raw"})
 _PROXY_FAILURES = ("ERR_PROXY", "ERR_TUNNEL", "ERR_SOCKS", "ERR_NO_SUPPORTED_PROXIES")
 # A response arrived, but there is no document to show: 204, a download, an empty error page.
 _BODYLESS = {"net::ERR_ABORTED", "net::ERR_HTTP_RESPONSE_CODE_FAILURE"}
@@ -85,7 +87,9 @@ class Plan:
     referer: str | None
     verify: bool
     timeout: float
-    mode: str  # "full", "fast" or "raw"
+    mode: str  # "full", "fast", "raw" or "status"
+    follow_redirects: bool
+    cookies: tuple  # Records for Storage.setCookies, set before navigating.
     wait_until: str
     wait_for: str | None
     blocked: frozenset
@@ -134,8 +138,12 @@ class Tab:
         self.loader: str | None = None  # The document to wait for: ours, or one that replaced it.
         self.reached: dict[str | None, set[str]] = {}
         self.status = 0
+        self.reason = ""
         self.response_headers: dict[str, str] = {}
         self.final_url: str | None = None
+        # Redirects followed on the way to the document: (url, status, reason, headers).
+        self.hops: list[tuple[str, int, str, dict[str, str]]] = []
+        self.stopped = False  # We ended the navigation ourselves, at the response we wanted.
         self.body: bytes | None = None
         self.first = True  # The request we were asked to send has not left yet.
         self.answered = False  # Its final, non-redirect response has arrived.
@@ -201,7 +209,7 @@ class Tab:
         auth = self.proxy is not None and self.proxy.username is not None
         if auth or self.headers or plan.method != "GET":
             patterns.append(document | {"requestStage": "Request"})
-        if plan.mode != "raw":  # A raw fetch never gets as far as subresources.
+        if plan.mode not in EARLY:  # A stopped request never gets as far as subresources.
             patterns += [
                 {"urlPattern": "*", "resourceType": kind, "requestStage": "Request"}
                 for kind in sorted(plan.blocked)
@@ -210,6 +218,18 @@ class Tab:
                 {"urlPattern": pattern, "requestStage": "Request"} for pattern in plan.block_urls
             ]
         return patterns
+
+    async def _without_service_workers(self) -> None:
+        """Every navigation goes to the network, never to a site's service worker.
+
+        A page served by a service worker bypasses the document interception: no status, no
+        headers, sometimes a navigation that never ends, and content that is the site's
+        offline copy rather than the server's answer. Chromium honours the bypass only
+        while the Network domain is enabled; its events are left unsubscribed, and nothing
+        is buffered for them.
+        """
+        await self._send("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
+        await self._send("Network.setBypassServiceWorker", {"bypass": True})
 
     async def prepare(self, plan: Plan, identity: dict | None) -> None:
         """Make this tab ready for `plan`, sending only what differs from its current state."""
@@ -238,6 +258,7 @@ class Tab:
             if name == "page":
                 calls.append(self._send("Page.enable"))
                 calls.append(self._send("Page.setLifecycleEventsEnabled", {"enabled": True}))
+                calls.append(self._without_service_workers())
             elif name == "fetch":
                 calls.append(self._send("Fetch.enable", value))
             elif name == "agent":
@@ -304,9 +325,31 @@ class Tab:
                         name = header["name"].lower()
                         value = header["value"]
                         headers[name] = f"{headers[name]}, {value}" if name in headers else value
-                    if not (status in _REDIRECTS and "location" in headers):
-                        if plan.mode == "raw":
-                            await self._take_body(event, status, headers)
+                    redirect = status in _REDIRECTS and "location" in headers
+                    reason = event.get("responseStatusText") or ""
+                    # Chromium's own redirect, such as http to https for a site that demands
+                    # https (HSTS). The server never saw a request: not a redirect of its own.
+                    internal = (
+                        redirect
+                        and reason == "Internal Redirect"
+                        and "non-authoritative-reason" in headers
+                    )
+                    if internal:
+                        pass
+                    elif redirect and plan.follow_redirects:
+                        self.hops.append((event["request"]["url"], status, reason, headers))
+                    elif redirect:
+                        # The redirect itself is the answer; its target is never asked for.
+                        # Chromium keeps no body for a redirect, so there is none to read.
+                        self.reason = reason
+                        await self._stop_at(event, status, headers, read_body=False)
+                        return
+                    else:
+                        self.reason = reason
+                        if plan.mode in EARLY:
+                            await self._stop_at(
+                                event, status, headers, read_body=plan.mode == "raw"
+                            )
                             return
                         self.status, self.response_headers = status, headers
                         self.final_url = event["request"]["url"]
@@ -330,6 +373,11 @@ class Tab:
         except Exception as exc:
             if not self.closed and self.plan is plan and not _vanished(exc):
                 self.abort(exc)
+                # Still paused, the request would hold the navigation until the timeout.
+                # Ending it now lets the error surface at once.
+                with contextlib.suppress(LeanpageError, TimeoutError):
+                    ended = params | {"errorReason": "Failed"}
+                    await self._send("Fetch.failRequest", ended, timeout=5)
 
     def _unwanted(self, kind: str | None, url: str) -> bool:
         plan = self.plan
@@ -338,12 +386,20 @@ class Tab:
         matcher = _url_matcher(plan.block_urls)
         return bool(matcher and matcher.fullmatch(url))
 
-    async def _take_body(self, event: dict, status: int, headers: dict) -> None:
-        """Raw mode: read what the server sent, then stop before anything is rendered."""
+    async def _stop_at(self, event: dict, status: int, headers: dict, *, read_body: bool) -> None:
+        """End the navigation at this response, before anything is rendered.
+
+        Raw mode reads the body first. Status mode does not: the response is cut off right
+        after its headers, so the body is not downloaded beyond what was already in flight.
+        """
         request = {"requestId": event["requestId"]}
-        reply = await self._send("Fetch.getResponseBody", request)
-        body = reply.get("body", "")
-        self.body = base64.b64decode(body) if reply.get("base64Encoded") else body.encode("utf-8")
+        self.stopped = True
+        self.body = b""
+        if read_body:
+            reply = await self._send("Fetch.getResponseBody", request)
+            body = reply.get("body", "")
+            encoded = reply.get("base64Encoded")
+            self.body = base64.b64decode(body) if encoded else body.encode("utf-8")
         self.status, self.response_headers = status, headers
         self.final_url = event["request"]["url"]
         self.answered = True
@@ -380,11 +436,18 @@ class Tab:
         params = {"url": plan.url}
         if plan.referer:
             params["referrer"] = plan.referer
-        self.dirty = plan.mode != "raw"  # A raw fetch is stopped before it replaces the page.
+        # A stopped request never replaces the page, so the tab needs no emptying afterwards.
+        self.dirty = plan.mode not in EARLY
         result = await self._send("Page.navigate", params)
         self._alive()
         error = result.get("errorText")
         if error:
+            if self.stopped:
+                # The error is our own stop. It reads ERR_ABORTED, unless Chromium had more
+                # planned for this navigation; then the tab is emptied afterwards to end that.
+                self.dirty = self.dirty or error != "net::ERR_ABORTED"
+                self.bodyless = self.committed = True
+                return
             if self.answered and error in _BODYLESS:
                 self.bodyless = self.committed = True
                 return
@@ -497,6 +560,17 @@ class Tab:
             reply = await self._send("Page.navigate", {"url": "about:blank"}, timeout=3)
             if reply.get("errorText"):
                 raise NavigationError(reply["errorText"])
+            # Chromium confirms the navigation before the empty page has loaded. A navigation
+            # started in that gap can stall for good after a page with a heavy teardown, as
+            # github.com has; so the tab counts as empty only once that page has loaded.
+            loader = reply.get("loaderId")
+            if loader:
+                async with asyncio.timeout(2):
+                    while "load" not in self.reached.get(loader, ()):
+                        self.changed.clear()
+                        if "load" in self.reached.get(loader, ()):
+                            break
+                        await self.changed.wait()
             self.dirty = False
 
     async def close(self) -> None:

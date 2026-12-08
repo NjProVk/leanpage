@@ -17,7 +17,7 @@ Chromium needs. A browser unpacked from an archive usually fails with a missing 
 
 ```json
 {
-  "leanpage": "0.1.0",
+  "leanpage": "0.2.0",
   "python": "3.12.3",
   "platform": "Linux-5.15.167.4-microsoft-standard-WSL2-x86_64-with-glibc2.39",
   "max_pages": 8,
@@ -86,8 +86,8 @@ its size, and closing the session drops it.
 
 What already keeps the footprint down, without configuration:
 
-- images, media and fonts are not downloaded; in fast mode stylesheets and trackers neither,
-  and raw mode renders nothing at all,
+- images, media and fonts are not downloaded; in fast mode, the default, stylesheets and
+  trackers neither; raw and status mode render nothing at all,
 - one renderer per tab instead of one per embedded site,
 - no start-up tab, no built-in extensions, no background services,
 - a tab's renderer exits at the latest `tab_ttl` seconds after its session's last request.

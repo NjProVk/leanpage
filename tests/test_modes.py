@@ -1,4 +1,4 @@
-"""The three modes: full page, fast page, and raw bytes without any rendering."""
+"""The four modes: fast and full pages, raw bytes, and the status code alone."""
 
 import asyncio
 import time
@@ -10,7 +10,7 @@ import leanpage
 from helpers import Served, run, settle
 from leanpage import TRACKERS, AsyncSession, RequestTimeout, Session
 from leanpage.response import decode
-from leanpage.tab import _url_matcher
+from leanpage.tab import Tab, _url_matcher
 from servers import PIXEL, AuthProxy
 
 
@@ -82,6 +82,90 @@ def test_raw_returns_what_the_server_sent():
         AsyncSession(mode="turbo")
 
 
+def test_fast_is_the_default_mode():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            response = await session.get(origin.url("/"))
+            assert response.mode == "fast" and 'data-app="loaded"' in response.text
+
+    run(scenario)
+    with Served() as origin:  # The blocking API, outside any event loop.
+        assert leanpage.get(origin.url("/")).mode == "fast"
+        assert leanpage.get(origin.url("/status/200"), mode="raw").mode == "raw"
+
+
+def test_status_mode_stops_at_the_headers():
+    async def scenario(origin):
+        async with AsyncSession(mode="status", headers={"X-Session": "one"}) as session:
+            page = await session.get(origin.url("/"))
+            assert page.status_code == 200 and page.mode == "status" and page.complete
+            assert page.text == "" and page.content == b""
+            assert page.headers["x-origin"] == "yes"
+            assert asked(origin) == ["/"], "nothing but the document was requested"
+            assert origin.last["/"]["x-session"] == "one"
+
+            assert (await session.get(origin.url("/status/404"))).status_code == 404
+            assert (await session.get(origin.url("/status/503"))).status_code == 503
+            moved = await session.get(origin.url("/redirect"))
+            assert moved.status_code == 200 and moved.url == origin.url("/")
+            posted = await session.post(origin.url("/headers"), data={"a": "b"})
+            assert posted.status_code == 200 and posted.content == b""
+
+            # The body is never waited for: a server that never finishes sending is no obstacle.
+            started = time.perf_counter()
+            endless = await session.get(origin.url("/endless"), timeout=3)
+            assert endless.status_code == 200 and endless.headers["x-endless"] == "yes"
+            assert time.perf_counter() - started < 2.5
+            with pytest.raises(RequestTimeout):  # Raw mode has to wait for that body.
+                await session.get(origin.url("/endless"), mode="raw", timeout=1.5)
+
+            with pytest.raises(ValueError, match="status mode"):
+                await session.get(origin.url("/"), wait_for="p")
+            with pytest.raises(RequestTimeout):
+                await session.get(origin.url("/hang"), timeout=1)
+            # The tab is still good for a rendered page afterwards.
+            rendered = await session.get(origin.url("/"), mode="full", wait_for="#js")
+            assert 'id="js"' in rendered.text
+
+    run(scenario)
+
+
+def test_a_redirect_can_be_returned_instead_of_followed():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            for mode in ("status", "raw", "fast", "full"):
+                origin.hits.clear()
+                moved = await session.get(origin.url("/redirect"), mode=mode, allow_redirects=False)
+                assert moved.status_code == 302, mode
+                assert moved.headers["location"] == "/", mode
+                assert moved.url == origin.url("/redirect") and moved.text == "", mode
+                assert "/" not in asked(origin), f"{mode}: the target must not be requested"
+            followed = await session.get(origin.url("/redirect"), allow_redirects=True)
+            assert followed.status_code == 200 and followed.url == origin.url("/")
+
+    run(scenario)
+
+
+def test_a_failing_handler_ends_the_request_at_once(monkeypatch):
+    """An error while a request is paused must surface now, not when the timeout runs out."""
+
+    async def broken(*_args, **_kwargs):
+        raise RuntimeError("handler failed")
+
+    async def scenario(origin):
+        async with AsyncSession(timeout=20) as session:
+            await session.get(origin.url("/status/200"))
+            monkeypatch.setattr(Tab, "_stop_at", broken)
+            started = time.perf_counter()
+            with pytest.raises(RuntimeError, match="handler failed"):
+                await session.get(origin.url("/"), mode="raw")
+            assert time.perf_counter() - started < 5, "the request waited for its timeout"
+            monkeypatch.undo()
+            assert (await session.get(origin.url("/"), mode="raw")).status_code == 200
+
+    run(scenario)
+
+
 def test_raw_and_rendered_requests_share_cookies_and_proxy():
     async def scenario(origin):
         proxy = await AuthProxy({"anna": "pw"}).start()
@@ -118,7 +202,7 @@ def test_decoding_raw_bodies():
 def test_fast_mode_reads_early_and_skips_what_content_does_not_need():
     async def scenario(origin):
         async with AsyncSession(timeout=20) as session:
-            full = await session.get(origin.url("/styled"), wait_until="networkidle")
+            full = await session.get(origin.url("/styled"), mode="full", wait_until="networkidle")
             assert 'id="scripted"' in full.text and 'data-tracked="yes"' in full.text
             assert "/style.css" in origin.paths() and "/tracker.js" in origin.paths()
 
@@ -239,6 +323,22 @@ def test_a_tab_is_reused_and_carries_nothing_over():
             # Dialogs are answered instead of freezing the tab.
             talkative = await session.get(origin.url("/alert"), timeout=10)
             assert talkative.complete and "after the dialogs" in talkative.text
+
+    run(scenario)
+
+
+def test_service_workers_never_answer_for_the_server():
+    """A site's service worker would serve later visits itself: no status, its own content."""
+
+    async def scenario(origin):
+        async with AsyncSession(mode="full", timeout=10) as session:
+            first = await session.get(origin.url("/sw-page"), wait_for="title")
+            assert "worker ready" in first.text, "the worker must be installed for this test"
+            for mode in ("full", "fast", "raw", "status"):
+                again = await session.get(origin.url("/sw-page"), mode=mode)
+                assert again.status_code == 200, mode
+                assert "from-worker" not in again.text, f"{mode}: the worker answered"
+            assert origin.paths().count("/sw-page") == 5, "every visit reached the server"
 
     run(scenario)
 

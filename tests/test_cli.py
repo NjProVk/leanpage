@@ -75,6 +75,17 @@ def test_get_prints_html_and_saves_captures(tmp_path):
         refused = cli("get", origin.url("/"), "--mode", "raw", "--eval", "1")
         assert refused.returncode == 2 and "raw mode" in refused.stderr
 
+        status = cli("get", origin.url("/"), "--mode", "status")
+        assert status.returncode == 0 and status.stdout.strip() == "200"
+        missing = cli("get", origin.url("/status/404"), "--mode", "status")
+        assert missing.returncode == 1 and missing.stdout.strip() == "404"
+        moved = cli("get", origin.url("/redirect"), "--mode", "status", "--no-redirects")
+        assert moved.returncode == 0 and moved.stdout.strip() == "302"
+        baked = cli("get", origin.url("/headers"), "--mode", "raw", "-b", "a=1", "--cookie", "b=2")
+        assert sorted(json.loads(baked.stdout)["headers"]["cookie"].split("; ")) == ["a=1", "b=2"]
+        retried = cli("get", origin.url("/flaky/cli/1"), "--mode", "status", "--retries", "1")
+        assert retried.returncode == 0 and retried.stdout.strip() == "200"
+
         # The proxy comes from the environment, and its password never reaches the output.
         done = cli("get", origin.url("/headers"), LEANPAGE_PROXY=proxy.url("anna"))
         assert json.loads(done.stdout)["headers"]["x-proxy-user"] == "anna"
@@ -93,7 +104,7 @@ def test_exit_codes_tell_what_happened():
         assert "status 404" in missing.stdout, "the page is still printed"
 
         # Long enough for a fresh process to open its first tab, even on a slow CI machine.
-        partial = cli("get", origin.url("/never-loads"), "--timeout", "4")
+        partial = cli("get", origin.url("/never-loads"), "--mode", "full", "--timeout", "4")
         assert partial.returncode == 1 and "still loading" in partial.stderr
 
         silent = cli("get", origin.url("/hang"), "--timeout", "1")

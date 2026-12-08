@@ -57,9 +57,9 @@ session.get(url, screenshot=True, block_resources=("Media",))
 
 You still get `status_code`, `headers` and `text` with every picture.
 
-Pictures need a rendered page: in raw mode these options raise `ValueError`. In fast mode a
-request with `screenshot` or `pdf` waits for the `load` event like full mode does, so that the
-images it now downloads are in the picture.
+Pictures need a rendered page: in raw and status mode these options raise `ValueError`. In
+fast mode, the default, a request with `screenshot` or `pdf` waits for the `load` event like
+full mode does, so that the images it now downloads are in the picture.
 
 ## CSS selectors on the result
 

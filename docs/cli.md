@@ -27,7 +27,8 @@ sent it.
 leanpage get https://example.com
 leanpage get https://example.com -o page.html
 leanpage get https://example.com --mode raw
-leanpage get https://example.com --mode fast --wait-for ".price"
+leanpage get https://example.com --mode status
+leanpage get https://example.com --mode full --wait-for ".price"
 leanpage get https://example.com --wait-for ".price" --timeout 20
 leanpage get https://example.com --screenshot page.png --full-page --viewport 1280x800
 leanpage get https://example.com --pdf page.pdf
@@ -40,14 +41,16 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | Option | Meaning |
 | --- | --- |
 | `-o`, `--output FILE` | Write the HTML to a file instead of stdout. |
-| `--mode` | `full` (default), `fast` or `raw`. See [speed.md](speed.md). |
-| `--wait-until` | `commit`, `domcontentloaded`, `load` or `networkidle`. Default: `load`, in fast mode `domcontentloaded`. |
+| `--mode` | `fast` (default), `full`, `raw` or `status`. With `status`, the status code is printed instead of HTML. See [speed.md](speed.md). |
+| `--wait-until` | `commit`, `domcontentloaded`, `load` or `networkidle`. Default: `domcontentloaded` in fast mode, `load` in full mode. |
+| `--no-redirects` | Return a redirect as it is instead of following it. |
 | `--wait-for CSS` | Wait until this selector appears. |
 | `--timeout SECONDS` | Per attempt. Default 30. |
-| `--retry N` | Extra attempts on failure. Default 0. |
+| `--retry N`, `--retries N` | Extra attempts on failure. Default 0. |
 | `--proxy PROXY` | One proxy. Default: `$LEANPAGE_PROXY`. |
 | `--proxy-file FILE` | A file with one proxy per line, rotated. |
 | `-H`, `--header "Name: value"` | A request header. Repeatable. |
+| `-b`, `--cookie name=value` | A cookie for this address. Repeatable. |
 | `--insecure` | Accept invalid TLS certificates. |
 | `--all-resources` | Block no resource type: also load images, media and fonts, and in fast mode stylesheets. |
 | `--viewport WxH` | Page size in CSS pixels. |
@@ -57,7 +60,7 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | `--selector CSS` | Print the text of matching elements as JSON. Needs the `parse` extra. |
 
 `--eval`, `--screenshot`, `--pdf`, `--viewport` and `--wait-for` need a rendered page: with
-`--mode raw` they end with exit code 2 before anything is loaded.
+`--mode raw` or `--mode status` they end with exit code 2 before anything is loaded.
 
 A line on stderr reports what happened:
 

@@ -63,9 +63,10 @@ there because the test process itself would inherit their orphans.
 - **Nothing left behind** is a feature with tests, not a hope. A change that starts a process,
   opens a tab or creates a file needs the test that shows it is gone afterwards, including
   when the request is cancelled.
-- **The network stream stays unsubscribed.** Sessions get status and headers from the one
-  document request they intercept. Subscribing to all network events would cost CPU on every
-  page for every user.
+- **The network stream stays unread.** Sessions get status and headers from the one document
+  request they intercept. The Network domain is on only so that service workers can be
+  bypassed; its events, like every event nobody listens for, are dropped in `cdp.py` before
+  they are parsed. Reading them would cost CPU on every page for every user.
 - **A reused tab starts empty.** Whatever a request sets on its tab (viewport, User-Agent,
   certificate handling, blocked URLs) is sent as a difference and undone for the next one.
   `tests/test_modes.py` checks that nothing carries over; extend it with every new setting.

@@ -24,7 +24,7 @@ def test_blocking_session_basics():
             assert [cookie["name"] for cookie in session.get_cookies()] == ["sid"]
             with pytest.raises(RequestTimeout):
                 session.get(origin.url("/hang"), timeout=1)
-            partial = session.get(origin.url("/never-loads"), timeout=1.5)
+            partial = session.get(origin.url("/never-loads"), mode="full", timeout=1.5)
             assert not partial.complete and 'id="early"' in partial.text
             assert worker_threads() == ["leanpage-sessions"]
         session.close()  # A second close is harmless.

@@ -1,4 +1,4 @@
-"""One URL in the three modes: how long each takes and what comes back.
+"""One URL in the four modes: how long each takes and what comes back.
 
 python examples/modes.py https://example.com
 python examples/modes.py https://shop.example/item --wait-for ".price"
@@ -34,10 +34,11 @@ def main() -> None:
         session.warm()
         session.get(options.url, mode="raw")  # Connections are open after this.
         rendered = {"wait_for": options.wait_for} if options.wait_for else {}
-        for mode, extra in (("raw", {}), ("fast", rendered), ("full", rendered)):
+        modes = (("status", {}), ("raw", {}), ("fast", rendered), ("full", rendered))
+        for mode, extra in modes:
             took, response = timed(session, options.url, options.rounds, mode=mode, **extra)
             print(
-                f"{mode:4s}  {took:7.1f} ms   HTTP {response.status_code}   "
+                f"{mode:6s}  {took:7.1f} ms   HTTP {response.status_code}   "
                 f"{len(response.content):8d} bytes   complete: {response.complete}"
             )
 

@@ -21,8 +21,8 @@ applies to both; examples use whichever is shorter.
   3 by default, for the same session's next request, which then needs no new renderer process.
   A renderer exists only while a page loads or a tab waits.
 - **At most `max_pages` tabs exist at once** across all sessions. More requests wait their turn.
-- **Three modes** decide how much of a browser a request uses: `full` (default), `fast` and
-  `raw`. See [speed.md](speed.md).
+- **Four modes** decide how much of a browser a request uses: `fast` (default), `full`, `raw`
+  and `status`. See [speed.md](speed.md).
 
 To keep Chromium running between batches of work, keep any session open. A session that never
 makes a request costs nothing:
@@ -44,14 +44,17 @@ Session(
     headers=None,
     timeout=30.0,
     verify=True,
-    mode="full",
+    mode="fast",
     wait_until=None,
     block_resources=None,
     block_urls=None,
     fresh=True,
+    cookies=None,
+    allow_redirects=True,
     retry=0,
     rate_limit=None,
     viewport=None,
+    base_url=None,
 )
 ```
 
@@ -61,14 +64,17 @@ Session(
 | `headers` | Sent with the page request and its redirects. Not sent with scripts, images or XHR the page loads. |
 | `timeout` | Seconds for one attempt. Time spent waiting for a free tab is not counted. |
 | `verify` | `False` accepts invalid TLS certificates. |
-| `mode` | `"full"`, `"fast"` or `"raw"`: how much of a browser each request uses. See [speed.md](speed.md). |
-| `wait_until` | When the page counts as loaded. Default: `"load"`, in fast mode `"domcontentloaded"`. See [Waiting](#waiting). |
-| `block_resources` | Resource types that are never downloaded: any of `Image`, `Media`, `Font`, `Stylesheet`, `Script`, `Other`. Default: images, media and fonts; in fast mode also stylesheets. `()` loads everything. |
+| `mode` | `"fast"` (default), `"full"`, `"raw"` or `"status"`: how much of a browser each request uses. See [speed.md](speed.md). |
+| `wait_until` | When the page counts as loaded. Default: `"domcontentloaded"` in fast mode, `"load"` in full mode. See [Waiting](#waiting). |
+| `block_resources` | Resource types that are never downloaded: any of `Image`, `Media`, `Font`, `Stylesheet`, `Script`, `Other`. Default in fast mode: images, media, fonts and stylesheets; in full mode: images, media and fonts. `()` loads everything. |
 | `block_urls` | URL patterns with `*` and `?` wildcards that are never requested, such as `"*://ads.example.com/*"`. Default: none; in fast mode `leanpage.TRACKERS`. |
 | `fresh` | `True`: an address the session has loaded before is asked for again instead of being answered from the browser's cache. See [speed.md](speed.md#fresh-pages-cached-resources). |
-| `retry` | A number of extra attempts or a `Retry`. See [reliability.md](reliability.md). |
+| `cookies` | Cookies the session starts with. `{"name": "value"}` is set for every site the session visits, before its first request there. A list of cookie records with a `domain` (or `url`), such as another session's `get_cookies()`, is set as it is. |
+| `allow_redirects` | `False`: redirects are returned as they are instead of being followed. Default `True`. Also accepted as `follow_redirects`. |
+| `retry` | A number of extra attempts or a `Retry`. Default: none. Also accepted as `retries`. See [reliability.md](reliability.md). |
 | `rate_limit` | Page loads per second and host, or a shared `RateLimit`. See [reliability.md](reliability.md). |
 | `viewport` | `(width, height)` of the page in CSS pixels. Default: what a 1366 by 768 window on a 1920 by 1080 screen leaves for the page, a little less than the window. |
+| `base_url` | Prefix for addresses without a scheme. With `base_url="https://api.example.com/v1"`, `get("items")` and `get("/items")` load `https://api.example.com/v1/items`. |
 | `impersonate` | Accepted and ignored, so that `curl_cffi` code runs unchanged. This is a real Chromium. |
 
 ## Requests
@@ -86,12 +92,14 @@ response = session.request("GET", url, ...)
 | `data` | `post` only. A mapping is sent as a form; `str` and `bytes` are sent as they are. |
 | `json` | `post` only. Sent as JSON with the matching `Content-Type`. |
 | `wait_for` | A CSS selector that must appear after `wait_until` was reached. |
-| `mode`, `timeout`, `wait_until`, `verify`, `block_resources`, `block_urls`, `fresh`, `viewport`, `retry` | Override the session's setting for this request. |
+| `cookies` | `{"name": "value"}` set for this address before it is loaded. They stay in the session afterwards, as a browser keeps them. |
+| `allow_redirects` | `False`: a redirect is returned as it is (status 3xx, `location` header) and its target is never requested. Also accepted as `follow_redirects`. |
+| `mode`, `timeout`, `wait_until`, `verify`, `block_resources`, `block_urls`, `fresh`, `viewport`, `retry` (or `retries`) | Override the session's setting for this request. |
 | `evaluate`, `screenshot`, `pdf` | See [capture.md](capture.md). |
 
 A `post` is a real browser navigation with that method and body. The URL must be `http` or `https`.
-`wait_for`, `evaluate`, `screenshot`, `pdf` and `viewport` need a rendered page; in raw mode
-they raise `ValueError` before anything is sent.
+`wait_for`, `evaluate`, `screenshot`, `pdf` and `viewport` need a rendered page; in raw and
+status mode they raise `ValueError` before anything is sent.
 
 Three header names are special. `User-Agent` changes what the page sees in `navigator.userAgent`
 too. `Accept-Language` is applied to the whole page, not only to its first request, when the
@@ -107,13 +115,13 @@ replaced by `Chrome`, and matching Client Hints.
 | --- | --- |
 | `"commit"` | the document has started to arrive |
 | `"domcontentloaded"` | the HTML is parsed and synchronous scripts ran (default in fast mode) |
-| `"load"` | the `load` event fired (default) |
+| `"load"` | the `load` event fired (default in full mode, and for screenshots and PDFs) |
 | `"networkidle"` | no network request for half a second |
 
 For content a script inserts later, name it: `wait_for=".price"`. That is faster and more
 reliable than `networkidle`, which waits a fixed half second and never ends on pages that poll.
 
-Raw mode waits for nothing but the response body.
+Raw mode waits for nothing but the response body, status mode for nothing but the headers.
 
 ## Timeouts
 
@@ -134,19 +142,24 @@ if not response.complete:
 
 | Attribute | |
 | --- | --- |
-| `status_code` | HTTP status of the final document. If the page reloads itself, of the last one. |
+| `status_code` | HTTP status of the final document. If the page reloads itself, of the last one. Also `status`. |
+| `reason` | Its reason phrase: the one the server sent, or the standard one (`"OK"`, `"Not Found"`) where the protocol carries none, as HTTP/2 does. Also `reason_phrase`. |
 | `headers` | Response headers of that document, names in lower case. Repeated headers are joined with `, `. |
-| `text` | Full and fast mode: the document after its scripts ran, starting with its doctype; JSON and plain text are returned as they were sent, without the `<pre>` wrapper the browser adds. Raw mode: the body the server sent, decoded. |
-| `content` | Raw mode: the exact bytes the server sent. Otherwise `text` as UTF-8 bytes. |
+| `text` | Fast and full mode: the document after its scripts ran, starting with its doctype; JSON and plain text are returned as they were sent, without the `<pre>` wrapper the browser adds. Raw mode: the body the server sent, decoded. Status mode: empty. |
+| `content` | Raw mode: the exact bytes the server sent. Status mode: empty. Otherwise `text` as UTF-8 bytes. |
 | `url` | The final address, after redirects. |
-| `mode` | `"full"`, `"fast"` or `"raw"`: how this response was obtained. |
+| `mode` | `"fast"`, `"full"`, `"raw"` or `"status"`: how this response was obtained. |
 | `ok` | `True` for a status from 200 to 399. |
 | `complete` | `False` if the page was still loading at the timeout. |
 | `elapsed` | Seconds this attempt took. |
 | `attempts` | How many attempts were made. |
 | `proxy` | `user@host:port` of the proxy that served it, or `None`. Never the password. |
 | `result`, `screenshot`, `pdf` | See [capture.md](capture.md). |
-| `json()` | `text` parsed as JSON. |
+| `history` | The redirects that led here, oldest first. Each is a `Response` with `status_code`, `url` and `headers` (`location` among them) and no body. Empty when nothing was redirected. |
+| `encoding` | The encoding of `content`: UTF-8 for rendered pages; the server's, for raw ones. |
+| `content_type` | The media type without parameters, in lower case: `"text/html"`. |
+| `is_success`, `is_redirect`, `is_error` | Status 2xx; a 3xx with a `location`; 4xx or 5xx. |
+| `json(**options)` | `text` parsed as JSON; options go to `json.loads`. |
 | `raise_for_status()` | Raises `HTTPError` for a status of 400 or more; returns the response otherwise. |
 | `css(selector)`, `css_first(selector)` | Elements of the returned HTML. Needs `leanpage[parse]`. |
 
@@ -165,6 +178,27 @@ cookies = session.get_cookies()     # [{"name": ..., "value": ..., "domain": ...
 
 `get_cookies()` returns them as Chromium reports them, which is enough to continue with a
 plain HTTP client. With a proxy pool every proxy has its own cookie jar; see [proxies.md](proxies.md).
+
+## Coming from another HTTP client
+
+Code written for requests, httpx, aiohttp or curl_cffi mostly runs as it is. The same thing can
+be asked under either name; giving both with different values is a `TypeError`.
+
+| You wrote | It works as |
+| --- | --- |
+| `response.status` (aiohttp) | `response.status_code` |
+| `response.reason_phrase` (httpx) | `response.reason` |
+| `response.history`, `.is_redirect`, `.ok`, `.raise_for_status()` (requests) | the same |
+| `allow_redirects=False` (requests, curl_cffi) | the same, per session or request |
+| `follow_redirects=False` (httpx) | `allow_redirects=False` |
+| `retries=3` | `retry=3` |
+| `cookies={...}`, `base_url=...` (httpx, curl_cffi) | the same |
+| `proxies={"https": ...}` (requests) | `proxy=...` |
+| `timeout=(5, 30)` (requests) | one budget of 35 seconds |
+| `impersonate="chrome"` (curl_cffi) | accepted and ignored: this is a real Chrome |
+
+Not provided: streaming bodies, `auth=`, `elapsed` as a `timedelta` (it is a number of seconds),
+and aiohttp's `await response.text()`: `text` is a plain attribute.
 
 ## Errors
 

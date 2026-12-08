@@ -83,6 +83,19 @@ class Origin:
                 if path.startswith("/hang"):
                     await self._hang.wait()
                     return
+                if path == "/internal":  # Dressed as Chromium's own HSTS redirect.
+                    writer.write(
+                        b"HTTP/1.1 307 Internal Redirect\r\nLocation: /\r\n"
+                        b"Non-Authoritative-Reason: HSTS\r\nContent-Length: 0\r\n\r\n"
+                    )
+                    await writer.drain()
+                    continue
+                if path == "/endless":  # Headers at once; the promised body never finishes.
+                    head = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Endless: yes\r\n"
+                    writer.write(head + b"Content-Length: 1000000\r\n\r\n<html><body>")
+                    await writer.drain()
+                    await self._hang.wait()
+                    return
                 if path.startswith("/delay/"):  # /delay/<milliseconds>/<what>: a slow resource.
                     _, _, wait, path = path.split("/", 3)
                     await asyncio.sleep(int(wait) / 1000)
@@ -123,6 +136,22 @@ document.body.insertAdjacentHTML('beforeend', '<ul id="data">'
             self.counts["cached"] = self.counts.get("cached", 0) + 1
             page = f"<html><body>visit {self.counts['cached']}</body></html>".encode()
             return _response(200, page, [html, ("Cache-Control", "max-age=3600")])
+        if path == "/coop":  # Leaving it makes Chromium change the tab's renderer process.
+            page = b"<!doctype html><html><body><p id='isolated'>isolated</p></body></html>"
+            return _response(200, page, [html, ("Cross-Origin-Opener-Policy", "same-origin")])
+        if path == "/sw-page":  # Registers a service worker that answers this site's requests.
+            page = b"""<!doctype html><html><body><p id="visit">page</p><script>
+navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready)
+  .then(() => document.title = 'worker ready');</script></body></html>"""
+            return _response(200, page, [html])
+        if path == "/sw.js":
+            script = b"""self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', event => event.respondWith(
+  fetch(event.request).then(reply => new Response(
+    '<html><body><p id="from-worker">from the worker</p></body></html>',
+    {headers: {'Content-Type': 'text/html'}}))));"""
+            return _response(200, script, [("Content-Type", "application/javascript")])
         if path == "/data.json":
             items = b'{"items": ["first", "second", "third"]}'
             return _response(200, items, [("Content-Type", "application/json")])
@@ -181,6 +210,12 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
         if path.startswith("/status/"):
             code = int(path.rsplit("/", 1)[1])
             return _response(code, f"<html><body>status {code}</body></html>".encode(), [html])
+        if path.startswith("/chain/"):  # /chain/<n>: n redirects of different kinds, then a page.
+            left = int(path.rsplit("/", 1)[1])
+            if left == 0:
+                return _response(200, b"<html><body>end of the chain</body></html>", [html])
+            code = (301, 302, 307)[left % 3]
+            return _response(code, b"", [("Location", f"/chain/{left - 1}")])
         if path == "/redirect":
             return _response(302, b"", [("Location", "/")])
         if path == "/cookie":

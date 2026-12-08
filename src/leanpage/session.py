@@ -21,6 +21,7 @@ import logging
 import threading
 import time
 from collections import Counter, OrderedDict
+from collections.abc import Mapping
 from urllib.parse import urldefrag, urlencode, urlsplit
 
 from .blocking import FAST_RESOURCES, TRACKERS
@@ -36,11 +37,11 @@ from .proxy import Proxy
 from .proxypool import ProxyPool
 from .response import Response, decode
 from .retry import RateLimit, Retry, is_transient
-from .tab import BLOCKABLE, LIFECYCLE, Plan, Tab, fold
+from .tab import BLOCKABLE, EARLY, LIFECYCLE, Plan, Tab, fold
 
 log = logging.getLogger("leanpage")
 
-MODES = ("full", "fast", "raw")
+MODES = ("fast", "full", "raw", "status")
 _FULL_RESOURCES = frozenset({"Image", "Media", "Font"})
 # Contexts kept per session when it rotates through a large proxy pool. Each holds the
 # cookies of one proxy; beyond this the least recently used idle one is dropped.
@@ -64,12 +65,69 @@ _SESSION_OPTIONS = frozenset(
         "block_urls",
         "fresh",
         "retry",
+        "retries",
+        "base_url",
         "rate_limit",
         "viewport",
         "impersonate",
     }
 )
 _RENDER_ONLY = ("wait_for", "evaluate", "screenshot", "pdf", "viewport")
+# What Storage.setCookies accepts of a cookie record, such as one from `get_cookies()`.
+_COOKIE_FIELDS = frozenset(
+    {
+        "name",
+        "value",
+        "url",
+        "domain",
+        "path",
+        "secure",
+        "httpOnly",
+        "sameSite",
+        "expires",
+        "priority",
+        "sourceScheme",
+        "sourcePort",
+        "partitionKey",
+    }
+)
+
+
+def _one_of(name: str, value, alias_name: str, alias):
+    """An option given under its own name or under another client's name, not as both."""
+    if value is not None and alias is not None and value != alias:
+        raise TypeError(f"{name} and {alias_name} are the same option; give only one")
+    return value if value is not None else alias
+
+
+def _cookies(cookies) -> tuple[tuple[tuple[str, str], ...], tuple[dict, ...]]:
+    """Split `cookies` into plain name/value pairs and complete cookie records."""
+    if cookies is None:
+        return (), ()
+    if isinstance(cookies, Mapping):
+        return tuple((str(name), str(value)) for name, value in cookies.items()), ()
+    records = []
+    for cookie in cookies:
+        if not isinstance(cookie, Mapping) or "name" not in cookie or "value" not in cookie:
+            raise TypeError(
+                "cookies must be a mapping of names to values, or a list of cookie records "
+                "with name, value, and domain or url"
+            )
+        if not (cookie.get("domain") or cookie.get("url")):
+            raise ValueError(f"The cookie {cookie['name']!r} needs a domain or a url")
+        record = {key: value for key, value in cookie.items() if key in _COOKIE_FIELDS}
+        if record.get("expires", 0) <= 0:
+            record.pop("expires", None)  # A session cookie.
+        records.append(record)
+    return (), tuple(records)
+
+
+def _site(url: str) -> str:
+    """scheme://host[:port]/ of an address: where a plain name/value cookie is set."""
+    parts = urlsplit(url)
+    host = f"[{parts.hostname}]" if ":" in (parts.hostname or "") else parts.hostname
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{host}{port}/"
 
 
 def _seconds(timeout) -> float:
@@ -148,14 +206,17 @@ class AsyncSession:
     timeout          seconds for one attempt. Waiting for a free tab is not counted.
     verify           False accepts invalid TLS certificates.
     mode             how much of a browser each request uses:
-                     "full"  the page is loaded and its scripts run; read at `load`. Default.
-                     "fast"  the same, but read as soon as the HTML is parsed and its scripts
-                             ran, and without stylesheets, images, fonts, media and trackers.
-                     "raw"   nothing is rendered: the bytes the server sent, fetched by the
-                             browser's network stack with this session's cookies and proxy.
+                     "fast"    the page's scripts run; it is read as soon as the HTML is parsed
+                               and those scripts ran, without stylesheets, images, fonts, media
+                               and trackers. Default.
+                     "full"    the page is loaded completely; read at `load`.
+                     "raw"     nothing is rendered: the bytes the server sent, fetched by the
+                               browser's network stack with this session's cookies and proxy.
+                     "status"  stops as soon as the status and headers arrived; the body is
+                               never downloaded. For checking addresses.
     wait_until       "load", "domcontentloaded", "networkidle" or "commit".
-                     Default: "load"; in fast mode "domcontentloaded", except for a request
-                     that takes a screenshot or a PDF.
+                     Default: "domcontentloaded" in fast mode, except for a request that takes
+                     a screenshot or a PDF; "load" in full mode.
     block_resources  resource types that are never downloaded. Default: images, media and
                      fonts; in fast mode also stylesheets.
     block_urls       URL patterns (`*` and `?` wildcards) that are never requested.
@@ -164,9 +225,17 @@ class AsyncSession:
                      again, like a page being refreshed, instead of being answered from the
                      browser's cache. Scripts and stylesheets still come from the cache.
                      False leaves it to the cache whenever the server allowed caching.
+    cookies          sent from the first request on: {"name": "value"} for every site the
+                     session visits, or cookie records with a domain, such as the list
+                     another session's `get_cookies()` returned.
+    allow_redirects  False: a redirect is returned as it is instead of being followed.
+                     Default True. Also accepted as `follow_redirects` (httpx).
     retry            a number of extra attempts, or a `Retry` with your own rules.
+                     Default: none. Also accepted as `retries`.
     rate_limit       page loads per second and host, or a `RateLimit` shared by sessions.
     viewport         (width, height) of the page in CSS pixels.
+    base_url         prefix for addresses without a scheme: base_url="https://api.example.com/v1"
+                     makes get("items") load https://api.example.com/v1/items.
     impersonate      accepted for curl_cffi compatibility and ignored: this is a real Chromium.
     """
 
@@ -178,15 +247,20 @@ class AsyncSession:
         headers=None,
         timeout=30.0,
         verify: bool = True,
-        mode: str = "full",
+        mode: str = "fast",
         wait_until: str | None = None,
         block_resources=None,
         block_urls=None,
         fresh: bool = True,
-        retry=0,
+        cookies=None,
+        allow_redirects: bool | None = None,
+        retry=None,
         rate_limit=None,
         viewport=None,
+        base_url: str | None = None,
         impersonate=None,
+        follow_redirects: bool | None = None,
+        retries=None,
     ):
         self._mode = _mode(mode)
         self._wait_until = _wait_until(wait_until)
@@ -198,7 +272,14 @@ class AsyncSession:
         self._headers = fold(headers)
         self._timeout = _seconds(timeout)
         self._verify = verify
-        self._retry = Retry.of(retry)
+        self._retry = Retry.of(_one_of("retry", retry, "retries", retries))
+        follow = _one_of("allow_redirects", allow_redirects, "follow_redirects", follow_redirects)
+        self._follow = True if follow is None else bool(follow)
+        self._cookie_pairs, self._cookie_records = _cookies(cookies)
+        self._seeded: set[tuple[str, str]] = set()  # (context, site) given the plain cookies.
+        if base_url is not None and urlsplit(base_url).scheme not in {"http", "https"}:
+            raise ValueError("base_url must be an http(s) address")
+        self._base_url = base_url
         self._rate = RateLimit.of(rate_limit)
         self._viewport = _viewport(viewport)
         self._engine: Engine | None = None
@@ -248,6 +329,11 @@ class AsyncSession:
                     "Browser.setDownloadBehavior",
                     {"behavior": "deny", "browserContextId": context},
                 )
+                if self._cookie_records:
+                    await cdp.send(
+                        "Storage.setCookies",
+                        {"cookies": list(self._cookie_records), "browserContextId": context},
+                    )
             except BaseException:
                 self._dispose(engine, cdp, context)
                 raise
@@ -282,6 +368,14 @@ class AsyncSession:
         blocked = _blocked(options.pop("block_resources", None))
         block_urls = _urls(options.pop("block_urls", None))
         fresh = options.pop("fresh", None)
+        follow = _one_of(
+            "allow_redirects",
+            options.pop("allow_redirects", None),
+            "follow_redirects",
+            options.pop("follow_redirects", None),
+        )
+        follow_redirects = self._follow if follow is None else bool(follow)
+        cookie_pairs, cookie_records = _cookies(options.pop("cookies", None))
         viewport = options.pop("viewport", None)
         evaluate = options.pop("evaluate", None)
         screenshot = options.pop("screenshot", False)
@@ -289,6 +383,8 @@ class AsyncSession:
         if options:
             raise TypeError(f"Unknown request option(s): {', '.join(sorted(options))}")
 
+        if self._base_url and not urlsplit(url).scheme:
+            url = self._base_url.rstrip("/") + "/" + url.lstrip("/")
         if urlsplit(url).scheme not in {"http", "https"}:
             raise ValueError("The URL must be http(s)")
         if params:
@@ -301,7 +397,7 @@ class AsyncSession:
             screenshot = None
         else:
             raise ValueError('screenshot must be True, "viewport" or "full"')
-        if mode == "raw":
+        if mode in EARLY:
             asked = {
                 "wait_for": wait_for,
                 "evaluate": evaluate,
@@ -312,7 +408,7 @@ class AsyncSession:
             unusable = [name for name in _RENDER_ONLY if asked[name]]
             if unusable:
                 raise ValueError(
-                    f"{', '.join(unusable)} need a rendered page; raw mode does not render"
+                    f"{', '.join(unusable)} need a rendered page; {mode} mode does not render"
                 )
         sent = self._headers | fold(headers)
         body = None
@@ -355,6 +451,9 @@ class AsyncSession:
             block_urls = self._block_urls
         if block_urls is None:
             block_urls = TRACKERS if fast else ()
+        page_size = self._viewport if viewport is None else _viewport(viewport)
+        if mode in EARLY:
+            page_size = None  # Nothing is laid out, so there is nothing to size.
         return Plan(
             method=method,
             url=url,
@@ -364,25 +463,33 @@ class AsyncSession:
             verify=self._verify if verify is None else bool(verify),
             timeout=self._timeout if timeout is None else _seconds(timeout),
             mode=mode,
+            follow_redirects=follow_redirects,
+            cookies=tuple(
+                {"name": name, "value": value, "url": _site(url)} for name, value in cookie_pairs
+            )
+            + cookie_records,
             # Content is ready at DOMContentLoaded; a picture of the page needs it loaded.
             wait_until=wait_until or ("domcontentloaded" if fast and not picture else "load"),
             wait_for=wait_for,
             blocked=blocked,
             block_urls=block_urls,
-            viewport=None
-            if mode == "raw"
-            else self._viewport
-            if viewport is None
-            else _viewport(viewport),
+            viewport=page_size,
             evaluate=evaluate,
             screenshot=screenshot,
             pdf=pdf,
         )
 
-    async def request(self, method: str, url: str, *, retry=None, **options) -> Response:
+    async def request(
+        self, method: str, url: str, *, retry=None, retries=None, **options
+    ) -> Response:
         """Load `url` and return what came back.
 
         params, headers, data, json   as in any HTTP client; `data`/`json` need `post`.
+        cookies          {"name": "value"} set for this address before it is loaded; they stay
+                         in the session afterwards, as a browser keeps them.
+        allow_redirects  False: a redirect is returned as it is (status 3xx, `location` header)
+                         instead of being followed. Also accepted as `follow_redirects`.
+        retry            extra attempts for this request; also accepted as `retries`.
         mode, timeout, wait_until, verify, block_resources, block_urls, fresh, viewport,
         retry                         override the session's setting for this request.
         wait_for    a CSS selector that must appear after `wait_until` was reached.
@@ -392,14 +499,15 @@ class AsyncSession:
         pdf         True: `response.pdf`. Headless only.
 
         Screenshots and PDFs load images and fonts unless `block_resources` says otherwise.
-        The last four options need a rendered page and are rejected in raw mode.
+        The last four options need a rendered page and are rejected in raw and status mode.
 
         Raises `RequestTimeout` when no document arrives in time. When it has arrived but
         the page did not finish (`wait_until`, `wait_for`), what is rendered so far is
         returned with `response.complete == False`.
         """
         plan = self._plan(method.upper(), url, options)
-        policy = self._retry if retry is None else Retry.of(retry)
+        chosen = _one_of("retry", retry, "retries", retries)
+        policy = self._retry if chosen is None else Retry.of(chosen)
         repeatable = plan.method in policy.methods
         host = urlsplit(plan.url).hostname or ""
         engine = self._attach()
@@ -454,6 +562,11 @@ class AsyncSession:
         try:
             cdp = await engine.connect()
             context = await self._context(engine, cdp, proxy)
+            cookies = self._cookies_for(plan, context)
+            if cookies:
+                await cdp.send(
+                    "Storage.setCookies", {"cookies": cookies, "browserContextId": context}
+                )
             started = time.perf_counter()
             complete = True
             try:
@@ -480,26 +593,34 @@ class AsyncSession:
                 raise ProxyError(f"The proxy rejected the credentials (407) for {plan.url}")
             elapsed = time.perf_counter() - started
             status, headers = tab.status, tab.response_headers
-            if plan.mode == "raw":
+            final = tab.final_url or plan.url
+            reason = tab.reason
+            if plan.mode in EARLY:
                 body = tab.body or b""
-                text = decode(body, headers.get("content-type", ""))
+                text = decode(body, headers.get("content-type", "")) if body else ""
                 response = Response(
-                    tab.final_url or plan.url, status, headers, text, elapsed, mode="raw", body=body
+                    final, status, headers, text, elapsed, mode=plan.mode, body=body, reason=reason
                 )
-            elif tab.bodyless:
+            elif tab.bodyless:  # No document: a 204, a download, a redirect not followed.
                 response = Response(
-                    plan.url, status, headers, "", elapsed, complete, mode=plan.mode
+                    final, status, headers, "", elapsed, complete, mode=plan.mode, reason=reason
                 )
             else:
                 result = await tab.evaluate() if plan.evaluate is not None else None
                 final, text = await tab.snapshot()
                 elapsed = time.perf_counter() - started
-                response = Response(final, status, headers, text, elapsed, complete, mode=plan.mode)
+                response = Response(
+                    final, status, headers, text, elapsed, complete, mode=plan.mode, reason=reason
+                )
                 response.result = result
                 if plan.screenshot:
                     response.screenshot = await tab.screenshot()
                 if plan.pdf:
                     response.pdf = await tab.pdf()
+            response.history = [
+                Response(address, code, said, "", 0.0, mode=plan.mode, body=b"", reason=phrase)
+                for address, code, phrase, said in tab.hops
+            ]
             if plan.method == "GET" and len(self._seen) <= _SEEN_LIMIT:
                 visited = (urldefrag(plan.url)[0], urldefrag(response.url)[0])
                 self._seen.update(hash(address) for address in visited)
@@ -518,6 +639,18 @@ class AsyncSession:
             else:
                 self._tabs.discard(tab)
                 engine.give_back(tab, reusable)
+
+    def _cookies_for(self, plan: Plan, context: str) -> list[dict]:
+        """Cookies to set before this navigation: the session's plain ones the first time a
+        site is visited in this context, then the request's own, which win."""
+        site = _site(plan.url)
+        cookies = []
+        if self._cookie_pairs and (context, site) not in self._seeded:
+            self._seeded.add((context, site))
+            cookies = [
+                {"name": name, "value": value, "url": site} for name, value in self._cookie_pairs
+            ]
+        return cookies + list(plan.cookies)
 
     async def get(self, url: str, **options) -> Response:
         return await self.request("GET", url, **options)

@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.2.0
+
+### Changed
+
+- **`fast` is now the default mode**, for sessions, `leanpage.get()` and the command line.
+  Pages are read at `DOMContentLoaded`, without stylesheets, images, fonts, media and
+  trackers. For the previous behaviour pass `mode="full"` (`--mode full`). Content that a
+  script adds after loading needs `wait_for`, or `mode="full"`.
+
+### Added
+
+- `mode="status"`: stops at the status line and headers and never downloads the body. On a
+  20 MB response it took 9 ms against 350 ms in raw mode. `leanpage get --mode status` prints
+  the status code.
+- `allow_redirects=False`, for a session or a request, in every mode: a redirect is returned
+  as it is, with its `location` header, and its target is never requested. Also accepted as
+  `follow_redirects` (httpx). `--no-redirects` on the command line.
+- `response.history`: the redirects that led to the page, each with status, address and
+  headers.
+- Names other clients use: `response.status`, `reason` (the server's phrase, or the standard
+  one) and `reason_phrase`, `is_success`, `is_redirect`, `is_error`, `encoding`, `content_type`,
+  `json(**options)`; `retries=` for `retry=`.
+- `cookies=` on a session (plain names and values for every site, or records such as another
+  session's `get_cookies()`) and on a request; `-b`/`--cookie` on the command line.
+- `base_url=` on a session, for addresses without a scheme.
+
+### Fixed
+
+The first four were in 0.1.0 as well.
+
+- Sites served only over http failed with `ERR_BLOCKED_BY_CLIENT`: sessions are incognito
+  contexts, where Chromium's "balanced" HTTPS-First mode applies. An `http://` address is now
+  fetched over http unless the site itself demands https.
+- A later visit to a site with a service worker could be answered by that worker: status 0,
+  no headers, the worker's content. Navigations now bypass service workers.
+- A rendered request that reused a tab right after a heavy page could stall until its
+  timeout (seen with github.com): the tab now counts as empty only once its blank page has
+  loaded.
+- An error while a request was paused in the browser held that request until its timeout;
+  it now fails at once with the original error.
+- Chromium's own HSTS upgrade is no longer reported as a redirect from the server: it is
+  followed even with `allow_redirects=False` and left out of `history`.
+
+### Faster
+
+- Protocol events nobody listens for are dropped before they are parsed: on github.com about
+  400 messages a page.
+
 ## 0.1.0
 
 First release.

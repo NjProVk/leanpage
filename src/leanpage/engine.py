@@ -36,6 +36,12 @@ LEAN_ARGS = (
     + ",".join(
         (
             "PreconnectToSearch",  # Otherwise every proxied context keeps dialling google.com.
+            # Sessions are incognito contexts, where Chromium's "balanced" HTTPS-First mode
+            # is on: an http:// site that has no https at all then fails with
+            # ERR_BLOCKED_BY_CLIENT instead of loading. Sites that demand https (HSTS, or an
+            # HTTPS record in their DNS) still get https.
+            "HttpsFirstBalancedMode",
+            "HttpsUpgrades",
             "IsolateOrigins",  # One renderer per tab instead of one per embedded site.
             "site-per-process",
             "PreloadTopChromeWebUI",  # Renderers for browser UI nobody will ever look at.

@@ -1,15 +1,21 @@
+import codecs
 import json
 import re
+from http import HTTPStatus
 from typing import Any
 
 from .errors import HTTPError
 
 _HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
 _META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
+_REDIRECTS = frozenset({301, 302, 303, 307, 308})
 
 
-def decode(body: bytes, content_type: str = "") -> str:
-    """Text of a raw response body: the header's charset, a byte order mark, a <meta>, UTF-8."""
+def charset_of(body: bytes, content_type: str = "") -> str:
+    """The encoding of a raw body: the header's charset, a byte order mark, a <meta>, UTF-8.
+
+    Returned as Python's name for it; a charset Python does not know counts as UTF-8.
+    """
     declared = _HEADER_CHARSET.search(content_type)
     if declared:
         charset = declared.group(1)
@@ -21,21 +27,31 @@ def decode(body: bytes, content_type: str = "") -> str:
         meta = _META_CHARSET.search(body[:4096])
         charset = meta.group(1).decode("ascii") if meta else "utf-8"
     try:
-        return body.decode(charset, errors="replace")
-    except LookupError:  # A charset name Python does not know.
-        return body.decode("utf-8", errors="replace")
+        return codecs.lookup(charset).name
+    except LookupError:
+        return "utf-8"
+
+
+def decode(body: bytes, content_type: str = "") -> str:
+    """Text of a raw response body, decoded as `charset_of` says."""
+    return body.decode(charset_of(body, content_type), errors="replace")
 
 
 class Response:
     """What a page load produced.
 
     url          final address, after redirects
-    status_code  HTTP status of the final document
+    status_code  HTTP status of the final document; also `status`
+    reason       its reason phrase, as the server sent it or else the standard one ("OK")
     headers      its response headers, names in lower case
-    text         full and fast mode: the document after its scripts ran (JSON and plain text
+    text         fast and full mode: the document after its scripts ran (JSON and plain text
                  as they were sent). Raw mode: the body the server sent, decoded.
-    content      raw mode: the exact bytes the server sent. Otherwise `text` as UTF-8.
-    mode         "full", "fast" or "raw": how this response was obtained
+                 Status mode: empty.
+    content      raw mode: the exact bytes the server sent; status mode: empty.
+                 Otherwise `text` as UTF-8.
+    encoding     the encoding of `content`
+    history      the redirects that led here, oldest first, each a Response without a body
+    mode         "fast", "full", "raw" or "status": how this response was obtained
     complete     False when the document arrived but the page did not finish in time
     elapsed      seconds this attempt took, without waiting for a free tab
     attempts     how many attempts were made (1 unless retries happened)
@@ -43,15 +59,21 @@ class Response:
     result       value of the `evaluate` script, if one was given
     screenshot   PNG bytes, if a screenshot was requested
     pdf          PDF bytes, if a PDF was requested
+
+    Names used by other HTTP clients work too: `status` (aiohttp), `reason_phrase`
+    (httpx), `is_success`, `is_redirect`, `is_error`, `content_type`.
     """
 
     __slots__ = (
         "_body",
+        "_reason",
         "_tree",
         "attempts",
         "complete",
         "elapsed",
+        "encoding",
         "headers",
+        "history",
         "mode",
         "pdf",
         "proxy",
@@ -71,8 +93,9 @@ class Response:
         elapsed: float,
         complete: bool = True,
         *,
-        mode: str = "full",
+        mode: str = "fast",
         body: bytes | None = None,
+        reason: str = "",
     ):
         self.url = url
         self.status_code = status_code
@@ -86,19 +109,63 @@ class Response:
         self.result: Any = None
         self.screenshot: bytes | None = None
         self.pdf: bytes | None = None
+        self.history: list[Response] = []
         self._body = body
+        self._reason = reason
         self._tree = None
+        # Rendered text is re-encoded as UTF-8; raw bytes keep the server's encoding.
+        self.encoding = (
+            "utf-8" if body is None else charset_of(body, headers.get("content-type", ""))
+        )
+
+    @property
+    def status(self) -> int:
+        """The same as `status_code`, under aiohttp's name."""
+        return self.status_code
+
+    @property
+    def reason(self) -> str:
+        if self._reason:
+            return self._reason
+        try:
+            return HTTPStatus(self.status_code).phrase
+        except ValueError:
+            return ""
+
+    @property
+    def reason_phrase(self) -> str:
+        """The same as `reason`, under httpx's name."""
+        return self.reason
 
     @property
     def ok(self) -> bool:
         return 200 <= self.status_code < 400
 
     @property
+    def is_success(self) -> bool:
+        return 200 <= self.status_code < 300
+
+    @property
+    def is_redirect(self) -> bool:
+        """A redirect that names where to go, as `allow_redirects=False` returns it."""
+        return self.status_code in _REDIRECTS and "location" in self.headers
+
+    @property
+    def is_error(self) -> bool:
+        return self.status_code >= 400
+
+    @property
+    def content_type(self) -> str:
+        """The media type without its parameters, in lower case: "text/html"."""
+        return self.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+
+    @property
     def content(self) -> bytes:
         return self.text.encode("utf-8") if self._body is None else self._body
 
-    def json(self) -> Any:
-        return json.loads(self.text)
+    def json(self, **options) -> Any:
+        """`text` parsed as JSON; options go to `json.loads`."""
+        return json.loads(self.text, **options)
 
     def raise_for_status(self) -> "Response":
         if self.status_code >= 400:

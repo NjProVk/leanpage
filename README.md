@@ -2,8 +2,8 @@
 
 Load web pages through a real Chromium with the ease of an HTTP client.
 Built for servers: one browser for the whole process, a different proxy per session, and
-nothing left behind when you are done, or when your process is killed. Three modes trade
-completeness for speed, down to the raw response in a few milliseconds.
+nothing left behind when you are done, or when your process is killed. Four modes trade
+completeness for speed, down to the bare status code in a few milliseconds.
 
 ```python
 from leanpage import Session
@@ -41,7 +41,7 @@ problems. leanpage exists to make them go away.
 | Proxies need a login, and each task needs its own | Any number of authenticated proxies side by side, no extension and no helper process |
 | Proxies die, sites answer 429 | `ProxyPool` rotates, rests failing proxies and retries through another one. `Retry` and `RateLimit` do the rest |
 | "It works on my laptop" | `leanpage doctor` tells you what is missing on the server, in words |
-| A browser is too slow for bulk work | `mode="raw"` fetches through Chromium's own network stack in a few milliseconds, as the same identity. `mode="fast"` returns a page as soon as its content exists. Tabs are reused between requests |
+| A browser is too slow for bulk work | Pages are read as soon as their content exists, by default. `mode="raw"` fetches through Chromium's own network stack in a few milliseconds, as the same identity; `mode="status"` stops at the headers and never downloads the body. Tabs are reused between requests |
 | A simple page load needs twenty lines of browser automation | `session.get(url)` returns status, headers and rendered HTML. Screenshot, PDF and your own JavaScript are options on the same call |
 
 ## Install
@@ -90,18 +90,22 @@ response.attempts         # 1 unless a retry was needed
 response.complete         # False if the page was still loading at the timeout
 ```
 
-Three modes decide how much of a browser a request uses:
+Four modes decide how much of a browser a request uses:
 
 ```python
-session.get(url)                                  # mode="full": the loaded page
-session.get(url, mode="fast", wait_for=".price")  # the page as soon as its content exists
-session.get(api_url, mode="raw").json()           # no rendering: the server's bytes
+session.get(url, wait_for=".price")           # mode="fast": the page as soon as its content exists
+session.get(url, mode="full")                 # the completely loaded page
+session.get(api_url, mode="raw").json()       # no rendering: the server's bytes
+session.get(url, mode="status").status_code   # only the status and headers; no body
 ```
 
 - **Sessions** are isolated: own cookies, cache and proxy. Create as many as you have identities.
 - **`Session`** blocks and can be used from many threads. **`AsyncSession`** is the same thing for
   `asyncio`. Both share one hidden Chromium.
 - **`leanpage.get(url)`** is a one-shot for scripts: start, load, stop.
+- **Familiar names** from requests, httpx, aiohttp and curl_cffi work: `response.status`,
+  `reason`, `history`, `is_redirect`; `retries=`, `allow_redirects=` or `follow_redirects=`,
+  `cookies=`, `base_url=`. See [Coming from another HTTP client](https://github.com/NjProVk/leanpage/blob/main/docs/sessions.md#coming-from-another-http-client).
 
 | Topic | Read |
 | --- | --- |
@@ -143,9 +147,13 @@ scripts, a slow third-party script and content a script fetches; medians on a wa
 | | Local page | example.com |
 | --- | --- | --- |
 | Plain HTTP client (`curl_cffi`) | 0.3 to 0.5 ms | 36 ms |
-| `mode="raw"` | 4 to 9 ms | 41 ms |
-| `mode="fast"` | 57 to 74 ms | 51 ms |
-| `mode="full"` | 320 to 380 ms | 52 ms |
+| `mode="status"` | about 7 ms | 43 ms |
+| `mode="raw"` | 4 to 9 ms | 43 ms |
+| `mode="fast"` (default) | 57 to 74 ms | 62 ms |
+| `mode="full"` | 320 to 380 ms | 62 ms |
+
+On a 20 MB response, `mode="status"` took 9 ms and `mode="raw"` 350 to 390 ms: the body is cut
+off after the headers instead of being downloaded.
 
 **Memory**, with [benchmarks/memory.py](https://github.com/NjProVk/leanpage/blob/main/benchmarks/memory.py): each session through its own
 authenticated proxy account, PSS summed over every Chromium process.
@@ -168,7 +176,8 @@ modes differ, what each skips, and what made requests cheaper is in [docs/speed.
 ```bash
 leanpage doctor                                     # can this machine render pages?
 leanpage get https://example.com                    # rendered HTML to stdout
-leanpage get https://example.com --mode raw         # the server's HTML, nothing rendered
+leanpage get https://example.com --mode raw          # the server's HTML, nothing rendered
+leanpage get https://example.com --mode status       # just the status code
 leanpage get https://example.com --screenshot page.png --full-page --pdf page.pdf
 leanpage get https://example.com --eval "document.title"
 leanpage get https://example.com --proxy-file proxies.txt --retry 3 -o page.html
@@ -192,10 +201,11 @@ tuning are in [docs/server.md](https://github.com/NjProVk/leanpage/blob/main/doc
 
 ## Honest limits
 
-- In full and fast mode `response.text` is the document after scripts ran, not the bytes the
+- In fast and full mode `response.text` is the document after scripts ran, not the bytes the
   server sent; `mode="raw"` gives those bytes, and then nothing on the page ran.
-- Fast mode reads a page before its stylesheets and trackers; a script that depends on them
-  behaves differently. [docs/speed.md](https://github.com/NjProVk/leanpage/blob/main/docs/speed.md) lists the trade-offs and how to undo each.
+- Fast mode, the default, reads a page before its stylesheets and trackers and before `load`;
+  a script that depends on them behaves differently, and content that appears late needs
+  `wait_for` or `mode="full"`. [docs/speed.md](https://github.com/NjProVk/leanpage/blob/main/docs/speed.md) lists the trade-offs and how to undo each.
 - Custom `headers` go with the page request and its redirects, not with scripts or XHR the page loads.
 - Sessions hide the automation flag and the `HeadlessChrome` User-Agent. They are not an
   anti-bot toolkit, and sites that fingerprint browsers can still tell. The interactive API has

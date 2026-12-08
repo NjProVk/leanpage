@@ -4,7 +4,7 @@ import inspect
 import itertools
 import json
 import logging
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from typing import Any
 
@@ -25,6 +25,7 @@ class CDP:
         self._ids = itertools.count(1)
         self._pending: dict[int, asyncio.Future] = {}
         self._listeners: dict[tuple, list[Callable]] = defaultdict(list)
+        self._wanted: Counter = Counter()  # Event methods somebody listens for, in any session.
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
         self._reader = asyncio.create_task(self._read(), name="leanpage-cdp")
@@ -44,11 +45,15 @@ class CDP:
     def on(self, method: str, callback: Callable, session: str | None = None) -> Callable:
         key = (session, method)
         self._listeners[key].append(callback)
+        self._wanted[method] += 1
 
         def remove():
             listeners = self._listeners.get(key, [])
             if callback in listeners:
                 listeners.remove(callback)
+                self._wanted[method] -= 1
+                if not self._wanted[method]:
+                    del self._wanted[method]
             if not listeners:
                 self._listeners.pop(key, None)
 
@@ -93,6 +98,12 @@ class CDP:
     async def _read(self) -> None:
         try:
             async for raw in self.websocket:
+                # Chromium writes events as {"method":"Domain.event",...}. One nobody listens
+                # for is dropped unparsed: a page can send hundreds of them, network events
+                # above all, and parsing each would cost more than everything else here.
+                if isinstance(raw, str) and raw.startswith('{"method":"'):
+                    if raw[11 : raw.find('"', 11)] not in self._wanted:
+                        continue
                 message = json.loads(raw)
                 if "id" in message:
                     future = self._pending.get(message["id"])
@@ -134,3 +145,4 @@ class CDP:
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             self._listeners.clear()
+            self._wanted.clear()
