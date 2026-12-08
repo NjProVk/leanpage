@@ -31,6 +31,9 @@
 
 ### Fixed
 
+- Chromium kept a connection to its default search engine (google.com) open through the
+  session proxies, with a ping every 27 seconds (`SearchEnginePreconnect2`, on by default in
+  recent versions). It is switched off with the older `PreconnectToSearch`.
 - Test servers no longer pick a port Chromium refuses to use.
 
 ## 0.3.1
