@@ -272,6 +272,73 @@ document.querySelector('#file').addEventListener('change', e => {{
 <script>window.secret = 42;</script>
 <iframe id="leaf" src="/leaf" width="200" height="80"></iframe></body></html>"""
             return _response(200, page, [html])
+        if path == "/spa":  # Its content comes from the site's own JSON API, fetched by a script.
+            page = b"""<!doctype html><html><head><title>Shop app</title></head><body>
+<ul id="app"></ul><script>
+(async () => {
+  const items = await (await fetch('/api/items?page=1')).json();
+  const meta = await (await fetch('/api/meta', {method: 'POST', body: '{}'})).json();
+  fetch('/api/track', {method: 'POST', body: 'seen'});
+  for (const item of items.items) {
+    const li = document.createElement('li');
+    li.className = 'item';
+    li.textContent = item.name + ' ' + meta.currency;
+    document.querySelector('#app').appendChild(li);
+  }
+  document.body.dataset.ready = 'yes';
+})();
+</script></body></html>"""
+            return _response(200, page, [html])
+        if path == "/api/items":
+            answer = {"page": 1, "items": [{"id": 1, "name": "Apple"}, {"id": 2, "name": "Pear"}]}
+            json_type = ("Content-Type", "application/json")
+            return _response(200, json.dumps(answer).encode(), [json_type])
+        if path == "/api/meta":
+            json_type = ("Content-Type", "application/json")
+            return _response(200, json.dumps({"currency": "EUR"}).encode(), [json_type])
+        if path == "/api/track":
+            return _response(204)
+        if path == "/static-list":  # The same items, already in the HTML: no script needed.
+            page = b"""<!doctype html><html><head><title>Shop</title></head><body>
+<h1>Products</h1><ul id="app"><li class="item">Apple EUR</li><li class="item">Pear EUR</li></ul>
+<p>Two fruit, sold by the piece, delivered fresh every morning to your door.</p>
+</body></html>"""
+            return _response(200, page, [html])
+        if path == "/shell":  # An app shell: nothing to read until a script has run.
+            page = b"""<!doctype html><html><head><title>App</title>
+<script src="/app-bundle.js" defer></script></head><body><div id="root"></div>
+<noscript>You need to enable JavaScript to run this app.</noscript></body></html>"""
+            return _response(200, page, [html])
+        if path == "/app-bundle.js":
+            script = b"""document.querySelector('#root').innerHTML =
+  '<h1>Rendered</h1><ul><li class="item">Apple EUR</li><li class="item">Pear EUR</li></ul>';"""
+            return _response(200, script, [("Content-Type", "text/javascript")])
+        if path == "/article":  # Metadata, structured data, a table: for parsing helpers.
+            page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Pears &amp; apples</title>
+<meta name="description" content="Everything about fruit.">
+<meta name="robots" content="index, follow">
+<link rel="canonical" href="{self.scheme}://127.0.0.1:{self.port}/article">
+<meta property="og:title" content="Pears and apples">
+<meta property="og:image" content="/img/fruit.png">
+<meta name="twitter:card" content="summary">
+<script type="application/ld+json">{{"@context": "https://schema.org", "@type": "Product",
+ "name": "Pear", "offers": {{"@type": "Offer", "price": "1.20", "priceCurrency": "EUR"}}}}</script>
+<script type="application/ld+json">[{{"@type": "BreadcrumbList", "itemListElement": []}}]</script>
+<style>p {{ color: grey }}</style></head><body>
+<nav><a href="/">Home</a> <a href="/shop">Shop</a></nav>
+<main><article><h1>Pears &amp; apples</h1>
+<p>Fruit is <strong>good</strong> for you. See <a href="/shop?x=1#top">the shop</a> or
+<a href="https://example.org/pears">a pear site</a>.</p>
+<h2>Prices</h2>
+<table><thead><tr><th>Fruit</th><th>Price</th></tr></thead>
+<tbody><tr><td>Pear</td><td>1.20</td></tr><tr><td>Apple</td><td>0.80</td></tr></tbody></table>
+<ul><li>Fresh</li><li>Local</li></ul>
+<pre><code>price = 1.20</code></pre>
+<img src="/img/pear.png" alt="A pear">
+<a href="mailto:shop@example.org">mail</a> <a href="javascript:void(0)">nothing</a>
+</article></main><footer><a href="/about">About</a></footer></body></html>"""
+            return _response(200, page.encode(), [html])
         if path == "/geo":  # Stands in for ipinfo.io: where the asking address is.
             answer = {"ip": "203.0.113.7", "country": "JP", "timezone": "Asia/Tokyo"}
             return _response(

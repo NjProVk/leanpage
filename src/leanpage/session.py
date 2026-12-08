@@ -327,6 +327,9 @@ class AsyncSession:
         self._follow = True if follow is None else bool(follow)
         self._cookie_pairs, self._cookie_records = _cookies(cookies)
         self._seeded: set[tuple[str, str]] = set()  # (context, site) given the plain cookies.
+        # Cookies saved by `_snapshot` before the browser is restarted on purpose, per proxy;
+        # the context made for that proxy in the new browser starts with them.
+        self._carried: dict = {}
         if base_url is not None and urlsplit(base_url).scheme not in {"http", "https"}:
             raise ValueError("base_url must be an http(s) address")
         self._base_url = base_url
@@ -388,6 +391,11 @@ class AsyncSession:
                     await cdp.send(
                         "Storage.setCookies",
                         {"cookies": list(self._cookie_records), "browserContextId": context},
+                    )
+                carried = self._carried.pop(proxy, None)
+                if carried:
+                    await cdp.send(
+                        "Storage.setCookies", {"cookies": carried, "browserContextId": context}
                     )
             except BaseException:
                 self._dispose(engine, cdp, context)
@@ -894,6 +902,27 @@ class AsyncSession:
         proxy = self._pool._pick() if self._pool else self._proxy
         await self._context(engine, cdp, proxy)
         await engine.identity()
+
+    async def _snapshot(self) -> None:
+        """Keep this session's cookies through a deliberate browser restart.
+
+        The engine calls it before it replaces Chromium (see `recycle_after`): the cookies
+        of every context are read now and set again in the context the new browser makes.
+        """
+        engine = self._engine
+        if not (engine and engine.alive and self._bound == engine.generation):
+            return
+        for proxy, context in tuple(self._contexts.items()):
+            with contextlib.suppress(LeanpageError, TimeoutError):
+                result = await engine.cdp.send(
+                    "Storage.getCookies", {"browserContextId": context}, timeout=5
+                )
+                fields = ("name", "value", "domain", "path", "expires", "httpOnly", "secure")
+                self._carried[proxy] = [
+                    {key: cookie[key] for key in fields if key in cookie}
+                    | ({"sameSite": cookie["sameSite"]} if cookie.get("sameSite") else {})
+                    for cookie in result["cookies"]
+                ]
 
     async def get_cookies(self) -> list[dict]:
         """This session's cookies as Chromium reports them (name, value, domain, path, ...).

@@ -76,6 +76,9 @@ class Response:
     attempts     how many attempts were made (1 unless retries happened)
     proxy        `user@host:port` of the proxy that served it, or None; never the password
     result       value of the `evaluate` script, if one was given
+    data         what an `extract` spec found in the page, if one was given
+    captured     responses of the page's own requests that matched `capture`, each a dict
+                 with url, method, status, headers, and json or text
     screenshot   PNG bytes, if a screenshot was requested
     pdf          PDF bytes, if a PDF was requested
 
@@ -88,7 +91,9 @@ class Response:
         "_reason",
         "_tree",
         "attempts",
+        "captured",
         "complete",
+        "data",
         "elapsed",
         "encoding",
         "headers",
@@ -126,6 +131,8 @@ class Response:
         self.attempts = 1
         self.proxy: str | None = None
         self.result: Any = None
+        self.data: Any = None
+        self.captured: list[dict] = []
         self.screenshot: bytes | None = None
         self.pdf: bytes | None = None
         self.history: list[Response] = []
