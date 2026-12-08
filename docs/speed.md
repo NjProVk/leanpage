@@ -125,6 +125,25 @@ so `max_pages` bounds concurrency in these modes too. Raw mode holds the whole b
 and with `allow_redirects=False` it returns a redirect with an empty body, because Chromium
 keeps none.
 
+## Auto mode
+
+`mode="auto"` asks for the page raw, as in raw mode, and looks at what came. It renders the
+page in fast mode only when the raw HTML is not what a browser would show:
+
+- an app shell: an empty `#root`, `#app`, `#__next` or similar, or less than about 200
+  characters of text next to a script that runs (JSON-LD and templates do not count);
+- a `<noscript>` asking to enable JavaScript;
+- a check that only a running script passes (a 403, 429 or 503 with a known challenge page).
+
+JSON and other content that is not HTML is never rendered. The decision is remembered per host
+and first path segment: once `/app/...` needed rendering, its next pages go straight to fast
+mode, while `/blog/...` on the same site is still read raw. A request that needs a page
+anyway (`wait_for`, `evaluate`, `capture`, a screenshot) and any method other than GET go
+straight to fast mode; a POST is never sent twice. `response.mode` says what was used.
+
+For pages that a raw read serves well, auto mode costs what raw mode costs; for a page that
+needs rendering the first time, it costs a raw read more than fast mode.
+
 ## Fast mode, the default
 
 Fast mode still runs the page's scripts, because scripts are what build the content. It drops

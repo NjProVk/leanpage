@@ -60,6 +60,10 @@ Session(
     seed=None,
     timezone=None,
     locale=None,
+    state=None,
+    debug_dir=None,
+    dev_cache=None,
+    dev_cache_ttl=None,
 )
 ```
 
@@ -69,7 +73,7 @@ Session(
 | `headers` | Sent with the page request and its redirects. Not sent with scripts, images or XHR the page loads. |
 | `timeout` | Seconds for one attempt. Time spent waiting for a free tab is not counted. |
 | `verify` | `False` accepts invalid TLS certificates. |
-| `mode` | `"fast"` (default), `"full"`, `"raw"` or `"status"`: how much of a browser each request uses. See [speed.md](speed.md). |
+| `mode` | `"fast"` (default), `"full"`, `"raw"`, `"status"` or `"auto"`: how much of a browser each request uses. `"auto"` reads raw and renders only when a script must build the page. See [speed.md](speed.md). |
 | `wait_until` | When the page counts as loaded. Default: `"domcontentloaded"` in fast mode, `"load"` in full mode. See [Waiting](#waiting). |
 | `block_resources` | Resource types that are never downloaded: any of `Image`, `Media`, `Font`, `Stylesheet`, `Script`, `Other`. Default in fast mode: images, media, fonts and stylesheets; in full mode: images, media and fonts. `()` loads everything. |
 | `block_urls` | URL patterns with `*` and `?` wildcards that are never requested, such as `"*://ads.example.com/*"`. Default: none; in fast mode `leanpage.TRACKERS`. |
@@ -85,6 +89,9 @@ Session(
 | `seed` | Makes the generated profile reproducible. |
 | `timezone` | The timezone pages report, such as `"Europe/Berlin"`. `"auto"`: the timezone of the address the proxy sends from. See [Privacy](#privacy). |
 | `locale` | The language pages report and ask for, such as `"de-DE"`. |
+| `state` | A JSON file for cookies: read when the session starts, written when it closes (and by `save_state()`). A login survives restarts of your program. See [Keeping a login](#keeping-a-login). |
+| `debug_dir` | A folder for evidence of what went wrong. See [Evidence of failures](#evidence-of-failures). Environment: `LEANPAGE_DEBUG_DIR`. |
+| `dev_cache`, `dev_cache_ttl` | A folder that keeps GET responses while you write a parser. See [A cache for development](#a-cache-for-development). |
 | `impersonate` | Accepted and ignored, so that `curl_cffi` code runs unchanged. This is a real Chromium. |
 
 ## Requests
@@ -106,10 +113,94 @@ response = session.request("GET", url, ...)
 | `allow_redirects` | `False`: a redirect is returned as it is (status 3xx, `location` header) and its target is never requested. Also accepted as `follow_redirects`. |
 | `mode`, `timeout`, `wait_until`, `verify`, `block_resources`, `block_urls`, `fresh`, `viewport`, `retry` (or `retries`) | Override the session's setting for this request. |
 | `evaluate`, `screenshot`, `pdf` | See [capture.md](capture.md). |
+| `capture` | URL patterns (`*` wildcards) of the page's own requests whose responses to keep in `response.captured`. See [The page's own API calls](#the-pages-own-api-calls). |
 
 A `post` is a real browser navigation with that method and body. The URL must be `http` or `https`.
-`wait_for`, `evaluate`, `screenshot`, `pdf` and `viewport` need a rendered page; in raw and
-status mode they raise `ValueError` before anything is sent.
+`wait_for`, `evaluate`, `screenshot`, `pdf`, `viewport` and `capture` need a rendered page; in
+raw and status mode they raise `ValueError` before anything is sent.
+
+Every request option has a type hint: editors that understand `Unpack[RequestOptions]` complete
+the names and check the values.
+
+## Many pages at once
+
+```python
+async for url, response in session.stream(urls, concurrency=16, mode="auto"):
+    if isinstance(response, Exception):
+        print(url, "failed:", response)
+    else:
+        print(url, response.status, response.title)
+
+responses = await session.map(urls)      # in the order of urls; failures as exceptions
+```
+
+`urls` can be any iterable, a generator too: addresses are taken as loads finish, so a list of
+a million costs no memory up front. `concurrency` defaults to the browser's `max_pages`; more
+only queues. A failed load yields its exception instead of a response, so one bad address
+does not end the batch; with `return_exceptions=False` the first failure is raised and the
+rest is cancelled. All request options apply to every load. The blocking `Session` has the
+same `map()` and a `stream()` you loop over with `for`; leaving the loop early cancels the
+loads still running. From the command line: `leanpage fetch urls.txt -o out.jsonl`.
+
+## The page's own API calls
+
+Most sites fill their pages from their own JSON API. `capture` keeps those answers, so you
+read data instead of HTML:
+
+```python
+response = session.get("https://shop.example/catalog", wait_for=".product",
+                       capture="*/api/*")
+for call in response.captured:
+    print(call["method"], call["status"], call["url"])
+    items = call.get("json")               # parsed when it is JSON; otherwise call["text"]
+```
+
+Each entry has `url`, `method`, `status`, `type` (`xhr`, `fetch`, `script`...), `headers` and
+the body as `json` (when it parses), `text`, or `base64` for binary data; `request_body` when
+the page sent one. Only matching responses are held, each just long enough to read its body;
+nothing else is buffered. Bodies over 20 MB are skipped (`"skipped": true`). Wait for the data
+to arrive with `wait_for` or `wait_until="networkidle"`: in fast mode a page is read at
+`DOMContentLoaded`, before many of its requests have finished.
+
+Once you know the address, ask it directly in raw mode, as the same identity, in a few
+milliseconds instead of rendering the page. `leanpage api URL` lists what a page fetches and
+prints that command.
+
+## Keeping a login
+
+```python
+with Session(state="shop-login.json") as session:
+    if not session.get_cookies():
+        ...  # log in once, with session.open() and a form
+    response = session.get("https://shop.example/orders")
+```
+
+The file holds the session's cookies as JSON. It is read when the session starts and written
+when it closes, but only if the session loaded something, so an unused session never empties
+it. `session.save_state(path)` writes it at any moment. Keep the file private: it is as good as
+a password. Local storage is not part of it.
+
+## Evidence of failures
+
+```python
+Session(debug_dir="leanpage-debug")
+```
+
+Every failed load, page still loading at the timeout, and answer with a status of 400 or more
+leaves a folder such as `20261209-104512-shop.example-RequestTimeout-3fa2c1/` with `info.json`
+(address, mode, error, status, headers, timing, proxy), `page.html` and `page.png` when there
+was a page to take them from. Pages that load normally cost nothing.
+
+## A cache for development
+
+```python
+Session(dev_cache=".leanpage-cache", dev_cache_ttl=3600)
+```
+
+While you write a parser, every GET response is kept on disk and the same request with the
+same options is answered from there, in milliseconds and without asking the site again.
+`dev_cache_ttl` (seconds) limits how old a kept answer may be. Nothing is revalidated: this is
+a tool for development, not a cache for production.
 
 Three header names are special. `User-Agent` changes what the page sees in `navigator.userAgent`
 too. `Accept-Language` is applied to the whole page, not only to its first request, when the

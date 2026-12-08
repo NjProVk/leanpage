@@ -70,7 +70,7 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | Option | Meaning |
 | --- | --- |
 | `-o`, `--output FILE` | Write the HTML to a file instead of stdout. |
-| `--mode` | `fast` (default), `full`, `raw` or `status`. With `status`, the status code is printed instead of HTML. See [speed.md](speed.md). |
+| `--mode` | `fast` (default), `full`, `raw`, `status` or `auto`. With `status`, the status code is printed instead of HTML. See [speed.md](speed.md). |
 | `--wait-until` | `commit`, `domcontentloaded`, `load` or `networkidle`. Default: `domcontentloaded` in fast mode, `load` in full mode. |
 | `--no-redirects` | Return a redirect as it is instead of following it. |
 | `--wait-for CSS` | Wait until this selector appears. |
@@ -87,8 +87,9 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | `--pdf PDF` | Save the page as PDF. |
 | `--eval JS` | Run JavaScript in the page and print its JSON result instead of the HTML. |
 | `--selector CSS` | Print the text of matching elements as JSON. Needs the `parse` extra. |
+| `--capture PATTERN` | Print the page's own responses whose URL matches (`*` wildcards) as JSON instead of the HTML. Repeatable. |
 
-`--eval`, `--screenshot`, `--pdf`, `--viewport` and `--wait-for` need a rendered page: with
+`--eval`, `--screenshot`, `--pdf`, `--viewport`, `--capture` and `--wait-for` need a rendered page: with
 `--mode raw` or `--mode status` they end with exit code 2 before anything is loaded.
 
 A line on stderr reports what happened:
@@ -108,6 +109,36 @@ are visible to every user of the machine in the process list. The password is ne
 | 1 | The page was printed, but its status is 400 or more, or it was still loading at the timeout. |
 | 2 | Nothing to print: timeout, proxy failure, invalid argument. The reason is on stderr. |
 | 130 | Interrupted with Ctrl+C. |
+
+## `leanpage fetch FILE`
+
+Loads every address of a file (one per line, `#` for comments; `-` reads standard input), at
+the same time up to `--concurrency`, and writes one JSON line per address as it finishes:
+
+```bash
+leanpage fetch urls.txt -o out.jsonl --concurrency 8
+leanpage fetch urls.txt --mode fast --wait-for ".price" --text > pages.jsonl
+cat urls.txt | leanpage fetch - --proxy-file proxies.txt --retries 2
+```
+
+```json
+{"url": "https://shop.example/a", "status": 200, "final_url": "https://shop.example/a", "title": "A", "mode": "raw", "elapsed": 0.012, "complete": true}
+{"url": "https://shop.example/gone", "error": {"type": "NavigationError", "message": "net::ERR_NAME_NOT_RESOLVED"}}
+```
+
+The default mode is `auto`. `--text` adds the HTML, `--capture PATTERN` the page's own API
+responses. Progress goes to standard error. The exit code is 0 when every address loaded, 1
+otherwise.
+
+## `leanpage api URL`
+
+Loads a page and lists the requests it made for its data, with their method, status and size,
+and the command that reads one directly:
+
+```bash
+leanpage api https://shop.example/catalog --wait-for ".product"
+leanpage api https://shop.example/catalog --json      # the responses themselves
+```
 
 ## `leanpage sweep`
 
