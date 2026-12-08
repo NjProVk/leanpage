@@ -58,6 +58,21 @@ if TYPE_CHECKING:
 log = logging.getLogger("leanpage")
 
 MODES = ("fast", "full", "raw", "status", "auto")
+# What a cookie needs to be set again exactly as it was (Storage.setCookies' fields).
+_CARRIED_FIELDS = (
+    "name",
+    "value",
+    "domain",
+    "path",
+    "expires",
+    "httpOnly",
+    "secure",
+    "sameSite",
+    "priority",
+    "sourceScheme",
+    "sourcePort",
+    "partitionKey",
+)
 _AUTO_HOSTS = 4096  # Site sections whose need for rendering a session remembers.
 _FULL_RESOURCES = frozenset({"Image", "Media", "Font"})
 # Contexts kept per session when it rotates through a large proxy pool. Each holds the
@@ -1089,10 +1104,8 @@ class AsyncSession:
                 result = await engine.cdp.send(
                     "Storage.getCookies", {"browserContextId": context}, timeout=5
                 )
-                fields = ("name", "value", "domain", "path", "expires", "httpOnly", "secure")
                 self._carried[proxy] = [
-                    {key: cookie[key] for key in fields if key in cookie}
-                    | ({"sameSite": cookie["sameSite"]} if cookie.get("sameSite") else {})
+                    {key: cookie[key] for key in _CARRIED_FIELDS if cookie.get(key) is not None}
                     for cookie in result["cookies"]
                 ]
 
@@ -1110,9 +1123,10 @@ class AsyncSession:
         With a proxy pool every proxy has its own cookie jar; all of them are returned.
         """
         engine = self._engine
+        # Cookies kept through a browser replacement and not yet back in a new context.
+        cookies: list[dict] = [cookie for kept in self._carried.values() for cookie in kept]
         if not (engine and engine.alive and self._bound == engine.generation):
-            return []
-        cookies: list[dict] = []
+            return cookies
         for context in tuple(self._contexts.values()):
             result = await engine.cdp.send("Storage.getCookies", {"browserContextId": context})
             cookies.extend(result["cookies"])

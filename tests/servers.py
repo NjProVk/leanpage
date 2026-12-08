@@ -40,6 +40,30 @@ PIXEL = base64.b64decode(
 )
 
 
+# Ports Chromium refuses to connect to (net/base/port_util.cc). The system may hand one out
+# for port 0, and a page there would fail with ERR_UNSAFE_PORT.
+_UNSAFE_PORTS = frozenset(
+    {
+        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95,
+        101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161,
+        179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563,
+        587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060,
+        5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+    }
+)  # fmt: skip
+
+
+async def _listen(client, ssl=None):
+    """A loopback server on a free port that Chromium agrees to use."""
+    while True:
+        server = await asyncio.start_server(client, "127.0.0.1", 0, ssl=ssl)
+        port = server.sockets[0].getsockname()[1]
+        if port not in _UNSAFE_PORTS:
+            return server, port
+        server.close()
+        await server.wait_closed()
+
+
 class Origin:
     """A tiny site: JS-rendered content, a second host name, echo, cookies, slow parts."""
 
@@ -58,8 +82,7 @@ class Origin:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(*certificate)
             self.scheme = "https"
-        self._server = await asyncio.start_server(self._client, "127.0.0.1", 0, ssl=context)
-        self.port = self._server.sockets[0].getsockname()[1]
+        self._server, self.port = await _listen(self._client, ssl=context)
         return self
 
     def url(self, path: str = "/", host: str = "127.0.0.1") -> str:
@@ -363,8 +386,7 @@ class AuthProxy:
         self._tasks: set[asyncio.Task] = set()
 
     async def start(self) -> "AuthProxy":
-        self._server = await asyncio.start_server(self._client, "127.0.0.1", 0)
-        self.port = self._server.sockets[0].getsockname()[1]
+        self._server, self.port = await _listen(self._client)
         return self
 
     def url(self, user: str | None = None) -> str:
