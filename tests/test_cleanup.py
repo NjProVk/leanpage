@@ -59,7 +59,7 @@ def test_cancelled_requests_leave_no_tabs():
     run(scenario)
 
 
-def test_recovers_after_chromium_dies():
+def test_recovers_after_chromium_dies(caplog):
     seen = {}
 
     async def scenario(origin):
@@ -78,8 +78,10 @@ def test_recovers_after_chromium_dies():
             assert_gone(*first)
             assert await session.get_cookies() == [], "a new browser has a new, empty context"
 
-    run(scenario)
+    with caplog.at_level(logging.WARNING, logger="leanpage"):
+        run(scenario)
     assert_gone(*seen["chromium"])
+    assert "Chromium exited by itself" in caplog.text, "the crash leaves a trace in the log"
 
 
 def test_stopping_right_after_the_start_is_quiet(caplog):

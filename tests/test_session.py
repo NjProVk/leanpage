@@ -183,6 +183,9 @@ def test_proxy_failures_are_proxy_errors():
 def test_timeouts():
     async def scenario(origin):
         async with AsyncSession(mode="full", timeout=20) as session:  # Waits for `load`.
+            # A cold start of Chromium is outside any request's budget; on a slow CI machine
+            # it alone could pass the wall-clock bound below.
+            await session.warm()
             started = time.perf_counter()
             with pytest.raises(RequestTimeout) as raised:
                 await session.get(origin.url("/hang"), timeout=1.5)

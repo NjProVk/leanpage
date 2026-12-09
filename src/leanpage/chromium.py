@@ -24,6 +24,7 @@ from .workers import Workers
 
 log = logging.getLogger(__name__)
 _root_notice = False  # Said once per process, not once per browser start.
+STARTUP_TIMEOUT = 60.0  # Seconds a cold Chromium start may take.
 
 
 def _diagnosis(profile: Path) -> str:
@@ -491,7 +492,9 @@ class Chromium:
             self._watchdog.guard(self.process.pid)
             (profile / PID).write_text(str(self.process.pid), encoding="ascii")
             try:
-                async with compat.timeout(self.timeout):
+                # A cold start on a busy machine can take long: the start gets its own budget,
+                # not one meant for a protocol call.
+                async with compat.timeout(max(self.timeout, STARTUP_TIMEOUT)):
                     port_file = profile / "DevToolsActivePort"
                     while True:
                         if self.process.poll() is not None:
@@ -520,8 +523,9 @@ class Chromium:
                                 return self.cdp
                         await asyncio.sleep(0.01)  # Startup is on every cold request's path.
             except TimeoutError:
+                waited = max(self.timeout, STARTUP_TIMEOUT)
                 raise LeanpageError(
-                    f"Chromium was not ready within {self.timeout:g} s" + _diagnosis(profile)
+                    f"Chromium was not ready within {waited:g} s" + _diagnosis(profile)
                 ) from None
         except BaseException:
             await self.close()
@@ -537,6 +541,15 @@ class Chromium:
             raise
 
     async def _close(self) -> None:
+        died = (self.process is not None and self.process.poll() is not None) or (
+            self.cdp is not None and self.cdp._closed
+        )
+        if died and self._profile:
+            # It went away on its own: what it said goes to the log before its profile does.
+            said = _diagnosis(Path(self._profile.name))
+            log.warning(
+                "Chromium exited by itself (code %s)%s", self.process and self.process.poll(), said
+            )
         try:
             if self.workers:
                 with contextlib.suppress(Exception):
