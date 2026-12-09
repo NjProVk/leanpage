@@ -257,3 +257,37 @@ def test_sweep_spares_live_and_foreign_directories():
         shutil.rmtree(foreign, ignore_errors=True)
         shutil.rmtree(dead.path, ignore_errors=True)
     assert not profiles()
+
+
+def test_a_second_start_repeats_no_probe_and_no_sweep(monkeypatch, tmp_path):
+    # The User-Agent probe opens a renderer and loads a page; the sweep lists the whole
+    # temp folder; the helper scan reads all of /proc. Once per process is enough, and the
+    # scan only matters when we are PID 1 and adopt Chromium's crash handler.
+    from leanpage import chromium as chromium_module
+
+    probes, sweeps, scans = [], [], []
+    probe, sweep = chromium_module.Chromium._probe_identity, storage.sweep_stale
+
+    async def counted_probe(self):
+        probes.append(1)
+        return await probe(self)
+
+    def counted_sweep(root):
+        sweeps.append(root)
+        return sweep(root)
+
+    monkeypatch.setattr(chromium_module, "_IDENTITIES", {})
+    monkeypatch.setattr(storage, "_SWEPT", {})
+    monkeypatch.setattr(chromium_module.Chromium, "_probe_identity", counted_probe)
+    monkeypatch.setattr(storage, "sweep_stale", counted_sweep)
+    monkeypatch.setattr(chromium_module, "adopted_helpers", lambda *args: scans.append(1) or [])
+
+    for _ in range(2):  # Two event loops: two engines, two Chromium starts.
+
+        async def scenario(origin):
+            async with AsyncSession() as session:
+                assert (await session.get(origin.url("/"))).ok
+
+        run(scenario)
+    assert len(probes) == 1 and len(sweeps) == 1
+    assert scans == ([1, 1] if os.getpid() == 1 else [])

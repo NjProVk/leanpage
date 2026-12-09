@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import contextlib
+import copy
 import logging
 import os
 import shutil
@@ -180,6 +181,11 @@ def find_browser(executable: str | Path | None = None) -> str:
 _REMOVAL_PAUSES = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.0)
 
 
+# The User-Agent profile of each browser build this process has started: (executable,
+# product, headless) -> profile. Reading it costs a tab and a page load.
+_IDENTITIES: dict[tuple, dict] = {}
+
+
 class Chromium:
     def __init__(
         self,
@@ -207,6 +213,7 @@ class Chromium:
         self.sandbox = sandbox
         self._watchdog: Watchdog | None = None
         self._adopted: list[int] = []
+        self._binary = ""  # The executable started, once it is.
         self.executable = executable
         self.headless = headless
         self.proxy = proxy
@@ -230,88 +237,95 @@ class Chromium:
         self._close_task: asyncio.Task | None = None
 
     async def native_user_agent(self) -> dict:
-        """Read real UA-CH once from a locally fulfilled secure page; no external request."""
+        """Read real UA-CH once from a locally fulfilled secure page; no external request.
+        The process keeps it per browser build, so a restarted Chromium is not asked again."""
         async with self._identity_lock:
             if self._user_agent_profile is not None:
                 return self._user_agent_profile
-            cdp = self.cdp
-            target = await cdp.send("Target.createTarget", {"url": "about:blank"})
-            target_id = target["targetId"]
-            removers = []
-            navigation = None
-            try:
-                attached = await cdp.send(
-                    "Target.attachToTarget",
-                    {
-                        "targetId": target_id,
-                        "flatten": True,
-                    },
+            version = await self.cdp.send("Browser.getVersion")
+            key = (self._binary, version.get("product"), self.headless)
+            if key not in _IDENTITIES:
+                _IDENTITIES[key] = await self._probe_identity()
+            self._user_agent_profile = copy.deepcopy(_IDENTITIES[key])
+            return self._user_agent_profile
+
+    async def _probe_identity(self) -> dict:
+        """Open a tab on a page served from here and read what this Chromium reports."""
+        cdp = self.cdp
+        target = await cdp.send("Target.createTarget", {"url": "about:blank"})
+        target_id = target["targetId"]
+        removers = []
+        navigation = None
+        try:
+            attached = await cdp.send(
+                "Target.attachToTarget",
+                {
+                    "targetId": target_id,
+                    "flatten": True,
+                },
+            )
+            session = attached["sessionId"]
+            requests: asyncio.Queue = asyncio.Queue()
+            loaded = asyncio.Event()
+            removers.append(cdp.on("Fetch.requestPaused", requests.put_nowait, session))
+            removers.append(cdp.on("Page.loadEventFired", lambda _: loaded.set(), session))
+            await cdp.send("Page.enable", session=session)
+            await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}, session)
+            async with compat.timeout(self.timeout):
+                navigation = asyncio.create_task(
+                    cdp.send(
+                        "Page.navigate",
+                        {
+                            "url": "https://leanpage.invalid/",
+                        },
+                        session,
+                    )
                 )
-                session = attached["sessionId"]
-                requests: asyncio.Queue = asyncio.Queue()
-                loaded = asyncio.Event()
-                removers.append(cdp.on("Fetch.requestPaused", requests.put_nowait, session))
-                removers.append(cdp.on("Page.loadEventFired", lambda _: loaded.set(), session))
-                await cdp.send("Page.enable", session=session)
-                await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]}, session)
-                async with compat.timeout(self.timeout):
-                    navigation = asyncio.create_task(
-                        cdp.send(
-                            "Page.navigate",
-                            {
-                                "url": "https://leanpage.invalid/",
-                            },
-                            session,
-                        )
-                    )
-                    request = await requests.get()
-                    await cdp.send(
-                        "Fetch.fulfillRequest",
-                        {
-                            "requestId": request["requestId"],
-                            "responseCode": 200,
-                            "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
-                            "body": base64.b64encode(
-                                b"<!doctype html><title>Bootstrap</title>"
-                            ).decode(),
-                        },
-                        session,
-                    )
-                    await navigation
-                    await loaded.wait()
-                    result = await cdp.send(
-                        "Runtime.evaluate",
-                        {
-                            "expression": """(async () => ({
-                          userAgent: navigator.userAgent, platform: navigator.platform,
-                          metadata: await navigator.userAgentData.getHighEntropyValues([
-                            'architecture', 'bitness', 'model', 'platformVersion',
-                            'uaFullVersion', 'fullVersionList', 'wow64'])
-                        }))()""",
-                            "awaitPromise": True,
-                            "returnByValue": True,
-                        },
-                        session,
-                    )
-                    if "exceptionDetails" in result:
-                        raise LeanpageError("Cannot read native User-Agent metadata")
-                    identity = result["result"]["value"]
-                    metadata = identity.pop("metadata")
-                    metadata["fullVersion"] = metadata.pop("uaFullVersion")
-                    identity["userAgentMetadata"] = metadata
-                    identity["userAgent"] = identity["userAgent"].replace(
-                        "HeadlessChrome/", "Chrome/"
-                    )
-                    self._user_agent_profile = identity
-                    return identity
-            finally:
-                for remove in removers:
-                    remove()
-                if navigation and not navigation.done():
-                    navigation.cancel()
-                    await asyncio.gather(navigation, return_exceptions=True)
-                with contextlib.suppress(Exception):
-                    await cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=2)
+                request = await requests.get()
+                await cdp.send(
+                    "Fetch.fulfillRequest",
+                    {
+                        "requestId": request["requestId"],
+                        "responseCode": 200,
+                        "responseHeaders": [{"name": "Content-Type", "value": "text/html"}],
+                        "body": base64.b64encode(
+                            b"<!doctype html><title>Bootstrap</title>"
+                        ).decode(),
+                    },
+                    session,
+                )
+                await navigation
+                await loaded.wait()
+                result = await cdp.send(
+                    "Runtime.evaluate",
+                    {
+                        "expression": """(async () => ({
+                      userAgent: navigator.userAgent, platform: navigator.platform,
+                      metadata: await navigator.userAgentData.getHighEntropyValues([
+                        'architecture', 'bitness', 'model', 'platformVersion',
+                        'uaFullVersion', 'fullVersionList', 'wow64'])
+                    }))()""",
+                        "awaitPromise": True,
+                        "returnByValue": True,
+                    },
+                    session,
+                )
+                if "exceptionDetails" in result:
+                    raise LeanpageError("Cannot read native User-Agent metadata")
+                identity = result["result"]["value"]
+                metadata = identity.pop("metadata")
+                metadata["fullVersion"] = metadata.pop("uaFullVersion")
+                identity["userAgentMetadata"] = metadata
+                identity["userAgent"] = identity["userAgent"].replace("HeadlessChrome/", "Chrome/")
+                return identity
+        finally:
+            for remove in removers:
+                remove()
+            if navigation and not navigation.done():
+                navigation.cancel()
+                await asyncio.gather(navigation, return_exceptions=True)
+            with contextlib.suppress(Exception):
+                await cdp.send("Target.closeTarget", {"targetId": target_id}, timeout=2)
 
     async def _load_extensions(self) -> None:
         """Prefer a confirmed CDP install; older unbranded builds load via their CLI."""
@@ -367,6 +381,7 @@ class Chromium:
 
     async def start(self) -> CDP:
         executable = find_browser(self.executable)
+        self._binary = executable
         if self.font_preferences:
             self.font_preferences.validate()
         if relay_needed(self.proxy, self.resolver):
@@ -494,9 +509,11 @@ class Chromium:
                                 await self.cdp.send(
                                     "Browser.setDownloadBehavior", {"behavior": "deny"}
                                 )
-                                self._adopted = await asyncio.to_thread(
-                                    adopted_helpers, profile, self.process.pid
-                                )
+                                # Only PID 1 adopts Chromium's detached crash handler.
+                                if os.getpid() == 1:
+                                    self._adopted = await asyncio.to_thread(
+                                        adopted_helpers, profile, self.process.pid
+                                    )
                                 if self.extensions:
                                     await self._load_extensions()
                                 self.workers = Workers(self.cdp)

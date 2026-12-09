@@ -109,6 +109,11 @@ def _remove_patiently(path: Path) -> None:
             time.sleep(pause)
 
 
+# When this process last swept each temp folder for profiles that dead processes left.
+_SWEPT: dict[Path, float] = {}
+_SWEEP_EVERY = 3600.0
+
+
 class ProfileDirectory:
     """Own exactly one generated child; never remove a caller-supplied parent directory."""
 
@@ -116,7 +121,10 @@ class ProfileDirectory:
         chosen = parent or os.environ.get("LEANPAGE_TEMP_DIR") or tempfile.gettempdir()
         self.root = Path(chosen).expanduser().resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        if reclaim:
+        # Once an hour per folder: every Chromium start would list a whole temp folder,
+        # and a long-running service still clears what processes that died left.
+        if reclaim and time.monotonic() - _SWEPT.get(self.root, -_SWEEP_EVERY) >= _SWEEP_EVERY:
+            _SWEPT[self.root] = time.monotonic()
             sweep_stale(self.root)
         self.path = Path(tempfile.mkdtemp(prefix="leanpage-", dir=self.root)).resolve()
         self.name = str(self.path)
