@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import itertools
 import time
 from collections.abc import Iterable
 from http.cookiejar import Cookie
@@ -79,6 +80,8 @@ class AsyncBrowser:
         self.proxy = Proxy.parse(proxy) if proxy else None
         # Pages give input with a person's paths and timing; each page can change it.
         self.humanize = bool(humanize)
+        self._seed = seed  # With a seed, each page moves the mouse the same way every run.
+        self._seeds = itertools.count()
         # DNS servers instead of the system's: "1.1.1.1", a list, or "https://.../dns-query".
         self.resolver = Resolver(dns) if dns else None
         self._relay: Relay | None = None  # Only in a pool: the pool's processes are shared.
@@ -362,6 +365,7 @@ class AsyncBrowser:
             file_filter=self.file_filter,
             dialogs=self.dialogs,
             humanize=self.humanize,
+            seed=None if self._seed is None else f"{self._seed}:{next(self._seeds)}",
         )
         try:
             await page._initialize(self.fingerprint, self.init_scripts, identity)

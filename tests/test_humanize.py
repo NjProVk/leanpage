@@ -1,5 +1,6 @@
 """humanize=True: a person's mouse paths, clicks, typing and wheel; keys and buttons held."""
 
+import asyncio
 import json
 import random
 import re
@@ -99,6 +100,24 @@ def test_a_visit_looks_around_inside_the_page():
         assert any(step[0] == "wheel" for step in steps)
         assert all(0 < x < 1344 and 0 < y < 670 for _, x, y in moves)
         assert sum(step[1] for step in steps if step[0] == "pause") <= 3
+
+
+def test_a_busy_page_does_not_bunch_the_moves_up():
+    async def scenario():
+        times = []
+
+        async def send(method, params):
+            times.append(asyncio.get_running_loop().time())
+            if len(times) == 3:
+                await asyncio.sleep(0.15)  # The page is busy for a moment.
+
+        state = human.InputState(random.Random(3))
+        state.position = (10, 10)
+        await human.glide(send, state, 600, 400, 50, (1344, 670))
+        gaps = [later - earlier for earlier, later in pairwise(times)]
+        assert min(gaps[3:]) >= 0.004, "moves behind time still keep their pauses"
+
+    asyncio.run(scenario())
 
 
 # What a page sees.
@@ -248,5 +267,53 @@ def test_browser_pages_take_humanize_from_the_browser():
                 seen = await page.evaluate("seen")
         first = seen.index(_of(seen, "mousedown")[0])
         assert len(_of(seen[:first], "pointermove")) >= 5
+
+    run(scenario)
+
+
+def test_humanized_select_check_and_press_use_keys_and_the_mouse():
+    async def scenario(origin):
+        async with AsyncSession(humanize=True) as session:
+            async with await session.open(origin.url("/watch")) as page:
+                assert await page.select("#pick", "d") == ["d"]
+                await page.check("#hidden")  # Hidden itself: its label takes the click.
+                assert await page.evaluate("document.querySelector('#hidden').checked")
+                await page.press("#field", "a")
+                seen = await page.evaluate("seen")
+        arrows = [e["key"] for e in _of(seen, "keydown") if e["key"].startswith("Arrow")]
+        assert arrows == ["ArrowDown", "ArrowDown"], "Beta is disabled: Alpha, Gamma, Delta"
+        changes = [e["value"] for e in _of(seen, "change") if e["target"] == "pick"]
+        assert changes[-1] == "d", "a trusted change event, as the keyboard makes"
+        assert any(e["target"] == "styled" for e in _of(seen, "mousedown"))
+        first_key = seen.index(next(e for e in _of(seen, "keydown") if e["key"] == "a"))
+        assert any(e["target"] == "field" for e in _of(seen[:first_key], "mousedown"))
+
+    run(scenario)
+
+
+def test_humanized_scrolling_in_a_frame_scrolls_the_frame():
+    async def scenario(origin):
+        async with AsyncSession(humanize=True) as session:
+            async with await session.open(origin.url("/watch-frame")) as page:
+                frame = await page.frame("#box")
+                await frame.scroll(dy=300)
+                assert await frame.evaluate("scrollY") > 0
+                assert await page.evaluate("scrollY") == 0, "the page around it stays put"
+
+    run(scenario)
+
+
+def test_the_same_seed_moves_the_same_way():
+    async def moves(origin, seed):
+        async with AsyncSession(humanize=True, seed=seed) as session:
+            async with await session.open(origin.url("/watch")) as page:
+                await page.click("#target")
+                seen = await page.evaluate("seen")
+        return [(e["x"], e["y"]) for e in _of(seen, "pointermove")]
+
+    async def scenario(origin):
+        first, again, other = [await moves(origin, seed) for seed in (7, 7, 8)]
+        assert first == again and len(first) >= 5
+        assert first != other
 
     run(scenario)

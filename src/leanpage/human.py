@@ -242,7 +242,9 @@ async def glide(
     loop = asyncio.get_running_loop()
     when = loop.time()
     for px, py, pause in path(state.position, (x, y), width, state.random, viewport):
-        when += pause
+        # From the later of plan and now: a move behind time keeps its pause rather than
+        # going out at once with the others, a burst no hand makes.
+        when = max(when, loop.time()) + pause
         if until is not None and when > until:
             return
         await _at(when)
@@ -269,9 +271,10 @@ async def turn_wheel(
 ) -> None:
     """Scroll about `distance` pixels with the wheel where the mouse is."""
     x, y = state.position
-    when = asyncio.get_running_loop().time()
+    loop = asyncio.get_running_loop()
+    when = loop.time()
     for delta, pause in wheel_steps(distance, state.random):
-        when += pause
+        when = max(when, loop.time()) + pause
         if until is not None and when > until:
             return
         await _at(when)

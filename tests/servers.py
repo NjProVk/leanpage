@@ -368,6 +368,11 @@ document.querySelector('#file').addEventListener('change', e => {{
 <button id="target" style="position:absolute;left:300px;top:200px;width:121px;height:41px"
   >Go</button>
 <input id="field" style="position:absolute;left:300px;top:300px">
+<select id="pick" style="position:absolute;left:700px;top:200px">
+<option value="a">Alpha</option><option value="b" disabled>Beta</option>
+<option value="c">Gamma</option><option value="d">Delta</option></select>
+<label id="styled" style="position:absolute;left:700px;top:300px">
+<input type="checkbox" id="hidden" style="display:none">styled</label>
 <button id="far" style="position:absolute;left:300px;top:2400px"
   onclick="this.textContent = 'far clicked'">far</button>
 <pre id="seen"></pre><div style="height:4000px"></div>
@@ -375,17 +380,23 @@ document.querySelector('#file').addEventListener('change', e => {{
 window.seen = [];
 const counts = {};
 for (const type of ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mouseup',
-                    'click', 'keydown', 'keyup', 'wheel']) {
+                    'click', 'keydown', 'keyup', 'wheel', 'change']) {
   addEventListener(type, e => {
     if (!e.isTrusted) return;
     seen.push({type, t: e.timeStamp, x: e.clientX, y: e.clientY, buttons: e.buttons,
                pressure: e.pressure ?? null, key: e.key ?? null, shift: e.shiftKey,
-               repeat: e.repeat ?? null, dy: e.deltaY ?? null, target: e.target.id || ''});
+               repeat: e.repeat ?? null, dy: e.deltaY ?? null, target: e.target.id || '',
+               value: e.target.value ?? null});
     counts[type] = (counts[type] || 0) + 1;
     document.querySelector('#seen').textContent = JSON.stringify(counts);
   }, true);
 }
 </script></body></html>"""
+            return _response(200, page, [html])
+        if path == "/watch-frame":  # A short page around a frame that scrolls on its own.
+            page = b"""<!doctype html><html><body style="margin:0">
+<iframe id="box" src="/tall" style="position:absolute;left:400px;top:100px;border:0"
+  width="400" height="300"></iframe><div style="height:1200px"></div></body></html>"""
             return _response(200, page, [html])
         if path == "/inner":
             page = b"""<!doctype html><html><head><title>Inner</title></head>

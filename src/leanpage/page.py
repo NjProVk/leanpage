@@ -5,6 +5,7 @@ import fnmatch
 import inspect
 import json
 import logging
+import random
 import re
 import time
 from collections.abc import Iterable
@@ -50,13 +51,16 @@ class AsyncPage(Actions):
         file_filter=None,
         dialogs="accept",
         humanize: bool = False,
+        seed: str | None = None,
     ):
         if file_filter is not None and not callable(file_filter):
             raise TypeError("file_filter must be a function that takes a file:// address")
         self._cdp = cdp
         # Input as a person gives it (see human.py); each input method can say otherwise.
         self.humanize = bool(humanize)
-        self.input_state = InputState()  # Where the mouse is, what is held: frames share it.
+        # Where the mouse is and what is held, which frames share; with a seed, the same
+        # paths and pauses every time.
+        self.input_state = InputState(random.Random(seed) if seed is not None else None)
         self.target_id = target
         self.session_id = session
         self.timeout = timeout
@@ -659,6 +663,24 @@ class AsyncFrame(Actions):
     @property
     def _top(self) -> AsyncPage:
         return self.page
+
+    async def _area(self) -> tuple[float, float, float, float]:
+        """Where the frame shows in the page's window: its <iframe>'s box, cut to the
+        window; the whole window when the frame is out of sight."""
+        width, height = await self._view()
+        outer: Actions = self.parent or self.page
+        owner = await outer._send("DOM.getFrameOwner", {"frameId": self.id})
+        quads = (
+            await outer._send("DOM.getContentQuads", {"backendNodeId": owner["backendNodeId"]})
+        )["quads"]
+        if not quads:
+            return 0.0, 0.0, width, height
+        left, top = await outer._offset()
+        xs, ys = [x + left for x in quads[0][0::2]], [y + top for y in quads[0][1::2]]
+        box = (max(min(xs), 0), max(min(ys), 0), min(max(xs), width), min(max(ys), height))
+        if box[2] - box[0] < 1 or box[3] - box[1] < 1:
+            return 0.0, 0.0, width, height
+        return box
 
     @property
     def timeout(self) -> float:

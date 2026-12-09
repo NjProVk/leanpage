@@ -94,6 +94,20 @@ def _inside(point: tuple[float, float], quad: list[float]) -> bool:
     return len(sides) <= 1
 
 
+# Whether `e` takes typing: a click puts the caret there, and nothing else happens.
+_EDITABLE = """e.isContentEditable || e instanceof HTMLTextAreaElement
+                  || (e instanceof HTMLInputElement && !['checkbox', 'radio', 'button',
+                      'submit', 'reset', 'file', 'image', 'color', 'range', 'hidden']
+                      .includes(e.type))"""
+# The label a hidden, styled checkbox is clicked through, or null.
+_LABEL = """(() => {
+  const e = document.querySelector(SELECTOR);
+  const label = e.labels?.[0] ?? e.closest('label');
+  const r = label?.getBoundingClientRect();
+  return label && r.width > 0 && r.height > 0 ? label : null;
+})()"""
+
+
 def _script(template: str, **values) -> str:
     """Put JSON values into a script template; user data is never rewritten afterwards."""
     pattern = r"\b(?:" + "|".join(map(re.escape, values)) + r")\b"
@@ -232,8 +246,10 @@ class Actions:
         view = (await self._input("Page.getLayoutMetrics", {}))["cssVisualViewport"]
         return view["clientWidth"], view["clientHeight"]
 
-    async def _found(self, selector: str, group: str) -> str:
-        found = await self._object(f"document.querySelector({json.dumps(selector)})", group)
+    async def _found(self, selector: str, group: str, expression: str | None = None) -> str:
+        """The first matching element, or the one `expression` gives, as a remote object."""
+        expression = expression or f"document.querySelector({json.dumps(selector)})"
+        found = await self._object(expression, group)
         if found is None:
             raise LeanpageError(f"No element matches {selector!r}")
         return found
@@ -249,12 +265,12 @@ class Actions:
         return None
 
     async def _point(
-        self, selector: str, group: str, like_a_person: bool = False
+        self, selector: str, group: str, like_a_person: bool = False, expression=None
     ) -> tuple[int, int, list[float]]:
         """Where the mouse goes on the first matching element, after scrolling to it, and
         the element's box. The middle; with humanize, somewhere around the middle of the
         part that shows, after turning the wheel to it."""
-        found = await self._found(selector, group)
+        found = await self._found(selector, group, expression)
         if like_a_person and self._top is self:
             await self._wheel_into_view(found)
         else:
@@ -274,17 +290,25 @@ class Actions:
         x, y = human.spot(quad, self._state.random)
         return x, y, quad
 
-    async def _mouse_in(self, width: float, height: float) -> None:
-        """Make sure the mouse is over the page's window, as it is when a person scrolls."""
+    async def _area(self) -> tuple[float, float, float, float]:
+        """Where this document shows in the page's window: left, top, right, bottom."""
+        width, height = await self._view()
+        return 0.0, 0.0, width, height
+
+    async def _mouse_over(self, area: tuple[float, float, float, float]) -> None:
+        """Make sure the mouse is over an area of the window, as it is when a person turns
+        the wheel there: a wheel turns whatever is under the mouse."""
         state = self._state
-        x, y = state.position or (-1, -1)
-        if 0 <= x < width and 0 <= y < height:
-            return
-        x, y = human.entry((width, height), (width / 2, height / 2), state.random)
+        left, top, right, bottom = area
+        if state.position is not None:
+            x, y = state.position
+            if left <= x < right and top <= y < bottom:
+                return
+        x, y = human.spot([left, top, right, top, right, bottom, left, bottom], state.random)
         if state.position is None:
             await human.jump(self._input, state, x, y)  # Where the mouse is first seen.
         else:
-            await human.glide(self._input, state, x, y, 200, (width, height))
+            await human.glide(self._input, state, x, y, right - left, await self._view())
 
     async def _still(self, found: str) -> None:
         """Wait until a scroll has come to rest: the element stops moving."""
@@ -302,7 +326,7 @@ class Actions:
         its own), it is scrolled into view directly, as without humanize."""
         state = self._state
         width, height = await self._view()
-        await self._mouse_in(width, height)
+        await self._mouse_over((0.0, 0.0, width, height))
         before = None
         for _ in range(4):
             quad = await self._quad(found)
@@ -322,13 +346,13 @@ class Actions:
             await self._still(found)
         await self._send("DOM.scrollIntoViewIfNeeded", {"objectId": found})
 
-    async def _reach(self, selector: str, like_a_person: bool) -> None:
+    async def _reach(self, selector: str, like_a_person: bool, expression=None) -> None:
         """Bring the mouse onto the first matching element: straight to its middle, or
         along a hand's path to some point of it. A person's mouse that is on the element
         already stays where it is."""
         group = f"leanpage-{next(_groups)}"
         try:
-            x, y, quad = await self._point(selector, group, like_a_person)
+            x, y, quad = await self._point(selector, group, like_a_person, expression)
         finally:
             await self._release(group)
         state = self._state
@@ -366,6 +390,10 @@ class Actions:
         await self.wait_for(selector, visible=True, timeout=timeout)
         like_a_person = self._human(humanize)
         await self._reach(selector, like_a_person)
+        await self._clicks(button, count, like_a_person)
+
+    async def _clicks(self, button: str, count: int, like_a_person: bool) -> None:
+        """Press and release a button where the mouse is, `count` times."""
         state = self._state
         for click in range(1, count + 1):
             if like_a_person:
@@ -431,23 +459,25 @@ class Actions:
         await self.evaluate(_script("document.querySelector(SELECTOR).focus()", SELECTOR=selector))
 
     async def _click_into(self, selector: str, timeout: float | None) -> None:
-        """Give an element the focus as a person does, with a click, unless it has it; the
-        caret then goes to the end of what the field holds."""
+        """Give an element the focus as a person does: a field with a click, unless it has
+        the focus already, and the caret then goes to the end of what it holds. Anything
+        else (a button, a link) gets it as from the Tab key, so that nothing is clicked."""
         await self.wait_for(selector, timeout=timeout)
-        focused, visible = await self.evaluate(
+        focused, visible, editable = await self.evaluate(
             _script(
                 """(() => {
           const e = document.querySelector(SELECTOR);
           const r = e.getBoundingClientRect(), s = getComputedStyle(e);
           return [document.activeElement === e,
-                  r.width > 0 && r.height > 0 && s.visibility !== 'hidden'];
-        })()""",
+                  r.width > 0 && r.height > 0 && s.visibility !== 'hidden',
+                  EDITABLE];
+        })()""".replace("EDITABLE", _EDITABLE),
                 SELECTOR=selector,
             )
         )
         if focused:
             return
-        if not visible:
+        if not (visible and editable):
             await self.focus(selector, timeout=timeout)
             return
         await self.click(selector, timeout=timeout, humanize=True)
@@ -515,10 +545,14 @@ class Actions:
         """Press a key or a combination on an element, or on whatever has the focus.
 
         Keys are named as in the browser: "Enter", "Tab", "Escape", "ArrowDown", "a",
-        "Control+a", "Shift+Tab". With `humanize` each key stays down for a moment.
+        "Control+a", "Shift+Tab". With `humanize` each key stays down for a moment, and a
+        field gets the focus with a click.
         """
         if selector is not None:
-            await self.focus(selector, timeout=timeout)
+            if self._human(humanize):
+                await self._click_into(selector, timeout)
+            else:
+                await self.focus(selector, timeout=timeout)
         names = key.split("+") if key != "+" else ["+"]
         held = [_ALIASES.get(name, name) for name in names[:-1]]
         unknown = [name for name in held if name not in _MODIFIERS]
@@ -641,10 +675,13 @@ class Actions:
         label: str | list[str] | None = None,
         index: int | list[int] | None = None,
         timeout: float | None = None,
+        humanize: bool | None = None,
     ) -> list[str]:
         """Choose options of a <select> by value, by visible label or by position.
 
-        Lists choose several options of a multiple select. Returns the chosen values.
+        Lists choose several options of a multiple select. Returns the chosen values. With
+        `humanize` one option of a closed select is reached with the arrow keys, so the page
+        gets the input and change events a keyboard makes.
         """
         given = [
             (kind, item)
@@ -656,6 +693,10 @@ class Actions:
         kind, wanted = given[0]
         wanted = wanted if isinstance(wanted, list) else [wanted]
         await self.wait_for(selector, timeout=timeout)
+        if self._human(humanize) and len(wanted) == 1:
+            chosen = await self._select_by_keys(selector, kind, wanted[0])
+            if chosen is not None:
+                return chosen
         return await self.evaluate(
             _script(
                 """(() => {
@@ -682,7 +723,60 @@ class Actions:
             )
         )
 
-    async def _set_checked(self, selector: str, wanted: bool, timeout: float | None) -> None:
+    async def _select_by_keys(self, selector: str, kind: str, wanted) -> list[str] | None:
+        """Choose an option of a closed select as from the keyboard: the focus, then arrow
+        keys past the disabled options, as Chrome on Windows and Linux moves through them.
+        None where that does not apply: a multiple select, a disabled option, or a Mac,
+        where an arrow key opens the list instead."""
+        steps = await self.evaluate(
+            _script(
+                """(() => {
+          const e = document.querySelector(SELECTOR);
+          if (!(e instanceof HTMLSelectElement)) throw new Error('select() needs a <select>');
+          if (e.multiple || e.disabled || /Mac|iP/.test(navigator.platform)) return null;
+          const options = [...e.options];
+          const target = options.findIndex((o, i) =>
+            KIND === 'value' ? o.value === ITEM :
+            KIND === 'label' ? o.label.trim() === String(ITEM).trim() : i === ITEM);
+          if (target < 0) throw new Error(`No option with ${KIND} ${JSON.stringify(ITEM)}`);
+          const usable = options.map((o, i) => i).filter(i => !options[i].disabled);
+          const here = usable.indexOf(e.selectedIndex), there = usable.indexOf(target);
+          return here < 0 || there < 0 ? null : there - here;
+        })()""",
+                SELECTOR=selector,
+                KIND=kind,
+                ITEM=wanted,
+            )
+        )
+        if steps is None:
+            return None
+        rng = self._state.random
+        await self.focus(selector)
+        for step in range(abs(steps)):
+            if step:
+                await asyncio.sleep(human.key_gap(rng))
+            await self.press(None, "ArrowDown" if steps > 0 else "ArrowUp", humanize=True)
+        value = _script("document.querySelector(SELECTOR).value", SELECTOR=selector)
+        reached = await self.evaluate(value)
+        expected = await self.evaluate(
+            _script(
+                """(() => {
+          const options = [...document.querySelector(SELECTOR).options];
+          const found = options.find((o, i) =>
+            KIND === 'value' ? o.value === ITEM :
+            KIND === 'label' ? o.label.trim() === String(ITEM).trim() : i === ITEM);
+          return found.value;
+        })()""",
+                SELECTOR=selector,
+                KIND=kind,
+                ITEM=wanted,
+            )
+        )
+        return [reached] if reached == expected else None
+
+    async def _set_checked(
+        self, selector: str, wanted: bool, timeout: float | None, humanize: bool | None = None
+    ) -> None:
         await self.wait_for(selector, timeout=timeout)
         state = _script(
             """(() => {
@@ -697,8 +791,13 @@ class Actions:
         checked, visible = await self.evaluate(state)
         if checked == wanted:
             return
+        like_a_person = self._human(humanize)
         if visible:
-            await self.click(selector, timeout=timeout)
+            await self.click(selector, timeout=timeout, humanize=humanize)
+        elif like_a_person and await self.evaluate(_script(f"!!{_LABEL}", SELECTOR=selector)):
+            # Styled checkboxes hide the input itself; a person clicks its label.
+            await self._reach(selector, True, _script(_LABEL, SELECTOR=selector))
+            await self._clicks("left", 1, True)
         else:  # Styled checkboxes hide the input itself; its label takes the click.
             await self.evaluate(
                 _script("document.querySelector(SELECTOR).click()", SELECTOR=selector)
@@ -706,12 +805,16 @@ class Actions:
         if (await self.evaluate(state))[0] != wanted:
             raise LeanpageError(f"{selector!r} did not change: the page prevented it")
 
-    async def check(self, selector: str, *, timeout: float | None = None) -> None:
+    async def check(
+        self, selector: str, *, timeout: float | None = None, humanize: bool | None = None
+    ) -> None:
         """Make sure a checkbox or radio button is checked, clicking it if needed."""
-        await self._set_checked(selector, True, timeout)
+        await self._set_checked(selector, True, timeout, humanize)
 
-    async def uncheck(self, selector: str, *, timeout: float | None = None) -> None:
-        await self._set_checked(selector, False, timeout)
+    async def uncheck(
+        self, selector: str, *, timeout: float | None = None, humanize: bool | None = None
+    ) -> None:
+        await self._set_checked(selector, False, timeout, humanize)
 
     async def upload(self, selector: str, *paths: str | Path, timeout: float | None = None) -> None:
         """Choose files for an <input type=file>, as the file dialog would."""
@@ -752,7 +855,7 @@ class Actions:
         if not like_a_person:
             await self.evaluate(f"window.scrollBy({float(dx)}, {float(dy)})")
             return
-        await self._mouse_in(*await self._view())
+        await self._mouse_over(await self._area())
         if dy:
             await human.turn_wheel(self._input, self._state, dy)
         if dx:

@@ -16,6 +16,7 @@ session closes.
 
 import asyncio
 import contextlib
+import itertools
 import json as json_module
 import logging
 import os
@@ -425,6 +426,9 @@ class AsyncSession:
         self._mode = _mode(mode)
         # A person's input on open() pages, and a look around each page get() renders.
         self._humanize = bool(humanize)
+        # With `seed`, each page and tab moves the mouse the same way on every run.
+        self._seed = seed
+        self._seeds = itertools.count()
         self._wait_until = _wait_until(wait_until)
         self._blocked = _blocked(block_resources)
         self._block_urls = _urls(block_urls)
@@ -487,6 +491,10 @@ class AsyncSession:
         self._pages: set = set()  # Pages from open(), each holding a tab slot until closed.
         self._closed = False
         self._closing: asyncio.Task | None = None
+
+    def _next_seed(self) -> str | None:
+        """The seed of the next page's or tab's mouse and keys, from the session's `seed`."""
+        return None if self._seed is None else f"{self._seed}:{next(self._seeds)}"
 
     def _attach(self) -> Engine:
         if self._closed:
@@ -1348,6 +1356,7 @@ class AsyncSession:
                     block_resources=blocked,
                     proxy=proxy,
                     humanize=self._humanize if humanize is None else humanize,
+                    seed=self._next_seed(),
                 )
                 await page._initialize(None)
                 await self._dress(page, identity, persona)

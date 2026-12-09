@@ -5,6 +5,7 @@ import base64
 import contextlib
 import functools
 import json
+import random
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -190,7 +191,8 @@ class Tab:
         self._script: str | None = None  # The id of the persona's script on this target.
         self._removers: list = []
         # Where the mouse is on this tab: it stays there from one request to the next.
-        self.input_state = human.InputState()
+        seed = owner._next_seed() if hasattr(owner, "_next_seed") else None
+        self.input_state = human.InputState(random.Random(seed) if seed is not None else None)
         self._begin(None)
 
     def _begin(self, plan: Plan | None) -> None:
