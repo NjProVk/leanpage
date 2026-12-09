@@ -2,6 +2,7 @@
 
 import pytest
 
+import leanpage.cdp as cdp_module
 from helpers import Served, run
 from leanpage import AsyncSession, ProxyPool, Session, TrafficLimitExceeded
 from test_httpmode import needs_curl
@@ -61,3 +62,28 @@ def test_a_proxy_pool_records_what_each_proxy_carried():
     assert entry.received == response.transferred > 0
     assert spent["proxies"] == {entry.proxy: {"requests": 1, "received": entry.received}}
     assert "received" in pool.report().splitlines()[1]
+
+
+def test_counting_bytes_parses_no_response_headers(monkeypatch):
+    # responseReceived carries every header and the TLS details of every request; the
+    # count comes from the small dataReceived and loadingFinished events instead.
+    parsed = []
+    real_loads = cdp_module.json.loads
+
+    def loads(raw, *args, **kwargs):
+        message = real_loads(raw, *args, **kwargs)
+        parsed.append(message.get("method"))
+        return message
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            await session.get(origin.url("/"))  # The browser is up before counting starts.
+            monkeypatch.setattr(cdp_module.json, "loads", loads)
+            page = await session.get(
+                origin.url("/shop"), block_resources=(), block_urls=(), wait_until="load"
+            )
+        assert page.transferred > 1000
+        assert "Network.loadingFinished" in parsed
+        assert "Network.responseReceived" not in parsed
+
+    run(scenario)

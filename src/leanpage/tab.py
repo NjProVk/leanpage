@@ -269,7 +269,6 @@ class Tab:
         for method, callback in (
             ("Page.lifecycleEvent", self._lifecycle),
             ("Page.frameNavigated", self._navigated),
-            ("Network.responseReceived", self._received),
             ("Network.dataReceived", self._received),
             ("Network.loadingFinished", self._received),
             ("Page.javascriptDialogOpening", self._dialog),
@@ -282,8 +281,11 @@ class Tab:
         self._removers.append(lambda: cdp._reader.remove_done_callback(self._wake))
 
     def _received(self, event: dict) -> None:
-        """Count the network bytes of the page's requests: headers and bodies as they came.
-        Chromium sends these events anyway, as the Network domain is on (see below)."""
+        """Count the network bytes of the page's requests: bodies as they come, and each
+        request's total, headers included, once it has finished. Chromium sends these events
+        anyway, as the Network domain is on (see below). responseReceived is left alone: it
+        carries every header and the TLS details of each request, and only unfinished
+        requests would lose their headers' few hundred bytes without it."""
         request = event.get("requestId", "")
         if request in self._served:
             return  # Answered from memory: nothing came over the network.
