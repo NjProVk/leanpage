@@ -7,6 +7,21 @@
 Load web pages through a real Chrome the way you would call an HTTP client, on a server,
 through as many proxies as you have, without leftover processes or temporary folders.
 
+The same page rendered by each tool with the same Chrome 158, 40 loads, 8 at a time, on a
+GitHub runner:
+
+| | Pages per second | One page | Memory |
+| --- | --- | --- | --- |
+| leanpage | 22.6 | 66 ms | 476 MB |
+| Playwright | 12.5 | 179 ms | 628 MB |
+| Selenium | 10.6 | 102 ms | 1275 MB |
+| Crawlee, PlaywrightCrawler | 3.0 | 469 ms | 682 MB |
+
+A page that needs no rendering can skip the tab: `mode="http"` sends the request this Chrome
+would send, with its TLS handshake and its headers byte for byte, at 1852 pages per second
+in the same test. How it was measured, start-up times included:
+[docs/comparison.md](https://github.com/NjProVk/leanpage/blob/main/docs/comparison.md).
+
 ```bash
 pip install leanpage
 leanpage install        # only if the machine has no current Chrome
