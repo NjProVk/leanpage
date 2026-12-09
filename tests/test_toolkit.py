@@ -117,6 +117,48 @@ def test_blocking_stream_and_map():
                 break  # The rest is cancelled; closing the session must not wait for it.
 
 
+def test_response_headers_are_found_in_any_case():
+    from leanpage import Response
+
+    response = Response(
+        "https://example.com/", 200, {"content-type": "text/html", "x-id": "7"}, "", 0.0
+    )
+    headers = response.headers
+    assert headers["Content-Type"] == headers["content-type"] == "text/html"
+    assert "X-ID" in headers and headers.get("X-Id") == "7" and headers.get("Nope") is None
+    assert list(headers) == ["content-type", "x-id"], "names stay as they came: lower-case"
+    assert json.loads(json.dumps(headers)) == {"content-type": "text/html", "x-id": "7"}
+    headers["Set-Me"] = "1"
+    assert headers["set-me"] == "1"
+
+
+def test_a_slow_reader_holds_the_loads_back():
+    pulled = 0
+
+    def addresses(origin):
+        nonlocal pulled
+        for index in range(40):
+            pulled += 1
+            yield origin.url(f"/static-list?{index}")
+
+    async def scenario(origin):
+        async with AsyncSession(mode="raw") as session:
+            stream = session.stream(addresses(origin), concurrency=2)
+            await stream.__anext__()
+            await asyncio.sleep(1.5)  # A reader that takes its time.
+            assert pulled <= 8, f"{pulled} loads ran ahead of the reader"
+            await stream.aclose()
+
+    run(scenario)
+    pulled = 0
+    with Served() as origin:
+        with Session(mode="raw") as session:
+            for _url, _response in session.stream(addresses(origin), concurrency=2):
+                time.sleep(1.5)
+                break
+    assert pulled <= 10, f"{pulled} loads ran ahead of the blocking reader"
+
+
 def test_state_keeps_cookies_between_sessions(tmp_path):
     state = tmp_path / "state.json"
 

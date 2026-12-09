@@ -1162,8 +1162,9 @@ class AsyncSession:
         if concurrency < 1:
             raise ValueError("concurrency must be at least 1")
         source = enumerate(urls)
-        done: asyncio.Queue = asyncio.Queue()
-        finished = object()
+        # Bounded: a worker with a page the reader has not taken yet waits before it loads
+        # the next one, so a slow reader does not pile up pages in memory.
+        done: asyncio.Queue = asyncio.Queue(maxsize=concurrency)
 
         async def worker() -> None:
             # One shared iterator: each worker takes the next address when it is free.
@@ -1176,13 +1177,26 @@ class AsyncSession:
 
         workers = [asyncio.ensure_future(worker()) for _ in range(concurrency)]
         closer = asyncio.ensure_future(asyncio.gather(*workers, return_exceptions=True))
-        closer.add_done_callback(lambda _: done.put_nowait(finished))
+        taking: asyncio.Future | None = None
         try:
-            while (item := await done.get()) is not finished:
-                if isinstance(item[2], Exception) and not return_exceptions:
-                    raise item[2]
-                yield item
+            while True:
+                taking = asyncio.ensure_future(done.get())
+                await asyncio.wait({taking, closer}, return_when=asyncio.FIRST_COMPLETED)
+                last = not taking.done()
+                if last:  # Every worker is through: what is queued is all there is.
+                    taking.cancel()
+                    items = [done.get_nowait() for _ in range(done.qsize())]
+                else:
+                    items = [taking.result()]
+                for item in items:
+                    if isinstance(item[2], Exception) and not return_exceptions:
+                        raise item[2]
+                    yield item
+                if last:
+                    break
         finally:
+            if taking is not None:
+                taking.cancel()
             for task in workers:
                 task.cancel()
             await asyncio.gather(closer, return_exceptions=True)
@@ -1629,17 +1643,28 @@ class Session:
         """The items of the async generator `items()` makes, yielded on this thread."""
         if self._closed:
             raise BrowserClosedError("Session is closed; create a new one")
-        arrived: queue.Queue = queue.Queue()
+        # One item at a time: the loads wait while this thread is busy with the last one.
+        arrived: queue.Queue = queue.Queue(maxsize=1)
         finished = object()
+
+        async def hand(item) -> None:
+            while True:
+                try:
+                    arrived.put_nowait(item)
+                    return
+                except queue.Full:
+                    await asyncio.sleep(0.005)
 
         async def pump() -> None:
             try:
                 async for item in items():
-                    arrived.put(item)
+                    await hand(item)
+            except asyncio.CancelledError:
+                raise  # The reader went away: nobody waits for the rest.
             except BaseException as exc:  # Handed to the caller's thread to raise there.
-                arrived.put(_Raised(exc))
-            finally:
-                arrived.put(finished)
+                await hand(_Raised(exc))
+                return
+            await hand(finished)
 
         future = asyncio.run_coroutine_threadsafe(pump(), self._loop)
         try:

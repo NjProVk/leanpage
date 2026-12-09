@@ -14,6 +14,43 @@ _HEAD_END = re.compile(r"</head\s*>", re.IGNORECASE)
 _TITLE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
 
 
+class Headers(dict):
+    """Response headers: names are kept lower-case and found in any case, as requests and
+    httpx let you write `headers["Content-Type"]`. Still a dict, so it is JSON as it is."""
+
+    def __init__(self, items=(), **more):
+        super().__init__()
+        self.update(items, **more)
+
+    def __getitem__(self, name):
+        return super().__getitem__(name.lower())
+
+    def __setitem__(self, name, value):
+        super().__setitem__(name.lower(), value)
+
+    def __delitem__(self, name):
+        super().__delitem__(name.lower())
+
+    def __contains__(self, name):
+        return isinstance(name, str) and super().__contains__(name.lower())
+
+    def get(self, name, default=None):
+        return super().get(name.lower(), default) if isinstance(name, str) else default
+
+    def pop(self, name, *default):
+        return super().pop(name.lower(), *default)
+
+    def setdefault(self, name, default=None):
+        return super().setdefault(name.lower(), default)
+
+    def update(self, items=(), **more):
+        for name, value in dict(items, **more).items():
+            self[name] = value
+
+    def copy(self) -> "Headers":
+        return Headers(self)
+
+
 def charset_of(body: bytes, content_type: str = "") -> str:
     """The encoding of a raw body: the header's charset, a byte order mark, a <meta>, UTF-8.
 
@@ -138,7 +175,7 @@ class Response:
     ):
         self.url = url
         self.status_code = status_code
-        self.headers = headers
+        self.headers = Headers(headers)
         self.text = text
         self.elapsed = elapsed
         self.complete = complete
