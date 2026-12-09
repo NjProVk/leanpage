@@ -27,6 +27,7 @@ _EXPORTS = {
     "Retry": ".retry",
     "RequestOptions": ".options",
     "RateLimit": ".retry",
+    "StaticCache": ".staticcache",
     "TRACKERS": ".blocking",
     "configure": ".engine",
     "stats": ".engine",

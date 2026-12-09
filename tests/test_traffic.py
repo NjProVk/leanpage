@@ -45,6 +45,7 @@ def test_stats_add_up_per_mode_and_the_budget_stops_new_requests():
             "left": 0,
             "modes": {"raw": first.transferred},
             "proxies": {"direct": {"requests": 1, "received": first.transferred}},
+            "static_cache": None,
         }
 
     run(scenario)

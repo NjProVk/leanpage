@@ -52,6 +52,8 @@ from .proxy import Proxy
 from .proxypool import ProxyPool
 from .response import Response, decode
 from .retry import RateLimit, Retry, is_transient
+from .staticcache import StaticCache
+from .staticcache import shared as shared_cache
 from .tab import BLOCKABLE, EARLY, LIFECYCLE, SCREEN, Plan, Tab, fold
 
 if TYPE_CHECKING:
@@ -113,6 +115,7 @@ _SESSION_OPTIONS = frozenset(
         "dev_cache_ttl",
         "max_bytes",
         "detect_blocks",
+        "static_cache",
         "base_url",
         "rate_limit",
         "viewport",
@@ -356,6 +359,10 @@ class AsyncSession:
                      captcha, ...; see `leanpage.blocks`). `response.blocked` names it; such
                      an answer is retried like a failed one (`Retry.blocks`), and a pool's
                      proxy rests for that site only.
+    static_cache     True, or a `StaticCache` shared by several sessions: scripts, styles,
+                     fonts and images that their servers mark as never changing are kept in
+                     memory and served to later page loads without a request. Kept per
+                     proxy and per site of the page. Off by default.
     max_bytes        a traffic budget: once the session's responses have brought this many
                      bytes (see `Response.transferred`), it refuses to start more requests
                      with `TrafficLimitExceeded`. `stats()` shows what was spent.
@@ -395,6 +402,7 @@ class AsyncSession:
         dev_cache_ttl: float | None = None,
         max_bytes: int | None = None,
         detect_blocks: bool = False,
+        static_cache=None,
     ):
         self._mode = _mode(mode)
         self._wait_until = _wait_until(wait_until)
@@ -432,6 +440,13 @@ class AsyncSession:
             raise ValueError("max_bytes must be a whole number of bytes, 0 or more")
         self._max_bytes = max_bytes
         self._detect_blocks = bool(detect_blocks)
+        if static_cache is True:
+            static_cache = shared_cache()
+        elif static_cache is False:
+            static_cache = None
+        if static_cache is not None and not isinstance(static_cache, StaticCache):
+            raise TypeError("static_cache takes True or a StaticCache")
+        self._static = static_cache
         # Responses and the bytes they brought: in all, per mode and per proxy.
         self._traffic: dict = {"requests": 0, "received": 0, "modes": Counter(), "proxies": {}}
         self._auto_zone = timezone == "auto"
@@ -669,6 +684,7 @@ class AsyncSession:
             extract=extract,
             fetch_from=fetch_from,
             stop_when=stop_when,
+            static_cache=self._static,
         )
 
     async def request(
@@ -1123,6 +1139,7 @@ class AsyncSession:
             "left": left,
             "modes": dict(traffic["modes"]),
             "proxies": {label: dict(used) for label, used in traffic["proxies"].items()},
+            "static_cache": self._static.stats() if self._static is not None else None,
         }
 
     async def _load_http(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Response:

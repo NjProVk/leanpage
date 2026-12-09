@@ -251,6 +251,27 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
             return _response(code, b"", [("Location", f"/chain/{left - 1}")])
         if path == "/redirect":
             return _response(302, b"", [("Location", "/")])
+        if path == "/static/page":  # Files that may be shared, and files that may not.
+            page = b"""<html><head><link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js"></script><script src="/static/live.js"></script>
+<script src="/static/mine.js"></script></head><body>page</body></html>"""
+            return _response(200, page, [html])
+        if path.startswith("/static/"):
+            files = {
+                "/static/app.js": "public, max-age=31536000, immutable",
+                "/static/style.css": "public, max-age=31536000",
+                "/static/live.js": "no-cache",
+                "/static/mine.js": "private, max-age=31536000, immutable",
+            }
+            if path in files:
+                name = path.rsplit("/", 1)[1].split(".")[0]
+                body = f"document.documentElement.dataset.{name} = 'ran';".encode()
+                kind = "text/css" if path.endswith(".css") else "application/javascript"
+                if path.endswith(".css"):
+                    body = b"body { color: rgb(1, 2, 3); }"
+                return _response(
+                    200, body, [("Content-Type", kind), ("Cache-Control", files[path])]
+                )
         if path == "/robots.txt":
             rules = b"User-agent: *\nDisallow: /site/private/\n"
             return _response(200, rules, [("Content-Type", "text/plain")])

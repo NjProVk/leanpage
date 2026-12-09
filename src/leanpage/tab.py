@@ -8,6 +8,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import compat
 from .engine import create
@@ -22,6 +23,8 @@ from .errors import (
 from .persona import Persona
 from .persona import apply as apply_persona
 from .proxy import Proxy
+from .staticcache import KINDS as CACHED
+from .staticcache import keepable
 from .waits import SETTLED
 
 LIFECYCLE = {
@@ -156,6 +159,7 @@ class Plan:
     extract: Any = None  # An extraction spec (see extract.py), checked already.
     fetch_from: str | None = None  # mode="http": sent as a fetch() from this page.
     stop_when: str | None = None  # Read the page once this selector matches; stop the rest.
+    static_cache: Any = None  # A StaticCache that serves and keeps scripts, styles, fonts.
 
 
 class Tab:
@@ -209,6 +213,7 @@ class Tab:
         self.protocol = ""  # What Chrome spoke to the site, once the page is read.
         self.early = False  # `stop_when` matched before the page was done.
         self._bytes: dict[str, int] = {}  # Network bytes per request of this page load.
+        self._served: set[str] = set()  # Requests answered from the static cache.
         self.committed = False
         self.bodyless = False
         self.failure: Exception | None = None
@@ -271,6 +276,8 @@ class Tab:
         """Count the network bytes of the page's requests: headers and bodies as they came.
         Chromium sends these events anyway, as the Network domain is on (see below)."""
         request = event.get("requestId", "")
+        if request in self._served:
+            return  # Answered from memory: nothing came over the network.
         counted = self._bytes.get(request, 0)
         if "response" in event:  # responseReceived: the headers so far.
             self._bytes[request] = max(counted, event["response"].get("encodedDataLength", 0))
@@ -307,6 +314,12 @@ class Tab:
             patterns += [
                 {"urlPattern": pattern, "requestStage": "Response"} for pattern in plan.capture
             ]
+            if plan.static_cache is not None:  # Served at the request, kept at the response.
+                patterns += [
+                    {"urlPattern": "*", "resourceType": kind, "requestStage": stage}
+                    for kind in sorted(CACHED - plan.blocked)
+                    for stage in ("Request", "Response")
+                ]
         return patterns
 
     async def _without_service_workers(self) -> None:
@@ -465,8 +478,11 @@ class Tab:
                         self.final_url = event["request"]["url"]
                         self.answered = True
                         self.changed.set()
-                elif not top and status and plan.capture:
-                    await self._capture(event, status)
+                elif not top and status:
+                    if plan.capture:
+                        await self._capture(event, status)
+                    if plan.static_cache is not None and kind in CACHED:
+                        await self._keep(event, status)
             elif top and not self.answered:
                 if self.headers:
                     sent = fold(event["request"]["headers"]) | self.headers
@@ -485,6 +501,25 @@ class Tab:
             elif not top and self._unwanted(kind, event["request"]["url"]):
                 await self._send("Fetch.failRequest", params | {"errorReason": "BlockedByClient"})
                 return
+            elif (
+                not top
+                and plan.static_cache is not None
+                and kind in CACHED
+                and event["request"].get("method", "GET") == "GET"
+            ):
+                entry = plan.static_cache.get(self._cache_key(event))
+                if entry is not None:
+                    self._served.add(event.get("networkId", ""))
+                    await self._send(
+                        "Fetch.fulfillRequest",
+                        params
+                        | {
+                            "responseCode": 200,
+                            "responseHeaders": entry.headers,
+                            "body": entry.body,
+                        },
+                    )
+                    return
             await self._send("Fetch.continueRequest", params)
         except Exception as exc:
             if not self.closed and self.plan is plan and not _vanished(exc):
@@ -494,6 +529,32 @@ class Tab:
                 with contextlib.suppress(LeanpageError, TimeoutError):
                     ended = params | {"errorReason": "Failed"}
                     await self._send("Fetch.failRequest", ended, timeout=5)
+
+    def _cache_key(self, event: dict) -> tuple:
+        """Per proxy and per site of the page, as Chrome keys its cache by site."""
+        page = urlsplit(self.final_url or self.plan.url).hostname or ""
+        return (self.proxy.label if self.proxy else "direct", page, event["request"]["url"])
+
+    async def _keep(self, event: dict, status: int) -> None:
+        """Put a script, style, font or image in the static cache, if it may be shared."""
+        headers: dict[str, str] = {}
+        for header in event.get("responseHeaders", ()):
+            name = header["name"].lower()
+            headers[name] = (
+                f"{headers[name]}, {header['value']}" if name in headers else header["value"]
+            )
+        seconds = keepable(status, headers)
+        if seconds is None:
+            return
+        reply = await self._send("Fetch.getResponseBody", {"requestId": event["requestId"]})
+        if reply.get("base64Encoded"):
+            body = base64.b64decode(reply.get("body", ""))
+        else:
+            charset = headers.get("content-type", "").lower()
+            if "charset=" in charset and "utf-8" not in charset:
+                return  # Text Chrome decoded from another charset: not kept as sent.
+            body = reply.get("body", "").encode("utf-8")
+        self.plan.static_cache.put(self._cache_key(event), headers, body, seconds)
 
     async def _capture(self, event: dict, status: int) -> None:
         """Record a response to one of the page's own requests, if `capture` asked for it."""

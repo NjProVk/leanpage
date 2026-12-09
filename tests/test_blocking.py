@@ -19,7 +19,7 @@ def test_blocking_session_basics():
             echo = session.get(origin.url("/headers"), params={"q": "1"}).json()
             assert echo["headers"]["x-session"] == "one"
             posted = session.post(origin.url("/headers"), json={"k": 1}).json()
-            assert posted["method"] == "POST" and posted["body"] == '{"k": 1}'
+            assert posted["method"] == "POST" and posted["body"] == '{"k":1}'
             session.get(origin.url("/cookie"))
             assert [cookie["name"] for cookie in session.get_cookies()] == ["sid"]
             with pytest.raises(RequestTimeout):

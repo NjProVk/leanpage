@@ -53,7 +53,7 @@ def test_raw_returns_what_the_server_sent():
             assert "headless" not in echo["headers"]["user-agent"].lower()
 
             posted = (await session.post(origin.url("/headers"), json={"k": 1})).json()
-            assert posted["method"] == "POST" and posted["body"] == '{"k": 1}'
+            assert posted["method"] == "POST" and posted["body"] == '{"k":1}'
 
             redirected = await session.get(origin.url("/redirect"))
             assert redirected.status_code == 200 and redirected.url == origin.url("/")
