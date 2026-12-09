@@ -139,7 +139,16 @@ ENTRYPOINT ["python", "worker.py"]
   the next request. If it kills Python, the container ends.
 
 The CI workflow builds this image and loads a page in it. It has no production deployment
-behind it; treat it as a starting point.
+behind it; treat it as a starting point. The image builds for `linux/amd64` and `linux/arm64`;
+each release publishes both as `ghcr.io/njprovk/leanpage:<version>`.
+
+## Kubernetes
+
+[deploy/kubernetes.yaml](../deploy/kubernetes.yaml) runs `leanpage serve` from that image: a
+Deployment with the token from a Secret, probes on `/health`, a non-root user, and a Service.
+With limits of one CPU and 1 GiB, leanpage sizes itself to two tabs (see [Memory](#memory)).
+A pod that is killed for its memory is restarted by Kubernetes; inside it, a renderer that the
+kernel kills only fails its own page load.
 
 ## systemd
 

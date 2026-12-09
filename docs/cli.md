@@ -183,7 +183,8 @@ leanpage api https://shop.example/catalog --json      # the responses themselves
 ## `leanpage serve`
 
 Answers an HTTP API, so that programs in any language can use leanpage: `POST /fetch`,
-`POST /batch` (JSON Lines as results arrive), `GET /health`, `GET /metrics` (Prometheus).
+`POST /batch` (JSON Lines as results arrive), `GET /health`, `GET /metrics` (Prometheus), and
+Firecrawl's `POST /v2/scrape`, `/v2/crawl` and `/v2/map`, for Firecrawl's SDKs and tools.
 
 ```bash
 LEANPAGE_TOKEN=change-me leanpage serve --port 8000 --proxy-file proxies.txt

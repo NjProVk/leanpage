@@ -1,0 +1,85 @@
+# leanpage serve on Kubernetes: a token, one Deployment, one Service.
+#
+#   kubectl create secret generic leanpage --from-literal=token="$(openssl rand -hex 24)"
+#   kubectl apply -f deploy/kubernetes.yaml
+#   kubectl port-forward service/leanpage 8000:8000
+#   curl -s localhost:8000/fetch -H "Authorization: Bearer $TOKEN" -d '{"url": "https://example.com"}'
+#
+# The image is the one the Image workflow publishes for each release; pin a version.
+# Tabs follow the container's limits: with 1 CPU and 1 GiB leanpage opens at most 2 at once
+# (docs/server.md, "Memory"). Raise both limits, or set LEANPAGE_MAX_PAGES, for more.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: leanpage
+  labels: { app: leanpage }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: leanpage }
+  template:
+    metadata:
+      labels: { app: leanpage }
+    spec:
+      # SIGTERM stops leanpage cleanly: running loads end, Chromium stops, profiles go.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: leanpage
+          image: ghcr.io/njprovk/leanpage:latest
+          args: ["serve", "--host", "0.0.0.0", "--port", "8000", "--warm"]
+          ports:
+            - { name: http, containerPort: 8000 }
+          env:
+            - name: LEANPAGE_TOKEN
+              valueFrom:
+                secretKeyRef: { name: leanpage, key: token }
+            # The image already sets LEANPAGE_SANDBOX=0: the container is the boundary.
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { cpu: "1", memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          # /health needs the token like every endpoint, so the probes ask it from inside
+          # the container, where the token is. It answers without starting Chromium.
+          startupProbe:
+            exec: &health
+              command:
+                - python
+                - -c
+                - >-
+                  import os, urllib.request;
+                  urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8000/health",
+                  headers={"Authorization": "Bearer " + os.environ["LEANPAGE_TOKEN"]}), timeout=4)
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            exec: *health
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec: *health
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        # Chromium's profile and, with the 64 MB /dev/shm of containers, its shared memory.
+        - name: tmp
+          emptyDir: { sizeLimit: 1Gi }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: leanpage
+  labels: { app: leanpage }
+spec:
+  selector: { app: leanpage }
+  ports:
+    - { name: http, port: 8000, targetPort: http }

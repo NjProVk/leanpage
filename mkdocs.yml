@@ -1,0 +1,63 @@
+# The documentation site: docs/ with README.md as its home page. Published to GitHub Pages
+# by .github/workflows/docs.yml. Locally:
+#   pip install mkdocs mkdocs-material && mkdocs serve
+site_name: leanpage
+site_description: Load web pages through a real Chromium with the ease of an HTTP client.
+site_url: https://njprovk.github.io/leanpage/
+repo_url: https://github.com/NjProVk/leanpage
+repo_name: NjProVk/leanpage
+edit_uri: edit/main/docs/
+copyright: MIT License
+
+theme:
+  name: material
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: { icon: material/brightness-7, name: Dark mode }
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: { icon: material/brightness-4, name: Light mode }
+
+# README.md becomes index.md; links that leave docs/ go to GitHub. See docs/hooks.py.
+hooks:
+  - docs/hooks.py
+exclude_docs: |
+  hooks.py
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+
+nav:
+  - Home: index.md
+  - Using it:
+      - Sessions: sessions.md
+      - Pages and input: pages.md
+      - Parsing: parsing.md
+      - Capturing responses: capture.md
+      - HTTP mode: http-mode.md
+      - Proxies: proxies.md
+      - Interactive browser API: browser-api.md
+  - Running it:
+      - On a server: server.md
+      - HTTP API (leanpage serve): serve.md
+      - Command line: cli.md
+      - Scaling: scaling.md
+      - Reliability: reliability.md
+      - Cleanup: cleanup.md
+      - Recipes: recipes.md
+      - Integrations: integrations.md
+  - About:
+      - Speed: speed.md
+      - Comparison: comparison.md
+      - Migrating: migrating.md
