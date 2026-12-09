@@ -163,6 +163,10 @@ _APPEARS = """new Promise((resolve, reject) => {
 _MOST_SCREENS = 40  # scroll="end" stops after this many screens however long the page is.
 _MATCHES = "selector => [...document.querySelectorAll(selector)].map(e => e.outerHTML)"
 
+# Headers of a document read before that are not sent to Chromium again with it: its
+# cookies are in the browser already, and the body is handed over decoded.
+_NOT_REPLAYED = frozenset({"set-cookie", "content-encoding", "content-length", "transfer-encoding"})
+
 
 def fold(*sources) -> dict[str, tuple[str, str]]:
     """Merge header mappings case-insensitively; later sources win."""
@@ -230,6 +234,9 @@ class Plan:
     collect: str | None = None  # Keep what this selector matches at every screen.
     mobile: bool = False  # Chrome on an Android phone: its size, touch and User-Agent.
     geolocation: tuple[float, float] | None = None  # Where the page is told it is.
+    # mode="auto": the document the raw read brought, (status, reason, headers, body),
+    # handed to Chromium instead of asking the site for it again.
+    document: Any = None
 
 
 class Tab:
@@ -377,7 +384,7 @@ class Tab:
         document = {"urlPattern": "*", "resourceType": "Document"}
         patterns = [document | {"requestStage": "Response"}]
         auth = self.proxy is not None and self.proxy.http_login
-        if auth or self.headers or plan.method != "GET":
+        if auth or self.headers or plan.method != "GET" or plan.document is not None:
             patterns.append(document | {"requestStage": "Request"})
         if plan.mode not in EARLY:  # A stopped request never gets as far as subresources.
             patterns += [
@@ -598,6 +605,10 @@ class Tab:
                     if plan.static_cache is not None and kind in CACHED:
                         await self._keep(event, status)
             elif top and not self.answered:
+                if self.first and plan.document is not None:
+                    if event["request"]["url"] == plan.url:
+                        await self._replay(params, plan.document)
+                        return
                 if self.headers:
                     sent = fold(event["request"]["headers"]) | self.headers
                     if "cookie" not in self.headers:
@@ -643,6 +654,29 @@ class Tab:
                 with contextlib.suppress(LeanpageError, TimeoutError):
                     ended = params | {"errorReason": "Failed"}
                     await self._send("Fetch.failRequest", ended, timeout=5)
+
+    async def _replay(self, params: dict, document) -> None:
+        """Answer the navigation with a document read before, as the server sent it."""
+        status, reason, headers, body = document
+        kept = [
+            {"name": name, "value": value}
+            for name, value in headers.items()
+            if name.lower() not in _NOT_REPLAYED
+        ]
+        self.first = False
+        self.status, self.reason, self.response_headers = status, reason, dict(headers)
+        self.final_url = self.plan.url
+        self.answered = True
+        self.changed.set()
+        await self._send(
+            "Fetch.fulfillRequest",
+            params
+            | {
+                "responseCode": status,
+                "responseHeaders": kept,
+                "body": base64.b64encode(body).decode("ascii"),
+            },
+        )
 
     def _cache_key(self, event: dict) -> tuple:
         """Per proxy and per site of the page, as Chrome keys its cache by site."""

@@ -68,8 +68,9 @@ def test_auto_mode_renders_only_what_needs_it():
         assert static.mode == "raw" and static.text.count('class="item"') == 2
         assert shell.mode == "fast" and "Rendered" in shell.text
         assert again.mode == "fast", "a section that needed rendering goes straight there"
-        # Asked raw once only: the second time the shell went straight to rendering.
-        assert origin.paths().count("/shell") == 3
+        # Asked once each time: the first raw read is rendered without asking again, and the
+        # second time the shell went straight to rendering.
+        assert origin.paths().count("/shell") == 2
         assert article.mode == "raw" and data.mode == "raw"
         assert waited.mode == "fast", "wait_for needs a rendered page"
         assert posted.mode == "fast" and origin.paths().count("/headers") == 1, "sent once"
@@ -115,6 +116,21 @@ def test_blocking_stream_and_map():
             for _url, response in session.stream(many, concurrency=2):
                 assert response.status == 200
                 break  # The rest is cancelled; closing the session must not wait for it.
+
+
+def test_auto_mode_renders_what_it_read_without_asking_again():
+    # The raw answer was not the page a browser shows; rendering it used to download the
+    # document a second time, paid for twice through a proxy and seen twice by the site.
+    async def scenario(origin):
+        async with AsyncSession(mode="auto") as session:
+            origin.hits.clear()
+            page = await session.get(origin.url("/shell"))
+            assert page.mode == "fast" and "<h1>Rendered</h1>" in page.text
+            assert page.status_code == 200 and page.title == "App"
+            assert origin.paths().count("/shell") == 1, origin.paths()
+            assert "/app-bundle.js" in origin.paths(), "the page's own files still load"
+
+    run(scenario)
 
 
 def test_response_headers_are_found_in_any_case():

@@ -667,6 +667,7 @@ class AsyncSession:
         shadow_dom = options.pop("shadow_dom", None)
         scroll = options.pop("scroll", None)
         collect = options.pop("collect", None)
+        document = options.pop("_document", None)  # From mode="auto": see _auto.
         if (
             scroll is not None
             and scroll != "end"
@@ -800,6 +801,7 @@ class AsyncSession:
             collect=collect,
             mobile=self._mobile,
             geolocation=self._geolocation,
+            document=document if mode == "fast" else None,
             humanize=mode not in EARLY
             and mode != "http"
             and bool(self._humanize if humanize is None else humanize),
@@ -1120,7 +1122,14 @@ class AsyncSession:
         self._rendered_hosts[section] = rendered
         if not rendered:
             return raw
-        return await self._fetch(method, url, mode="fast", **options)
+        if raw.history or raw.is_redirect:
+            return await self._fetch(method, url, mode="fast", **options)
+        # Chromium gets the document the raw read brought instead of asking the site again:
+        # one download, paid for once through a proxy, and one visit as the site sees it.
+        document = (raw.status_code, raw.reason, dict(raw.headers), raw.content)
+        page = await self._fetch(method, url, mode="fast", _document=document, **options)
+        page.transferred += raw.transferred
+        return page
 
     async def stream(
         self,
