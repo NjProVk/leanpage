@@ -1,4 +1,5 @@
-"""leanpage inside other tools. Each module needs its tool and is imported only by name:
+"""leanpage inside other tools. Each module needs its tool; `import leanpage` imports none
+of the tools (the OpenTelemetry hook only looks whether opentelemetry-api is installed):
 
     leanpage.integrations.scrapy      a Scrapy download handler      leanpage[scrapy]
     leanpage.integrations.langchain   a LangChain document loader    leanpage[langchain]

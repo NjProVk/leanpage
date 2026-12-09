@@ -1,7 +1,9 @@
 # Integrations
 
-leanpage inside other tools. Each one is a module of `leanpage.integrations`, needs its tool
-installed, and is imported only when you name it: none of them loads with `import leanpage`.
+leanpage inside other tools. Each one is a module of `leanpage.integrations` and needs its
+tool installed; `import leanpage` imports none of these tools. The Scrapy handler and the
+loaders are imported when you name them; the OpenTelemetry hook only checks, once, whether
+`opentelemetry-api` is installed.
 
 | Module | For | Install |
 | --- | --- | --- |
