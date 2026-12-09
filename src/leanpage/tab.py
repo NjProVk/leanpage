@@ -102,6 +102,31 @@ _SNAPSHOT = """(() => {
 })()"""
 
 
+# Resolves true once SELECTOR matches, false after a second without it; a selector that is
+# not CSS rejects with its SyntaxError.
+_APPEARS = """new Promise((resolve, reject) => {
+  let observer = null, timer = 0;
+  const finish = value => {
+    if (observer) observer.disconnect();
+    clearTimeout(timer);
+    resolve(value);
+  };
+  const check = () => {
+    try {
+      if (document.querySelector(SELECTOR)) finish(true);
+    } catch (error) {
+      if (observer) observer.disconnect();
+      clearTimeout(timer);
+      reject(error);
+    }
+  };
+  observer = new MutationObserver(check);
+  observer.observe(document, {childList: true, subtree: true, attributes: true});
+  timer = setTimeout(() => finish(false), 1000);
+  check();
+})"""
+
+
 def fold(*sources) -> dict[str, tuple[str, str]]:
     """Merge header mappings case-insensitively; later sources win."""
     merged: dict[str, tuple[str, str]] = {}
@@ -777,20 +802,22 @@ class Tab:
             await self._present(self.plan.wait_for, 0.05)
 
     async def _present(self, selector: str, interval: float) -> None:
-        expression = f"!!document.querySelector({json.dumps(selector)})"
+        """Until an element matches. The page watches its own DOM and answers the moment
+        one appears; every second it answers anyway, so that a tab that failed is noticed."""
+        expression = _APPEARS.replace("SELECTOR", json.dumps(selector))
+        params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
         while True:
             self._alive()
             try:
-                reply = await self._send(
-                    "Runtime.evaluate", {"expression": expression, "returnByValue": True}
-                )
+                reply = await self._send("Runtime.evaluate", params)
             except ProtocolError:
                 reply = {}  # The document is being replaced by a navigation: ask the next one.
             if reply.get("result", {}).get("value") is True:
                 return
             if "SyntaxError" in str(reply.get("exceptionDetails", "")):
                 raise ValueError(f"Invalid CSS selector: {selector!r}")
-            await asyncio.sleep(interval)
+            if not reply:
+                await asyncio.sleep(interval)
 
     async def _settled(self) -> None:
         params = {"expression": SETTLED, "awaitPromise": True, "returnByValue": True}
