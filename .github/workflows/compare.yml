@@ -1,0 +1,30 @@
+name: Compare
+
+# leanpage against Playwright, Selenium and Crawlee on a clean runner: Actions, "Compare",
+# "Run workflow". The table appears in the run's summary.
+on:
+  workflow_dispatch:
+    inputs:
+      pages:
+        description: loads per tool
+        default: "40"
+      concurrency:
+        description: loads at once
+        default: "8"
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install leanpage and the others
+        run: python -m pip install -e ".[http]" psutil playwright selenium "crawlee[playwright,beautifulsoup]"
+      - name: Compare
+        run: >
+          python benchmarks/compare.py --pages ${{ inputs.pages }}
+          --concurrency ${{ inputs.concurrency }} --output results.md
+      - name: Summary
+        run: cat results.md >> "$GITHUB_STEP_SUMMARY"
