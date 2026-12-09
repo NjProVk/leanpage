@@ -540,7 +540,7 @@ here):
 
 ```json
 {
-  "leanpage": "0.5.1",
+  "leanpage": "0.5.2",
   "browser": "/home/app/.cache/leanpage/browsers/chrome-158.0.8127.107-linux64/chrome-linux64/chrome",
   "sandbox": "on",
   "shared_memory": "ok",

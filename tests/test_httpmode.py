@@ -293,3 +293,17 @@ def test_the_tls_profile_is_the_newest_not_newer_than_chrome():
     for major in (158, 131, 120):
         profile = impersonation(major)
         assert profile.startswith("chrome") and int(profile[len("chrome") :]) <= major
+
+
+@needs_curl
+def test_http_mode_ignores_proxies_the_environment_names(monkeypatch):
+    dead = f"http://127.0.0.1:{closed_port()}"  # Chromium ignores these; so must curl.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, dead)
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            answer = await session.get(origin.url("/headers"), mode="http")
+        assert answer.status_code == 200
+
+    run(scenario)

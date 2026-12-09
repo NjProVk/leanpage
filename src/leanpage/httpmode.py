@@ -517,6 +517,12 @@ class HttpClients:
         if client is None:
             curl_requests = _curl()
             address = route
+            from curl_cffi import CurlOpt
+
+            # Chromium in a session ignores the proxies the environment names (HTTPS_PROXY
+            # and the like), and so does this client: libcurl would read them itself, and
+            # NO_PROXY could send a request around the proxy the session was given.
+            route = {CurlOpt.NOPROXY: ""} if address else {CurlOpt.PROXY: ""}
             client = curl_requests.AsyncSession(
                 impersonate=self._target,
                 default_headers=False,  # Ours only, in Chrome's order.
@@ -524,6 +530,8 @@ class HttpClients:
                 verify=verify,
                 proxy=address,
                 allow_redirects=False,  # Followed here, each hop with its own cookies.
+                trust_env=False,
+                curl_options=route,
             )
             self._clients[key] = client
         return client

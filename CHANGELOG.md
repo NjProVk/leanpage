@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.2
+
+### Fixed
+
+- Chrome for Testing, which `leanpage install` downloads, and Chromium apply a testing set of
+  experiments that Chrome does not. Chrome for Testing 158 then sent a TLS extension no
+  Chrome sends, so sites saw a fingerprint of its own, and `mode="http"` could not match it.
+  Every Chromium leanpage starts now runs without that set (`--disable-field-trial-config`)
+  and has the TLS fingerprint of the Chrome it is.
+- `mode="http"` went through the proxies the environment names (`HTTPS_PROXY` and the
+  like), which the browser ignores. It ignores them too now.
+
 ## 0.5.1
 
 - The README opens with the comparison with Playwright, Selenium and Crawlee. The code is the

@@ -9,7 +9,7 @@ from leanpage.chromium import _with_disabled_features
 
 pytest.importorskip("curl_cffi", reason='needs pip install "leanpage[full]"')
 
-from leanpage import AsyncBrowser, NavigationError  # noqa: E402
+from leanpage import AsyncBrowser, AsyncSession, NavigationError  # noqa: E402
 
 
 @pytest.fixture
@@ -150,3 +150,15 @@ def test_disabled_features_are_merged_into_one_switch():
     switches = [arg for arg in merged if arg.startswith("--disable-features=")]
     assert switches == ["--disable-features=Foo,PreconnectToSearch,Bar,SearchEnginePreconnect2"]
     assert merged[:2] == ["--a", "--b"], "other switches keep their order"
+
+
+def test_chromium_runs_without_the_testing_set_of_experiments():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            await session.start()
+            chromium = session._engine.chromium
+            switches = chromium.process.args
+        # Chrome for Testing would otherwise send a TLS extension Chrome never sends.
+        assert "--disable-field-trial-config" in switches
+
+    run(scenario)

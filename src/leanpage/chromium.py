@@ -389,6 +389,10 @@ class Chromium:
             "--remote-debugging-address=127.0.0.1",
             "--no-first-run",
             "--no-default-browser-check",
+            # Chrome for Testing and Chromium apply a testing set of experiments that Chrome
+            # itself does not: with it, Chrome for Testing 158 sent a TLS extension (4832) no
+            # Chrome sends, a fingerprint of its own. Chrome ignores the switch.
+            "--disable-field-trial-config",
             "--disable-background-networking",
             "--disable-component-update",
             "--disable-sync",
