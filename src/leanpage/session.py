@@ -1099,6 +1099,19 @@ class AsyncSession:
     async def post(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return await self.request("POST", url, **options)
 
+    @property
+    def closed(self) -> bool:
+        """True once `close()` was called."""
+        return self._closed
+
+    async def start(self) -> None:
+        """Start Chromium and this session's context now; the same as `warm()`.
+
+        Not needed: the first request starts them. Useful when the process is managed by
+        hand, without `with`: `start()` once, requests, then `close()`.
+        """
+        await self.warm()
+
     async def warm(self) -> None:
         """Start Chromium and this session's context now instead of with the first request.
 
@@ -1326,6 +1339,15 @@ class Session:
 
     def post(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return self._call(self._async.request("POST", url, **options))
+
+    @property
+    def closed(self) -> bool:
+        """True once `close()` was called."""
+        return self._closed
+
+    def start(self) -> None:
+        """Start Chromium now; the same as `warm()`. See `AsyncSession.start`."""
+        self.warm()
 
     def warm(self) -> None:
         """Start Chromium now instead of with the first request."""

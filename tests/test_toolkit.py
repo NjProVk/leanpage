@@ -201,3 +201,29 @@ def test_extract_finds_the_same_data_rendered_or_raw():
         assert built.data["items"] == ["Apple EUR", "Pear EUR"], "content a script added"
 
     run(scenario)
+
+
+def test_sessions_work_without_with():
+    with Served() as origin:
+        session = Session()
+        session.start()
+        assert not session.closed
+        page = session.open(origin.url("/form"))
+        page.fill("#name", "by hand")
+        assert page.value("#name") == "by hand"
+        page.close()
+        assert session.get(origin.url("/static-list")).ok
+        session.close()
+        session.close()  # Closing twice is harmless.
+        assert session.closed
+        with pytest.raises(Exception, match="closed"):
+            session.get(origin.url("/static-list"))
+
+    async def scenario(origin):
+        session = AsyncSession()
+        await session.start()
+        assert (await session.get(origin.url("/static-list"))).ok
+        await session.close()
+        assert session.closed
+
+    run(scenario)
