@@ -22,12 +22,14 @@ from .errors import (
 from .persona import Persona
 from .persona import apply as apply_persona
 from .proxy import Proxy
+from .waits import SETTLED
 
 LIFECYCLE = {
     "commit": None,
     "domcontentloaded": "DOMContentLoaded",
     "load": "load",
     "networkidle": "networkIdle",
+    "settled": "DOMContentLoaded",  # And then a quiet DOM: see waits.SETTLED.
 }
 BLOCKABLE = frozenset({"Image", "Media", "Font", "Stylesheet", "Script", "Other"})
 _REDIRECTS = {301, 302, 303, 307, 308}
@@ -153,6 +155,7 @@ class Plan:
     capture: tuple[str, ...] = ()  # URL patterns of the page's own requests to record.
     extract: Any = None  # An extraction spec (see extract.py), checked already.
     fetch_from: str | None = None  # mode="http": sent as a fetch() from this page.
+    stop_when: str | None = None  # Read the page once this selector matches; stop the rest.
 
 
 class Tab:
@@ -204,6 +207,7 @@ class Tab:
         self.first = True  # The request we were asked to send has not left yet.
         self.answered = False  # Its final, non-redirect response has arrived.
         self.protocol = ""  # What Chrome spoke to the site, once the page is read.
+        self.early = False  # `stop_when` matched before the page was done.
         self.committed = False
         self.bodyless = False
         self.failure: Exception | None = None
@@ -610,8 +614,26 @@ class Tab:
         self.loader = self.commits[-1] if self.ours in self.commits else self.ours
 
     async def wait(self) -> None:
+        """Until the page is as the plan wants it; or, with `stop_when`, until that selector
+        matches, if that comes first. Then `early` says the page was not done."""
         if self.bodyless:
             return
+        if self.plan.stop_when is None:
+            await self._done()
+            return
+        done = asyncio.ensure_future(self._done())
+        found = asyncio.ensure_future(self._present(self.plan.stop_when, 0.025))
+        try:
+            await asyncio.wait({done, found}, return_when=asyncio.FIRST_COMPLETED)
+            first = found if found.done() and not done.done() else done
+            first.result()  # Raises what ended it: a closed browser, a bad selector.
+            self.early = first is found
+        finally:
+            for task in (done, found):
+                task.cancel()
+            await asyncio.gather(done, found, return_exceptions=True)
+
+    async def _done(self) -> None:
         name = LIFECYCLE[self.plan.wait_until]
         while name:
             self.changed.clear()
@@ -619,9 +641,12 @@ class Tab:
             if name in self.reached.get(self.loader, ()):
                 break
             await self.changed.wait()
-        selector = self.plan.wait_for
-        if selector is None:
-            return
+        if self.plan.wait_until == "settled":
+            await self._settled()
+        if self.plan.wait_for is not None:
+            await self._present(self.plan.wait_for, 0.05)
+
+    async def _present(self, selector: str, interval: float) -> None:
         expression = f"!!document.querySelector({json.dumps(selector)})"
         while True:
             self._alive()
@@ -635,6 +660,18 @@ class Tab:
                 return
             if "SyntaxError" in str(reply.get("exceptionDetails", "")):
                 raise ValueError(f"Invalid CSS selector: {selector!r}")
+            await asyncio.sleep(interval)
+
+    async def _settled(self) -> None:
+        params = {"expression": SETTLED, "awaitPromise": True, "returnByValue": True}
+        while True:
+            self._alive()
+            try:
+                reply = await self._send("Runtime.evaluate", params)
+            except ProtocolError:
+                reply = {}  # Replaced by a navigation before it settled: watch the next one.
+            if reply.get("result", {}).get("value") is True:
+                return
             await asyncio.sleep(0.05)
 
     async def stop(self) -> None:

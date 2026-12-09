@@ -21,7 +21,7 @@ from .errors import BrowserClosedError, LeanpageError, NavigationError, Protocol
 from .fingerprint import Fingerprint
 from .proxy import Proxy
 from .turnstile import ChallengeStatus, Turnstile
-from .waits import Navigation, NetworkIdle
+from .waits import SETTLED, Navigation, NetworkIdle
 
 log = logging.getLogger(__name__)
 
@@ -292,8 +292,10 @@ class AsyncPage(Actions):
         max_inflight: int = 0,
         allow_file: bool = False,
     ) -> "AsyncPage":
-        if wait_until not in {"domcontentloaded", "load", "commit", "networkidle"}:
-            raise ValueError("wait_until must be domcontentloaded, load, commit or networkidle")
+        if wait_until not in {"domcontentloaded", "load", "commit", "networkidle", "settled"}:
+            raise ValueError(
+                "wait_until must be domcontentloaded, load, commit, networkidle or settled"
+            )
         scheme = urlsplit(url).scheme
         allowed = {"http", "https", "data", "about"}
         if allow_file:
@@ -345,6 +347,8 @@ class AsyncPage(Actions):
                                 break
                     if idle:
                         await idle.wait()
+                    if wait_until == "settled":
+                        await self.evaluate(SETTLED)  # Then no change in the DOM for half a second.
                     self._check()
                     self.url = await self.evaluate("location.href")
                 # An interactive challenge has its own budget. Exhausting it is
@@ -424,6 +428,9 @@ class AsyncPage(Actions):
             watcher = asyncio.create_task(watch(), name="leanpage-navigation-wait")
             yield self
             await watcher
+            if wait_until == "settled":
+                async with compat.timeout_at(deadline):
+                    await self.evaluate(SETTLED)
             if self._turnstile and wait_until != "commit":
                 await self._turnstile.wait()
             self._check()

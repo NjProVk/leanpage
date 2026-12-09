@@ -115,7 +115,7 @@ _SESSION_OPTIONS = frozenset(
         "impersonate",
     }
 )
-_RENDER_ONLY = ("wait_for", "evaluate", "screenshot", "pdf", "viewport", "capture")
+_RENDER_ONLY = ("wait_for", "stop_when", "evaluate", "screenshot", "pdf", "viewport", "capture")
 # What Storage.setCookies accepts of a cookie record, such as one from `get_cookies()`.
 _COOKIE_FIELDS = frozenset(
     {
@@ -296,7 +296,8 @@ class AsyncSession:
                                headers in its order, the session's cookies both ways. Needs
                                `pip install "leanpage[http]"`. Per request, `fetch_from=` a
                                page address sends it as that page's script would, by fetch().
-    wait_until       "load", "domcontentloaded", "networkidle" or "commit".
+    wait_until       "load", "domcontentloaded", "networkidle", "commit" or "settled": the
+                     DOM is parsed and then no element or text changed for half a second.
                      Default: "domcontentloaded" in fast mode, except for a request that takes
                      a screenshot or a PDF; "load" in full mode.
     block_resources  resource types that are never downloaded. Default: images, media and
@@ -502,6 +503,7 @@ class AsyncSession:
         mode = _mode(options.pop("mode", None) or self._mode)
         wait_until = _wait_until(options.pop("wait_until", None)) or self._wait_until
         wait_for = options.pop("wait_for", None)
+        stop_when = options.pop("stop_when", None)
         verify = options.pop("verify", None)
         blocked = _blocked(options.pop("block_resources", None))
         block_urls = _urls(options.pop("block_urls", None))
@@ -540,6 +542,7 @@ class AsyncSession:
         if mode in EARLY or mode == "http":
             asked = {
                 "wait_for": wait_for,
+                "stop_when": stop_when,
                 "evaluate": evaluate,
                 "screenshot": screenshot,
                 "pdf": pdf,
@@ -633,6 +636,7 @@ class AsyncSession:
             capture=capture,
             extract=extract,
             fetch_from=fetch_from,
+            stop_when=stop_when,
         )
 
     async def request(
@@ -655,6 +659,9 @@ class AsyncSession:
         mode, timeout, wait_until, verify, block_resources, block_urls, fresh, viewport,
         retry                         override the session's setting for this request.
         wait_for    a CSS selector that must appear after `wait_until` was reached.
+        stop_when   a CSS selector: the page is read as soon as it matches, even before
+                    `wait_until`, and the rest of its loading is stopped: scripts, images and
+                    requests still on their way. Without a match the page is read as usual.
         evaluate    JavaScript run in the loaded page; its value becomes `response.result`.
                     A promise is awaited. A script that throws raises `JavaScriptError`.
         capture     URL patterns (`*` wildcards) of the page's own requests whose responses
@@ -665,7 +672,7 @@ class AsyncSession:
         pdf         True: `response.pdf`. Headless only.
 
         Screenshots and PDFs load images and fonts unless `block_resources` says otherwise.
-        The last four options need a rendered page and are rejected in raw and status mode.
+        Those last six need a rendered page and are rejected in raw, status and http mode.
 
         Raises `RequestTimeout` when no document arrives in time. When it has arrived but
         the page did not finish (`wait_until`, `wait_for`), what is rendered so far is
@@ -774,6 +781,8 @@ class AsyncSession:
                     await tab.prepare(plan, identity)
                     await tab.navigate()
                     await tab.wait()
+                    if tab.early:
+                        await tab.stop()  # What was asked for is there: the rest can go.
             except TimeoutError:
                 if tab is None or not tab.committed:
                     message = f"No document from {plan.url} within {plan.timeout:g} s"

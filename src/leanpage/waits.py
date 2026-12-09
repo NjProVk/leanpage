@@ -1,10 +1,25 @@
-"""Temporary event listeners for explicitly requested page waits; no JS or new domains."""
+"""Temporary event listeners for explicitly requested page waits, without new domains; the
+one script here watches for a settled DOM."""
 
 import asyncio
 import math
 
 from . import compat
 from .errors import BrowserClosedError
+
+SETTLE = 0.5
+# Resolves once nothing is added, removed or rewritten in the document for SETTLE seconds.
+# Attribute changes do not count: animations make them all the time.
+SETTLED = """new Promise(resolve => {
+  let timer = 0;
+  const quiet = () => { observer.disconnect(); resolve(true); };
+  const observer = new MutationObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(quiet, QUIET);
+  });
+  observer.observe(document, {childList: true, subtree: true, characterData: true});
+  timer = setTimeout(quiet, QUIET);
+})""".replace("QUIET", str(int(SETTLE * 1000)))
 
 
 def _idle_options(idle_time: float, max_inflight: int) -> None:
@@ -106,8 +121,10 @@ class Navigation(_EventWaiter):
     """Observe a future main-frame navigation without consuming an old lifecycle event."""
 
     def __init__(self, page, wait_until: str, deadline: float):
-        if wait_until not in {"domcontentloaded", "load", "commit", "networkidle"}:
-            raise ValueError("wait_until must be domcontentloaded, load, commit or networkidle")
+        if wait_until not in {"domcontentloaded", "load", "commit", "networkidle", "settled"}:
+            raise ValueError(
+                "wait_until must be domcontentloaded, load, commit, networkidle or settled"
+            )
         super().__init__(page)
         self.wait_until = wait_until
         self.deadline = deadline

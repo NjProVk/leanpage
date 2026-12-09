@@ -251,6 +251,19 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
             return _response(code, b"", [("Location", f"/chain/{left - 1}")])
         if path == "/redirect":
             return _response(302, b"", [("Location", "/")])
+        if path == "/early":  # The answer at once; a blocking script holds up the rest.
+            page = b"""<html><body><div class="hit">found</div>
+<script src="/delay/1500/app-bundle.js"></script><p id="tail">tail</p></body></html>"""
+            return _response(200, page, [html])
+        if path == "/settling":  # Grows for 0.6 s after it is parsed, then stays as it is.
+            page = b"""<html><body><ul id="list"></ul><script>
+let added = 0;
+const grow = setInterval(() => {
+  document.getElementById('list').insertAdjacentHTML('beforeend', '<li>item</li>');
+  if (++added === 4) clearInterval(grow);
+}, 150);
+</script></body></html>"""
+            return _response(200, page, [html])
         if path == "/critical":  # Wants a client hint, and wants it on this very request.
             hints = [("Accept-CH", "Sec-CH-UA-Arch"), ("Critical-CH", "Sec-CH-UA-Arch")]
             return _response(200, b"<html><body>hints</body></html>", [html, *hints])

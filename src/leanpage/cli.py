@@ -36,10 +36,13 @@ def _parser() -> argparse.ArgumentParser:
     get.add_argument("--timeout", type=float, default=30.0, help="seconds per attempt (30)")
     get.add_argument("--mode", default="fast", choices=MODES,
                      help="fast page (default), full page, the raw bytes without rendering, "
-                          "only the status code, or auto: raw unless a script must build it")  # fmt: skip
+                          "only the status code, auto: raw unless a script must build it, or "
+                          "http: Chrome's request without Chrome (needs leanpage[http])")  # fmt: skip
     get.add_argument("--wait-until", default=None,
-                     choices=("commit", "domcontentloaded", "load", "networkidle"))  # fmt: skip
+                     choices=("commit", "domcontentloaded", "load", "networkidle", "settled"))  # fmt: skip
     get.add_argument("--wait-for", metavar="CSS", help="wait until this selector appears")
+    get.add_argument("--stop-when", metavar="CSS",
+                     help="read the page as soon as this selector matches; stop the rest")  # fmt: skip
     get.add_argument("--retry", "--retries", dest="retry", type=int, default=0,
                      help="extra attempts on failure (0)")  # fmt: skip
     get.add_argument("--insecure", action="store_true", help="accept invalid TLS certificates")
@@ -75,6 +78,7 @@ def _parser() -> argparse.ArgumentParser:
     fetch.add_argument("--retry", "--retries", dest="retry", type=int, default=0)
     fetch.add_argument("--insecure", action="store_true")
     fetch.add_argument("--wait-for", metavar="CSS")
+    fetch.add_argument("--stop-when", metavar="CSS")
     fetch.add_argument("--capture", action="append", metavar="PATTERN",
                        help="add the page's own responses matching this to each line")  # fmt: skip
     fetch.add_argument("--text", action="store_true", help="add the page's HTML to each line")
@@ -179,6 +183,8 @@ def _get(args) -> int:
         width, _, height = args.viewport.lower().partition("x")
         options["viewport"] = (int(width), int(height))
     request: dict = {"wait_for": args.wait_for, "evaluate": args.evaluate, "pdf": bool(args.pdf)}
+    if args.stop_when:
+        request["stop_when"] = args.stop_when
     if args.capture:
         request["capture"] = args.capture
     if args.extract:
@@ -272,6 +278,8 @@ def _fetch(args) -> int:
     request: dict = {}
     if args.wait_for:
         request["wait_for"] = args.wait_for
+    if args.stop_when:
+        request["stop_when"] = args.stop_when
     if args.capture:
         request["capture"] = args.capture
     if args.extract:

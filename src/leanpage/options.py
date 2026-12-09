@@ -11,7 +11,7 @@ from typing import Any, Literal, TypedDict
 from .retry import Retry
 
 Mode = Literal["fast", "full", "raw", "status", "auto", "http"]
-WaitUntil = Literal["commit", "domcontentloaded", "load", "networkidle"]
+WaitUntil = Literal["commit", "domcontentloaded", "load", "networkidle", "settled"]
 Resource = Literal["Image", "Media", "Font", "Stylesheet", "Script", "Other"]
 
 
@@ -27,6 +27,7 @@ class RequestOptions(TypedDict, total=False):
     mode: Mode
     wait_until: WaitUntil
     wait_for: str
+    stop_when: str
     evaluate: str
     extract: Mapping[str, Any]
     capture: str | Sequence[str]
