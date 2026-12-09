@@ -96,7 +96,7 @@ header, *rows = response.tables()[0]
 prices = {row[0]: float(row[1]) for row in rows}
 ```
 
-## markdown(main=True)
+## markdown(main=True, max_chars=None, chunks=None, query=None, references=False)
 
 The page as Markdown: headings, paragraphs, bold and italic, links and images with absolute
 addresses, ordered and unordered lists (nested lists indented), block quotes, code (`<pre>`
@@ -122,6 +122,26 @@ blocks, and the same HTML always gives the same text. Characters that Markdown w
 as markup (`*`, a `#` at the start of a line, `1.` that would start a list) are escaped.
 A table that holds other tables is page layout: its cells are rendered as content, one after
 the other, rather than as a grid. A 2 MB page takes about half a second.
+
+### For language models and search indexes
+
+```python
+response.markdown(max_chars=8000)              # fits a model's context
+response.markdown(chunks=1500)                 # ["# Title\n\n...", "## Part two\n\n...", ...]
+response.markdown(query="return policy")       # only the parts about that
+response.markdown(references=True)             # [text][1] ... and the addresses at the end
+```
+
+| Option | Gives |
+| --- | --- |
+| `max_chars=N` | At most N characters: whole blocks, and of the block that does not fit whole, its first sentences, table rows, list items or lines (a code block keeps its fences). A heading is not left at the end without its text. A first block longer than N is cut at a word and ends with "…" |
+| `chunks=N` | A list of strings of at most N characters, for a retrieval index. A heading starts a new piece, and keeps the start of its text with it; blocks that do not fit are split between sentences, rows, items or lines, and words only when a sentence is longer than a piece. A piece of a table repeats the table's header row, a piece of code its fences. Joined with blank lines, the pieces give the whole text |
+| `query="..."` | Only what is relevant to the query: the text in pieces (1000 characters, or the `chunks` size), ranked by BM25 on their words (lower case, a plural "s" dropped, link addresses not counted). As many of the best as fit `max_chars` (4000 by default), in the order of the page, with a line `…` where pieces were left out; `""` when nothing matches. With `chunks` as well: the list of matching pieces, best first |
+| `references=True` | Links and images as numbered references, `[the shop][1]` and `![A pear][2]`, with `[1]: https://...` lines at the end; an address used twice has one number. Only the references the text still holds are listed, numbered from 1. With `chunks`, each piece has its own list. `max_chars` counts the list too |
+
+The options combine, and take the same `main=`. Without them nothing changes: `markdown()`
+returns the same text, as quickly. The functions in `leanpage.extract` take the same options:
+`markdown(html, url, max_chars=4000, query="pears")`.
 
 ## Specs: pick fields from a page
 

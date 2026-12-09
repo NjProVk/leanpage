@@ -13,6 +13,7 @@ to HTML in Python. On the same document both give the same result.
 
 import functools
 import json
+import math
 import re
 from html import unescape
 from html.entities import html5 as _ENTITIES
@@ -797,12 +798,28 @@ def _integer(value: str | None, default: int) -> int:
 class _Markdown:
     """Renders a _Tree as Markdown. Blocks are (kind, text) pairs, joined at the end."""
 
-    def __init__(self, resolve: _Resolver, layout: set, cut_tags: frozenset, cut: set):
+    def __init__(
+        self,
+        resolve: _Resolver,
+        layout: set,
+        cut_tags: frozenset,
+        cut: set,
+        references: dict[str, int] | None = None,
+    ):
         self.url = resolve
         self.layout = layout  # Tables that hold tables: read as content, not as a grid.
         self.cut_tags = cut_tags  # Elements left out wherever they are: nav, aside.
         self.cut = cut  # Particular elements left out: the page's header and footer.
         self.marks: set[str] = set()  # Emphasis already open: <b> inside <b> adds nothing.
+        # Addresses as numbered references: address -> number, in the order of first use.
+        self.references = references
+
+    def target(self, url: str) -> str:
+        """`(url)` after a link's text, or a reference to be numbered at the end."""
+        if self.references is None:
+            return f"({_destination(url)})"
+        number = self.references.setdefault(url, len(self.references) + 1)
+        return f"[{_REF_MARK}{number}{_REF_MARK}]"
 
     def skipped(self, node: _Node) -> bool:
         return node.tag in self.cut_tags or node in self.cut or _invisible(node)
@@ -999,7 +1016,7 @@ class _Markdown:
         lead, core, trail = _edges(inner)
         if not core:
             return lead
-        return f"{lead}[{core}]({_destination(self.url(href))}){trail}"
+        return f"{lead}[{core}]{self.target(self.url(href))}{trail}"
 
     def image(self, node: _Node) -> str:
         source = (node.get("src") or "").strip(_URL_EDGES)
@@ -1009,7 +1026,7 @@ class _Markdown:
             if not source or source.startswith("data:"):
                 return ""
         alt = _ESCAPE_LINK.sub(_escaped, _SPACE.sub(" ", node.get("alt") or "").strip(" "))
-        return f"![{alt}]({_destination(self.url(source))})"
+        return f"![{alt}]{self.target(self.url(source))}"
 
     def raw_text(self, node: _Node, parts: list[str], line_break: str) -> None:
         for child in node.children:
@@ -1048,7 +1065,16 @@ def _content(tree: _Tree, main: bool) -> tuple[list[_Node], frozenset, set]:
     return whole, frozenset({"nav", "aside"}), tree.banners
 
 
-def markdown(html: str, base_url: str, main: bool = True) -> str:
+def markdown(
+    html: str,
+    base_url: str,
+    main: bool = True,
+    *,
+    max_chars: int | None = None,
+    chunks: int | None = None,
+    query: str | None = None,
+    references: bool = False,
+) -> "str | list[str]":
     """The page as readable Markdown.
 
     Headings, paragraphs, emphasis, links and images (absolute addresses), nested lists,
@@ -1059,14 +1085,281 @@ def markdown(html: str, base_url: str, main: bool = True) -> str:
     With `main=True` only the main content is kept: the page's <main> if it has one, else
     its <article> elements, else the whole page without <nav>, <aside> and the page's own
     <header> and <footer>. `main=False` renders the whole page.
+
+    For language models and search indexes:
+
+    max_chars   at most this many characters: whole blocks, then whole sentences, table
+                rows or lines of the block that does not fit
+    chunks      a size in characters: a list of pieces of at most that size, each starting
+                at a heading where one starts, split between blocks, then sentences, rows
+                or lines; a table piece repeats the table's header
+    query       only the pieces (1000 characters, or `chunks`) most relevant to the query,
+                by BM25: as many as fit `max_chars` (4000 by default), in page order with
+                "…" where some were left out; with `chunks`, the list of relevant pieces,
+                best first
+    references  links and images as numbered references, `[text][1]`, with the addresses
+                listed at the end (of each piece, with `chunks`)
     """
+    if chunks is not None and (isinstance(chunks, bool) or chunks < 1):
+        raise ValueError("chunks is a size in characters, at least 1")
+    if max_chars is not None and max_chars < 1:
+        raise ValueError("max_chars must be at least 1")
+    blocks = _blocks(html, base_url, main, (numbers := {} if references else None))
+    if chunks is None and query is None and max_chars is None and numbers is None:
+        return _join(blocks)
+    urls = {number: url for url, number in (numbers or {}).items()}
+    finish = (lambda text: _referenced(text, urls)) if numbers is not None else (lambda t: t)
+    if query is not None:
+        pieces = _chunked(blocks, chunks or 1000)
+        ranked = _ranked([_join(piece) for piece in pieces], query)
+        if chunks is not None:
+            return _within([finish(_join(pieces[index])) for index in ranked], max_chars)
+        return _best(pieces, ranked, max_chars or 4000, finish)
+    if chunks is not None:
+        return _within([finish(_join(piece)) for piece in _chunked(blocks, chunks)], max_chars)
+    if max_chars is None:
+        return finish(_join(blocks))
+    budget = max_chars
+    while True:  # References at the end take room too: leave it for them.
+        text = finish(_join(_fit(blocks, budget)))
+        if len(text) <= max_chars or budget <= 1:
+            return text[:max_chars]
+        budget -= len(text) - max_chars
+
+
+def _blocks(html: str, base_url: str, main: bool, references: dict | None) -> list:
     tree = _Tree(html)
     nodes, cut_tags, cut = _content(tree, main)
-    renderer = _Markdown(_Resolver(_base_of(base_url, tree.base)), tree.layout, cut_tags, cut)
+    resolve = _Resolver(_base_of(base_url, tree.base))
+    renderer = _Markdown(resolve, tree.layout, cut_tags, cut, references)
     blocks: list = []
     for node in nodes:
         renderer.flow(node, blocks)
-    return _join(blocks)
+    return blocks
+
+
+# --- Markdown for language models: lengths, pieces, relevance, references -----------------------
+
+_REF_MARK = "\x01"  # Around a reference number until the references are numbered for good.
+_REF_PLACE = re.compile("\\[\x01([0-9]+)\x01\\]")
+_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+(?=\S)")
+_FENCE_LINE = re.compile(r"^(`{3,}|~{3,})")
+
+
+def _clip(text: str, size: int) -> str:
+    """At most `size` characters, at a space if one is not too far back, with "…"."""
+    if len(text) <= size:
+        return text
+    cut = text[: max(size - 1, 0)]
+    space = cut.rfind(" ")
+    if space >= size // 2:
+        cut = cut[:space]
+    return cut.rstrip() + "…" if size > 1 else cut[:size]
+
+
+def _atoms(kind: str, text: str) -> tuple[str, list[str], str, str]:
+    """(prefix, the smallest parts of a block, how they join, suffix). A prefix and suffix
+    go around every piece: a table's header, a code block's fences."""
+    if kind == "table":
+        lines = text.split("\n")
+        return "\n".join(lines[:2]) + "\n", lines[2:], "\n", ""
+    if kind == "pre":
+        lines = text.split("\n")
+        if len(lines) >= 2 and _FENCE_LINE.match(lines[0]):
+            return lines[0] + "\n", lines[1:-1], "\n", "\n" + lines[-1]
+        return "", lines, "\n", ""
+    if kind == "list":
+        items: list[str] = []
+        for line in text.split("\n"):
+            if items and (line[:1] == " " or not line):
+                items[-1] += "\n" + line
+            else:
+                items.append(line)
+        return "", items, "\n", ""
+    if kind in ("p", "q"):
+        parts, start = [], 0
+        for found in _SENTENCE_END.finditer(text):
+            parts.append(text[start : found.start()])
+            start = found.end()
+        parts.append(text[start:])
+        return "", parts, " ", ""
+    return "", [text], " ", ""
+
+
+def _pieces(kind: str, text: str, size: int, first: int | None = None, words=True) -> list[str]:
+    """A block in pieces of at most `size` (the first at most `first`) characters, split
+    between its parts. With `words`, also between words, and within one that is too long."""
+    prefix, atoms, joint, suffix = _atoms(kind, text)
+    pieces: list[str] = []
+    current: list[str] = []
+    room = (first if first is not None else size) - len(prefix) - len(suffix)
+    for atom in atoms:
+        if kind in ("p", "q") and words and len(atom) > size:
+            atom_parts = atom.split(" ")
+        else:
+            atom_parts = [atom]
+        for part in atom_parts:
+            length = len(joint.join([*current, part]))
+            if current and length > room:
+                pieces.append(prefix + joint.join(current) + suffix)
+                current, room = [], size - len(prefix) - len(suffix)
+            current.append(part)
+    if current:
+        pieces.append(prefix + joint.join(current) + suffix)
+    if kind == "q":
+        pieces = [piece if piece.startswith(">") else "> " + piece for piece in pieces]
+    if words:  # A part longer than a whole piece: cut, as nothing else is left.
+        pieces = [cut for piece in pieces for cut in _sliced(piece, size)]
+    return pieces
+
+
+def _sliced(text: str, size: int) -> list[str]:
+    return [text] if len(text) <= size else [text[i : i + size] for i in range(0, len(text), size)]
+
+
+def _chunked(blocks: list, size: int) -> list[list]:
+    """Blocks grouped into pieces of at most `size` characters; a heading starts a piece
+    unless the piece has nothing but headings yet, and keeps the start of its text."""
+    chunks: list[list] = []
+    current: list = []
+    length = 0
+    body = False  # Whether `current` has more than headings.
+
+    def close() -> None:
+        nonlocal current, length, body
+        if current:
+            chunks.append(current)
+        current, length, body = [], 0, False
+
+    for kind, text in blocks:
+        if kind == "h" and body:
+            close()
+        room = size - (length + 2 if current else 0)
+        if len(text) <= room:
+            pieces = [text]
+        elif current and not body and room >= min(80, size // 2) and kind != "h":
+            pieces = _pieces(kind, text, size, first=room)
+        else:
+            close()
+            pieces = _pieces(kind, text, size) if len(text) > size else [text]
+        for piece in pieces:
+            if current and length + 2 + len(piece) > size:
+                close()
+            current.append((kind, piece))
+            length += len(piece) + (2 if length else 0)
+            body = body or kind != "h"
+    close()
+    return chunks
+
+
+def _fit(blocks: list, size: int) -> list:
+    """The leading blocks that fit in `size` characters, then what fits of the next one: its
+    first sentences, rows or lines. A heading is not left at the end without its text."""
+    kept: list = []
+    length = 0
+    for kind, text in blocks:
+        room = size - (length + 2 if kept else 0)
+        if len(text) <= room:
+            kept.append((kind, text))
+            length += len(text) + (2 if len(kept) > 1 else 0)
+            continue
+        if room > 0:
+            head = _pieces(kind, text, room, words=False)[0]
+            if len(head) <= room and head != text:
+                kept.append((kind, head))
+            elif not kept:
+                kept.append((kind, _clip(text, size)))
+        break
+    while len(kept) > 1 and kept[-1][0] == "h":
+        kept.pop()
+    return kept
+
+
+def _within(pieces: list[str], max_chars: int | None) -> list[str]:
+    """The leading pieces whose lengths add up to at most `max_chars`."""
+    if max_chars is None:
+        return pieces
+    kept, total = [], 0
+    for piece in pieces:
+        if total + len(piece) > max_chars:
+            break
+        kept.append(piece)
+        total += len(piece)
+    return kept
+
+
+_TERM = re.compile(r"\w+")
+_DESTINATION = re.compile(r"\]\((?:[^()\s]|\([^()\s]*\))*\)|\[\x01[0-9]+\x01\]")
+
+
+def _terms(text: str) -> list[str]:
+    """Words for relevance, in lower case; a plural "s" is dropped."""
+    found = []
+    for word in _TERM.findall(text.lower()):
+        if len(word) < 2 and not word.isdigit():
+            continue
+        if len(word) > 3 and word[-1] == "s" and word[-2] != "s":
+            word = word[:-1]
+        found.append(word)
+    return found
+
+
+def _ranked(texts: list[str], query: str) -> list[int]:
+    """Indexes of the texts that share words with the query, best first, by Okapi BM25."""
+    wanted = set(_terms(query))
+    if not wanted or not texts:
+        return []
+    documents = [_terms(_DESTINATION.sub("]", text)) for text in texts]
+    count = len(documents)
+    average = sum(map(len, documents)) / count or 1.0
+    frequency = {term: sum(term in set(words) for words in documents) for term in wanted}
+    k1, b = 1.5, 0.75
+    scores = []
+    for index, words in enumerate(documents):
+        counts: dict[str, int] = {}
+        for word in words:
+            if word in wanted:
+                counts[word] = counts.get(word, 0) + 1
+        score = 0.0
+        for term, tf in counts.items():
+            idf = math.log(1 + (count - frequency[term] + 0.5) / (frequency[term] + 0.5))
+            score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len(words) / average))
+        if score > 0:
+            scores.append((-score, index))
+    return [index for _, index in sorted(scores)]
+
+
+def _best(pieces: list[list], ranked: list[int], max_chars: int, finish) -> str:
+    """The best pieces that fit `max_chars`, in page order, "…" where pieces were left out."""
+    chosen: list[int] = []
+    for index in ranked:
+        trial = sorted([*chosen, index])
+        if len(_gapped(pieces, trial, finish)) <= max_chars:
+            chosen = trial
+    return _gapped(pieces, chosen, finish)
+
+
+def _gapped(pieces: list[list], chosen: list[int], finish) -> str:
+    parts: list[str] = []
+    for position, index in enumerate(chosen):
+        if position and index != chosen[position - 1] + 1:
+            parts.append("…")
+        parts.append(_join(pieces[index]))
+    return finish("\n\n".join(parts))
+
+
+def _referenced(text: str, urls: dict[int, str]) -> str:
+    """Reference marks numbered from 1 in the order they appear, and the list at the end."""
+    numbers: dict[str, int] = {}
+
+    def number(found: re.Match) -> str:
+        return f"[{numbers.setdefault(found.group(1), len(numbers) + 1)}]"
+
+    text = _REF_PLACE.sub(number, text)
+    if not numbers:
+        return text
+    listing = "\n".join(f"[{new}]: {_destination(urls[int(old)])}" for old, new in numbers.items())
+    return f"{text}\n\n{listing}" if text else listing
 
 
 # --- Specs ---------------------------------------------------------------------------------------
