@@ -63,6 +63,7 @@ _SINGLE = frozenset({"content-length", "transfer-encoding", "authorization", "ho
 _KINDS = {
     400: "BadRequest",
     401: "Unauthorized",
+    403: "Forbidden",
     404: "NotFound",
     405: "MethodNotAllowed",
     409: "Conflict",
@@ -317,6 +318,17 @@ async def _hangup(reader: asyncio.StreamReader) -> None:
     """Returns once the client has closed its side: nobody waits for the answer any more."""
     while not reader.at_eof():
         await asyncio.sleep(_HANGUP_POLL)
+
+
+def _from_a_program(request: _Request) -> None:
+    """Refuse what a web page sends. Browsers name the page in Origin on every POST and
+    DELETE, also through DNS rebinding and for plain-text bodies that need no CORS
+    preflight; programs (curl, requests, the SDKs) send no Origin at all."""
+    if "origin" in request.headers:
+        raise _Refusal(
+            403,
+            "Requests from a web page are refused: call this API from a program or your backend",
+        )
 
 
 def _object(body: bytes) -> dict:
@@ -585,6 +597,7 @@ class _Server:
                 return False
             except asyncio.LimitOverrunError:
                 raise _Refusal(400, "Malformed chunked body", close=True) from None
+            _from_a_program(request)
             self._authorize(request)
             handler = self._route(request)
             self.in_flight += 1

@@ -175,6 +175,23 @@ def test_token_is_required():
     run(scenario)
 
 
+def test_web_pages_cannot_use_the_api():
+    async def scenario(origin):
+        async with serving() as client:
+            # A page the user has open could post a plain-text body here without any CORS
+            # preflight, or reach it through DNS rebinding: browsers always say where from.
+            for site in ("https://evil.example", "null", f"http://127.0.0.1:{client.port}"):
+                headers = {"Origin": site, "Content-Type": "text/plain"}
+                body = json.dumps({"url": origin.url("/")}).encode()
+                refused = await client.call("POST", "/fetch", body=body, headers=headers)
+                assert refused.status == 403 and refused.error["type"] == "Forbidden", site
+                assert "web page" in refused.error["message"]
+            fetched = await client.fetch(url=origin.url("/"))  # Programs send no Origin.
+            assert fetched.status == 200
+
+    run(scenario)
+
+
 def test_slow_and_idle_clients_do_not_block_others(monkeypatch):
     monkeypatch.setattr(server_module, "IDLE_TIMEOUT", 0.5)
 
