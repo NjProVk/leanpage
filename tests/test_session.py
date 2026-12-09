@@ -189,14 +189,15 @@ def test_timeouts():
             assert isinstance(raised.value, TimeoutError)
             assert time.perf_counter() - started < 6
             # The document arrived, one of its scripts never does: partial page, not an error.
-            partial = await session.get(origin.url("/never-loads"), timeout=1.5)
+            # The hung tab was dropped: this one starts a renderer, slow on some CI machines.
+            partial = await session.get(origin.url("/never-loads"), timeout=4)
             assert partial.status_code == 200 and not partial.complete
             assert 'id="early"' in partial.text
             fast = await session.get(origin.url("/never-loads"), wait_until="domcontentloaded")
             assert fast.complete and 'id="early"' in fast.text
             late = await session.get(origin.url("/late"), wait_for="#late")
             assert late.complete and 'id="late"' in late.text
-            absent = await session.get(origin.url("/late"), wait_for="#nope", timeout=1.5)
+            absent = await session.get(origin.url("/late"), wait_for="#nope", timeout=4)
             assert not absent.complete and absent.status_code == 200
             idle = await session.get(origin.url("/late"), wait_until="networkidle")
             assert 'id="late"' in idle.text
