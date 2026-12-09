@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "NjProVk" }]
-keywords = ["headless", "chrome", "chromium", "scraping", "crawler", "rendering", "proxy", "cdp", "asyncio", "tls-fingerprint"]
+keywords = ["headless", "chrome", "chromium", "scraping", "crawler", "rendering", "proxy", "cdp", "asyncio", "tls-fingerprint", "web-scraping", "browser-automation", "markdown", "scrapy", "langchain", "llamaindex", "firecrawl"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Framework :: AsyncIO",
@@ -23,6 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Internet :: WWW/HTTP :: Browsers",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
@@ -32,7 +33,7 @@ dependencies = ["websockets>=15", "exceptiongroup>=1.2; python_version < '3.11'"
 [project.urls]
 Homepage = "https://github.com/NjProVk/leanpage"
 Repository = "https://github.com/NjProVk/leanpage"
-Documentation = "https://github.com/NjProVk/leanpage#readme"
+Documentation = "https://njprovk.github.io/leanpage/"
 Changelog = "https://github.com/NjProVk/leanpage/blob/main/CHANGELOG.md"
 Issues = "https://github.com/NjProVk/leanpage/issues"
 
@@ -71,6 +72,9 @@ include = ["src", "tests", "docs", "examples", "deploy", "README.md", "CHANGELOG
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# A test still running after this many seconds prints every thread's stack (and goes on):
+# a hang in CI then says where it is.
+faulthandler_timeout = 180
 markers = [
     "child: starts a separate Python process (not for runs where pytest is PID 1)",
 ]
