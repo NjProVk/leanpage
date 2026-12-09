@@ -108,6 +108,26 @@ def _parser() -> argparse.ArgumentParser:
     sitemap.add_argument("--timeout", type=float, default=30.0, help="seconds per file (30)")
     sitemap.add_argument("--insecure", action="store_true")
 
+    watch = commands.add_parser("watch", help="tell which pages changed since the last run")
+    watch.add_argument("source", help="a file with one address per line, or - for stdin")
+    watch.add_argument("--state", type=Path,
+                       help="the JSON file that remembers the pages (default: SOURCE.watch.json)")  # fmt: skip
+    watch.add_argument("--mode", default="raw", choices=MODES,
+                       help="raw (default) and http send conditional requests; rendered "
+                            "modes compare the content only")  # fmt: skip
+    watch.add_argument("--content", default="markdown", choices=("markdown", "text"),
+                       help="compare the main content as Markdown (default) or the whole body")  # fmt: skip
+    watch.add_argument("--all", action="store_true", help="also list unchanged pages")
+    watch.add_argument("--json", action="store_true", help="one JSON line per page")
+    watch.add_argument("--no-diff", action="store_true", help="do not print what changed")
+    watch.add_argument("-c", "--concurrency", type=int, default=4, help="pages at a time (4)")
+    watch.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"))
+    watch.add_argument("--proxy-file", type=Path, help="a file with one proxy per line")
+    watch.add_argument("-H", "--header", action="append", default=[], metavar="NAME:VALUE")
+    watch.add_argument("--timeout", type=float, default=30.0, help="seconds per attempt (30)")
+    watch.add_argument("--retry", "--retries", dest="retry", type=int, default=0)
+    watch.add_argument("--insecure", action="store_true")
+
     serve = commands.add_parser("serve", help="answer an HTTP API: POST /fetch, /batch, /metrics")
     serve.add_argument("--host", default="127.0.0.1", help="address to listen on (127.0.0.1)")
     serve.add_argument("--port", type=int, default=8000)
@@ -338,6 +358,71 @@ def _sitemap(args) -> int:
         sys.stdout.write(text)
     print(f"leanpage: {len(found)} addresses", file=sys.stderr)
     return EXIT_OK if found else EXIT_BAD_ANSWER
+
+
+def _watch(args) -> int:
+    from .proxypool import ProxyPool
+    from .session import AsyncSession
+    from .watch import ChangeWatch
+
+    lines = sys.stdin if args.source == "-" else Path(args.source).open(encoding="utf-8")
+    with lines:
+        urls = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    state = args.state or Path(f"{args.source if args.source != '-' else 'stdin'}.watch.json")
+    options: dict = {
+        "headers": _headers(args.header),
+        "timeout": args.timeout,
+        "retry": args.retry,
+        "verify": not args.insecure,
+    }
+    if args.proxy_file:
+        options["proxy"] = ProxyPool.from_file(args.proxy_file)
+    elif args.proxy:
+        options["proxy"] = args.proxy
+    watch = ChangeWatch(state, content=args.content)
+    counts = {"new": 0, "changed": 0, "unchanged": 0, "failed": 0}
+
+    def report(url: str, change, error: Exception | None) -> None:
+        status = "failed" if error is not None else change.status
+        counts[status] += 1
+        if args.json:
+            line: dict = {"url": url, "status": status}
+            if error is not None:
+                line["error"] = {"type": type(error).__name__, "message": str(error)}
+            else:
+                line |= {"http_status": change.response.status_code, "diff": change.diff}
+            print(json.dumps(line, ensure_ascii=False), flush=True)
+            return
+        if status == "unchanged" and not args.all:
+            return
+        detail = f"  {type(error).__name__}: {error}" if error is not None else ""
+        print(f"{status:9} {url}{detail}", flush=True)
+        if change is not None and change.diff and not args.no_diff:
+            print("\n".join("    " + line for line in change.diff.splitlines()), flush=True)
+
+    async def run() -> None:
+        gate = asyncio.Semaphore(max(1, args.concurrency))
+        async with AsyncSession(**options) as session:
+
+            async def one(url: str):
+                async with gate:
+                    try:
+                        return url, await watch.acheck(session, url, mode=args.mode), None
+                    except Exception as error:
+                        return url, None, error
+
+            for found in asyncio.as_completed([one(url) for url in urls]):
+                report(*await found)
+
+    try:
+        asyncio.run(run())
+    finally:
+        watch.save()
+    summary = ", ".join(f"{count} {name}" for name, count in counts.items() if count)
+    print(f"leanpage: {summary or 'nothing to watch'}", file=sys.stderr)
+    if counts["failed"]:
+        return EXIT_FAILED
+    return EXIT_BAD_ANSWER if counts["new"] or counts["changed"] else EXIT_OK
 
 
 def _write_lines(args, results, total: int | None) -> int:
@@ -708,6 +793,7 @@ def main(argv: list[str] | None = None) -> int:
         "fetch": _fetch,
         "crawl": _crawl,
         "sitemap": _sitemap,
+        "watch": _watch,
         "api": _api,
         "serve": _serve,
         "sweep": _sweep,

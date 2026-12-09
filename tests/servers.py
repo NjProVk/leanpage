@@ -485,6 +485,26 @@ for (const type of ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mou
             return _response(
                 200, json.dumps(answer).encode(), [("Content-Type", "application/json")]
             )
+        if path.startswith("/watched/"):  # A page that changes when a test says so.
+            # /watched/etag answers If-None-Match, /watched/date If-Modified-Since, and
+            # /watched/plain neither; `self.watched` is the text of all of them.
+            text = getattr(self, "watched", "first line\nsecond line")
+            body = "<html><body><main>" + "".join(f"<p>{line}</p>" for line in text.split("\n"))
+            body = (body + "</main></body></html>").encode()
+            kind = path.rsplit("/", 1)[1]
+            tag = f'"{abs(hash(text)) % 10**8}"'
+            stamp = (
+                "Wed, 01 Jan 2025 00:00:00 GMT"
+                if text.startswith("first")
+                else ("Thu, 02 Jan 2025 00:00:00 GMT")
+            )
+            if (kind == "etag" and headers.get("if-none-match") == tag) or (
+                kind == "date" and headers.get("if-modified-since") == stamp
+            ):
+                self.counts["304"] = self.counts.get("304", 0) + 1
+                return _response(304, b"", [("ETag", tag)] if kind == "etag" else [])
+            extra = {"etag": [("ETag", tag)], "date": [("Last-Modified", stamp)]}.get(kind, [])
+            return _response(200, body, [html, *extra])
         if path == "/locators":  # Elements found by text, by role and name, by XPath.
             page = b"""<!doctype html><html><head><title>Locators</title></head>
 <body style="margin:0"><nav><a href="/x">Home</a></nav>

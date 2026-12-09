@@ -28,6 +28,8 @@ _EXPORTS = {
     "RequestOptions": ".options",
     "RateLimit": ".retry",
     "StaticCache": ".staticcache",
+    "ChangeWatch": ".watch",
+    "Change": ".watch",
     "TRACKERS": ".blocking",
     "configure": ".engine",
     "stats": ".engine",

@@ -233,6 +233,42 @@ listed too. `limit` (10,000; `None` for all) bounds the list and `timeout` each 
 sitemap that cannot be read is skipped and logged at INFO. From the command line:
 `leanpage sitemap URL`.
 
+## Watching pages for changes
+
+```python
+from leanpage import ChangeWatch, Session
+
+with Session() as session, ChangeWatch("watch.json") as watch:
+    for url in urls:
+        change = watch.check(session, url)
+        if change.status != "unchanged":            # "new", "changed" or "unchanged"
+            print(change.status, url)
+            print(change.diff)                      # -lines that went, +lines that came
+```
+
+`ChangeWatch(path)` remembers pages in a JSON file: per address its ETag, its Last-Modified
+date, a SHA-256 of its content, and the content itself (up to 200,000 characters) for the
+next diff. `check(session, url, **options)` loads the page, in raw mode unless `mode=` says
+otherwise, and compares; `await watch.acheck(async_session, url)` is the same with an
+`AsyncSession`. Request options pass through.
+
+In raw and http mode the request carries `If-None-Match` and `If-Modified-Since` from the last
+look, so a server that knows its page did not change answers `304 Not Modified` without a
+body: `change.response.status_code` is then 304 and the check cost a few hundred bytes. A
+server that sends neither header gets an ordinary request, and the content decides. Rendered
+modes send no conditions (a 304 would leave the browser without a page) and compare the
+content too.
+
+What is compared is the main content as `response.markdown()` gives it, for an HTML page, so
+that a new advertisement or a changing token in a script does not count as a change; other
+pages are compared as they came. `content="text"` compares the whole body, and a function of
+the response compares whatever it returns. A changed HTTP status is a change as well. The
+diff lists the lines that went and came, without context, at most `diff_lines=40` of them.
+`watch.headers(url)` gives the conditions for a request of your own, and `watch.update(url,
+response)` judges its response. The file is written by `save()`, and when a `with` block
+ends; it goes to a temporary file first, which then replaces the old one. From the command
+line: `leanpage watch urls.txt`.
+
 ## Traffic
 
 Every response says how many bytes it brought, and the session adds them up:

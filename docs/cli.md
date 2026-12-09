@@ -191,6 +191,39 @@ leanpage sitemap https://example.com/ | leanpage fetch - -o pages.jsonl
 The last line on stderr counts the addresses. The exit code is 0 when there was at least one,
 1 when there was none.
 
+## `leanpage watch FILE`
+
+Tells which pages of a list changed since the last run. The pages are remembered in a JSON
+file next to the list (`urls.txt.watch.json`, or `--state FILE`); see
+[sessions.md](sessions.md#watching-pages-for-changes).
+
+```bash
+leanpage watch urls.txt
+leanpage watch urls.txt --json > changes.jsonl
+leanpage watch urls.txt --mode http --all --no-diff
+```
+
+```text
+changed   https://shop.example/terms
+    -Returns are accepted within 30 days.
+    +Returns are accepted within 14 days.
+new       https://shop.example/privacy
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--state FILE` | The file that remembers the pages. Default: the list's name with `.watch.json`. |
+| `--mode` | `raw` (default) and `http` send conditional requests, which a server can answer with 304 and no body; other modes compare the content only. |
+| `--content` | `markdown` (default): the main content; `text`: the whole body. |
+| `--all` | Also list unchanged pages. |
+| `--json` | One JSON line per page: `url`, `status`, `http_status`, `diff`, or `error`. |
+| `--no-diff` | Print no diff. |
+| `-c`, `--concurrency N` | Pages at a time. Default 4. |
+| `--proxy`, `--proxy-file`, `-H`, `--timeout`, `--retry`, `--insecure` | As for `get`. |
+
+The last line on stderr counts the pages per outcome. The exit code is 0 when nothing changed,
+1 when a page changed or is new, and 2 when a page could not be loaded.
+
 ## `leanpage api URL`
 
 Loads a page and lists the requests it made for its data, with their method, status and size,
