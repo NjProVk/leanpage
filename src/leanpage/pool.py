@@ -6,7 +6,7 @@ from typing import Literal
 
 from . import compat
 from .browser import AsyncBrowser
-from .chromium import Chromium
+from .chromium import QUIET_ARGS, Chromium
 from .errors import BrowserClosedError, ProtocolError
 from .fonts import FontPreferences
 from .relay import Relay
@@ -119,6 +119,7 @@ class AsyncBrowserPool:
                     temp_dir=self.temp_dir,
                     cleanup=self.cleanup,
                     font_preferences=self.font_preferences,
+                    args=QUIET_ARGS,
                 )
                 await engine.start()
                 host = _Host(engine)

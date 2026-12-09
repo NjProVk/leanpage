@@ -24,6 +24,22 @@ from .workers import Workers
 
 log = logging.getLogger(__name__)
 _root_notice = False  # Said once per process, not once per browser start.
+
+# What every Chromium leanpage starts goes without, the Browser API's too: Chromium's own
+# services that talk to their servers in the background, through the browser's proxy
+# (translation, hints, media discovery, autofill, certificate lists, feeds, crash reports,
+# pings), and built-in extensions with background pages, a process per browser context.
+QUIET_ARGS = (
+    "--disable-component-extensions-with-background-pages",
+    "--disable-breakpad",
+    "--disable-domain-reliability",
+    "--disable-client-side-phishing-detection",
+    "--disable-search-engine-choice-screen",
+    "--no-pings",
+    "--no-service-autorun",
+    "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication,"
+    "CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions",
+)
 STARTUP_TIMEOUT = 60.0  # Seconds a cold Chromium start may take.
 
 

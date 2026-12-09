@@ -217,3 +217,21 @@ def test_a_browser_that_runs_elsewhere_is_used_and_left_running(monkeypatch):
             await outside.close()
 
     run(scenario)
+
+
+def test_browser_api_chromium_stays_quiet():
+    # Chromium's own services (translation, hints, media discovery, autofill, certificate
+    # lists) talk to their servers through the browser's proxy, and built-in extensions
+    # with background pages cost a process per context. The session engine never had
+    # them; the Browser API and its pools now start without them too.
+    async def scenario(origin):
+        async with AsyncBrowser(temp_dir=TEMP) as browser:
+            async with await browser.open(origin.url("/")) as page:
+                assert await page.title() == "Origin"
+            args = browser._engine.process.args
+        disabled = ",".join(arg.split("=", 1)[1] for arg in args if "--disable-features=" in arg)
+        for feature in ("Translate", "OptimizationHints", "MediaRouter"):
+            assert feature in disabled.split(","), feature
+        assert "--disable-component-extensions-with-background-pages" in args
+
+    run(scenario)

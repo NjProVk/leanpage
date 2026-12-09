@@ -171,7 +171,7 @@ class AsyncBrowser:
         if self._pool:
             await self._pool._attach(self)
             return
-        from .chromium import Chromium
+        from .chromium import QUIET_ARGS, Chromium
 
         self._engine = Chromium(
             executable=self.executable,
@@ -188,6 +188,7 @@ class AsyncBrowser:
             else None,
             font_preferences=self.font_preferences,
             extensions=self.extensions,
+            args=QUIET_ARGS,
         )
         try:
             self._cdp = await self._engine.start()
