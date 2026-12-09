@@ -477,6 +477,29 @@ for (const type of ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mou
             return _response(
                 200, json.dumps(answer).encode(), [("Content-Type", "application/json")]
             )
+        if path == "/locators":  # Elements found by text, by role and name, by XPath.
+            page = b"""<!doctype html><html><head><title>Locators</title></head>
+<body style="margin:0"><nav><a href="/x">Home</a></nav>
+<h1>Account</h1>
+<button id="save" onclick="out.textContent = 'saved'">Save
+  <b>draft</b></button>
+<button id="ghost" style="display:none">Save</button>
+<div role="button" id="close" tabindex="0" aria-label="Close dialog"
+     onclick="out.textContent = 'closed'">X</div>
+<label for="email">Email address</label><input id="email" placeholder="you@example.com">
+<input type="password" id="secret" aria-label="Password" value="hunter2">
+<input type="submit" id="send" value="Log in" onclick="out.textContent = 'login'">
+<input type="checkbox" id="agree" aria-label="I agree">
+<select id="size" aria-label="Size"><option>Small</option><option selected>Large</option>
+</select>
+<span aria-hidden="true"><button id="decor">Decor</button></span>
+<h2>Prices</h2>
+<ul><li>One</li><li>Two</li></ul>
+<div id="out"></div>
+<div id="later"></div>
+<script>setTimeout(() => later.innerHTML = '<a href="/y">Arrived later</a>', 300);</script>
+</body></html>"""
+            return _response(200, page, [html])
         if path == "/leaf":
             page = b"""<html><body style="margin:0"><button id="deep"
   onclick="this.textContent = 'deep clicked'">deep</button></body></html>"""

@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from . import compat, human
-from .errors import JavaScriptError, LeanpageError
+from .errors import JavaScriptError, LeanpageError, ProtocolError
 from .human import InputState
+from .locators import is_ref, query
 
 _groups = itertools.count(1)
 
@@ -108,10 +109,33 @@ _LABEL = """(() => {
 })()"""
 
 
+class _Script(str):
+    """A script about one selector; `private` when it has to run in leanpage's own
+    JavaScript world, as scripts about the refs of `outline()` do."""
+
+    private = False
+
+
 def _script(template: str, **values) -> str:
-    """Put JSON values into a script template; user data is never rewritten afterwards."""
-    pattern = r"\b(?:" + "|".join(map(re.escape, values)) + r")\b"
-    return re.sub(pattern, lambda match: json.dumps(values[match.group()]), template)
+    """Put JSON values into a script template; user data is never rewritten afterwards.
+
+    `document.querySelector(SELECTOR)` and `document.querySelectorAll(SELECTOR)` become what
+    `locators.query` makes of the selector: the very same call for CSS, a finder of their own
+    for text=, role=, xpath= and refs.
+    """
+    selector = values.get("SELECTOR")
+    names = "|".join(map(re.escape, values))
+    pattern = rf"document\.querySelector(All)?\(SELECTOR\)|\b(?:{names})\b"
+
+    def put(match: re.Match) -> str:
+        found = match.group()
+        if found[0] == "d":
+            return query(selector, every=match.group(1) is not None)
+        return json.dumps(values[found])
+
+    script = _Script(re.sub(pattern, put, template))
+    script.private = isinstance(selector, str) and is_ref(selector)
+    return script
 
 
 class Actions:
@@ -144,6 +168,38 @@ class Actions:
     async def _settled(self) -> None:
         """Wait until the page's input routing knows where things are after a scroll."""
 
+    async def _isolated(self, params: dict, timeout: float | None = None) -> dict:
+        """Runtime.evaluate in leanpage's own JavaScript world of this document: it sees the
+        DOM, but the page's scripts cannot see it. `outline()` keeps its refs there."""
+        run = getattr(self, "_run", None)
+        if run is not None:  # A frame: everything of its own runs in that world already.
+            return await run(params, timeout)
+        top = self._top
+        for attempt in (1, 2):
+            generation = top._generations.get(top._frame_id, 0)
+            world = getattr(self, "_own_world", None)
+            if world is None or world[0] != generation:
+                made = await self._send(
+                    "Page.createIsolatedWorld", {"frameId": top._frame_id, "worldName": "leanpage"}
+                )
+                self._own_world = world = (generation, made["executionContextId"])
+            try:
+                return await self._send(
+                    "Runtime.evaluate", params | {"contextId": world[1]}, timeout=timeout
+                )
+            except ProtocolError as exc:
+                if attempt == 2 or "context" not in str(exc).lower():
+                    raise
+                self._own_world = None  # Its document was replaced meanwhile.
+        raise AssertionError("unreachable")
+
+    async def _js(self, script: str) -> Any:
+        """The value of a script about a selector, in the world its selector needs."""
+        if not getattr(script, "private", False):
+            return await self.evaluate(script)
+        params = {"expression": script, "awaitPromise": True, "returnByValue": True}
+        return value_of(raise_for(await self._isolated(params)))
+
     # Reading.
 
     async def call(
@@ -164,13 +220,13 @@ class Actions:
 
     async def text(self, selector: str = "body") -> str | None:
         """The text of the first matching element, or None when there is none."""
-        return await self.evaluate(
+        return await self._js(
             _script("document.querySelector(SELECTOR)?.textContent ?? null", SELECTOR=selector)
         )
 
     async def texts(self, selector: str) -> list[str]:
         """The text of every matching element."""
-        return await self.evaluate(
+        return await self._js(
             _script(
                 "[...document.querySelectorAll(SELECTOR)].map(e => e.textContent)",
                 SELECTOR=selector,
@@ -178,13 +234,13 @@ class Actions:
         )
 
     async def count(self, selector: str) -> int:
-        return await self.evaluate(
+        return await self._js(
             _script("document.querySelectorAll(SELECTOR).length", SELECTOR=selector)
         )
 
     async def attribute(self, selector: str, name: str) -> str | None:
         """An attribute of the first matching element; None without element or attribute."""
-        return await self.evaluate(
+        return await self._js(
             _script(
                 "document.querySelector(SELECTOR)?.getAttribute(NAME) ?? null",
                 SELECTOR=selector,
@@ -194,7 +250,7 @@ class Actions:
 
     async def value(self, selector: str) -> str | None:
         """The current value of an input, textarea or select."""
-        return await self.evaluate(
+        return await self._js(
             _script("document.querySelector(SELECTOR)?.value ?? null", SELECTOR=selector)
         )
 
@@ -224,7 +280,7 @@ class Actions:
             HIDDEN=hidden,
         )
         async with compat.timeout(self.timeout if timeout is None else timeout):
-            while not await self.evaluate(expression):
+            while not await self._js(expression):
                 await asyncio.sleep(0.05)
 
     # Input.
@@ -248,8 +304,12 @@ class Actions:
 
     async def _found(self, selector: str, group: str, expression: str | None = None) -> str:
         """The first matching element, or the one `expression` gives, as a remote object."""
-        expression = expression or f"document.querySelector({json.dumps(selector)})"
-        found = await self._object(expression, group)
+        expression = expression or query(selector)
+        if is_ref(selector):
+            params = {"expression": expression, "objectGroup": group}
+            found = raise_for(await self._isolated(params)).get("objectId")
+        else:
+            found = await self._object(expression, group)
         if found is None:
             raise LeanpageError(f"No element matches {selector!r}")
         return found
@@ -456,14 +516,14 @@ class Actions:
 
     async def focus(self, selector: str, *, timeout: float | None = None) -> None:
         await self.wait_for(selector, timeout=timeout)
-        await self.evaluate(_script("document.querySelector(SELECTOR).focus()", SELECTOR=selector))
+        await self._js(_script("document.querySelector(SELECTOR).focus()", SELECTOR=selector))
 
     async def _click_into(self, selector: str, timeout: float | None) -> None:
         """Give an element the focus as a person does: a field with a click, unless it has
         the focus already, and the caret then goes to the end of what it holds. Anything
         else (a button, a link) gets it as from the Tab key, so that nothing is clicked."""
         await self.wait_for(selector, timeout=timeout)
-        focused, visible, editable = await self.evaluate(
+        focused, visible, editable = await self._js(
             _script(
                 """(() => {
           const e = document.querySelector(SELECTOR);
@@ -481,7 +541,7 @@ class Actions:
             await self.focus(selector, timeout=timeout)
             return
         await self.click(selector, timeout=timeout, humanize=True)
-        await self.evaluate(
+        await self._js(
             _script(
                 """(() => {
           const e = document.querySelector(SELECTOR);
@@ -499,7 +559,7 @@ class Actions:
         The page gets `input` and `change` events. `type()` sends key presses instead.
         """
         await self.wait_for(selector, visible=True, timeout=timeout)
-        await self.evaluate(
+        await self._js(
             _script(
                 """(() => {
           const e = document.querySelector(SELECTOR);
@@ -697,7 +757,7 @@ class Actions:
             chosen = await self._select_by_keys(selector, kind, wanted[0])
             if chosen is not None:
                 return chosen
-        return await self.evaluate(
+        return await self._js(
             _script(
                 """(() => {
           const e = document.querySelector(SELECTOR);
@@ -728,7 +788,7 @@ class Actions:
         keys past the disabled options, as Chrome on Windows and Linux moves through them.
         None where that does not apply: a multiple select, a disabled option, or a Mac,
         where an arrow key opens the list instead."""
-        steps = await self.evaluate(
+        steps = await self._js(
             _script(
                 """(() => {
           const e = document.querySelector(SELECTOR);
@@ -757,8 +817,8 @@ class Actions:
                 await asyncio.sleep(human.key_gap(rng))
             await self.press(None, "ArrowDown" if steps > 0 else "ArrowUp", humanize=True)
         value = _script("document.querySelector(SELECTOR).value", SELECTOR=selector)
-        reached = await self.evaluate(value)
-        expected = await self.evaluate(
+        reached = await self._js(value)
+        expected = await self._js(
             _script(
                 """(() => {
           const options = [...document.querySelector(SELECTOR).options];
@@ -788,21 +848,19 @@ class Actions:
         })()""",
             SELECTOR=selector,
         )
-        checked, visible = await self.evaluate(state)
+        checked, visible = await self._js(state)
         if checked == wanted:
             return
         like_a_person = self._human(humanize)
         if visible:
             await self.click(selector, timeout=timeout, humanize=humanize)
-        elif like_a_person and await self.evaluate(_script(f"!!{_LABEL}", SELECTOR=selector)):
+        elif like_a_person and await self._js(_script(f"!!{_LABEL}", SELECTOR=selector)):
             # Styled checkboxes hide the input itself; a person clicks its label.
             await self._reach(selector, True, _script(_LABEL, SELECTOR=selector))
             await self._clicks("left", 1, True)
         else:  # Styled checkboxes hide the input itself; its label takes the click.
-            await self.evaluate(
-                _script("document.querySelector(SELECTOR).click()", SELECTOR=selector)
-            )
-        if (await self.evaluate(state))[0] != wanted:
+            await self._js(_script("document.querySelector(SELECTOR).click()", SELECTOR=selector))
+        if (await self._js(state))[0] != wanted:
             raise LeanpageError(f"{selector!r} did not change: the page prevented it")
 
     async def check(
@@ -825,9 +883,7 @@ class Actions:
         await self.wait_for(selector, timeout=timeout)
         group = f"leanpage-{next(_groups)}"
         try:
-            found = await self._object(f"document.querySelector({json.dumps(selector)})", group)
-            if found is None:
-                raise LeanpageError(f"No element matches {selector!r}")
+            found = await self._found(selector, group)
             await self._send(
                 "DOM.setFileInputFiles", {"files": [str(path) for path in files], "objectId": found}
             )

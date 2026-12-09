@@ -37,6 +37,31 @@ which defaults to images, media and fonts. Pass `block_resources=()` to load eve
 as for faithful screenshots. Stylesheets are never blocked here: a page without its styles
 has its buttons in the wrong places.
 
+## Selectors
+
+Every method that takes a selector takes a CSS selector, and these as well:
+
+```python
+page.click("text=Log in")                       # visible text
+page.click('role=button[name="Save draft"]')    # the role and name a screen reader announces
+page.text("xpath=//table//tr[2]/td[1]")         # XPath; a selector that starts with // too
+```
+
+| Selector | Matches |
+| --- | --- |
+| `text=Log in` | Visible elements whose text contains "log in", ignoring case and runs of whitespace. Of nested elements, the innermost that holds the text. An input button's text is its value |
+| `text="Log in"` | The same, but the whole text, exactly (whitespace still collapsed) |
+| `role=button` | Elements with that ARIA role, given by a `role` attribute or by the element (`<button>`, `<a href>` is a `link`, `<input>` a `textbox`, `<select>` a `combobox`, `<h2>` a `heading`, ...). Hidden ones, and those inside `aria-hidden="true"`, are left out |
+| `role=button[name="Save"]` | ...whose accessible name is "Save", ignoring case and whitespace: from `aria-labelledby`, `aria-label`, a field's `<label>`, its `title` or `placeholder`, an image's `alt`, or the text inside |
+| `role=link[name*="price"]` | ...whose name contains "price" |
+| `role=heading[level=2]`, `role=checkbox[checked]`, `[checked=false]` | ...in a state: `level`, `checked`, `disabled`, `expanded`, `selected`, `pressed` |
+| `xpath=//ul/li[2]`, `//ul/li[2]` | What the XPath expression selects, hidden elements included, as with CSS |
+
+A CSS selector costs exactly what it did before; the other kinds run a small search of their
+own in the page, which walks the elements once. They look in the document itself,
+not into shadow roots. A role selector that does not parse raises `ValueError` before anything
+is sent; a wrong XPath raises `JavaScriptError`. `frame()` takes CSS only.
+
 ## Reading
 
 | Method | Returns |
