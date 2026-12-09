@@ -1,5 +1,6 @@
 """mode="http": what the session's Chrome would send, sent without it, on one cookie jar."""
 
+import asyncio
 import re
 import tempfile
 import time
@@ -115,6 +116,22 @@ def test_the_browser_and_http_mode_share_one_cookie_jar():
             jar = {cookie["name"]: cookie["value"] for cookie in await session.get_cookies()}
             await session.get(origin.url("/headers?again"), mode="http")
             assert origin.last["/headers"]["cookie"] == f"sid={jar['sid']}"
+
+    run(scenario)
+
+
+@needs_curl
+def test_requests_at_the_same_time_count_their_own_bytes():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            slow, quick = origin.url("/delay/400/shop"), origin.url("/static-list")
+            alone = [(await session.get(url, mode="http")).transferred for url in (slow, quick)]
+            together = await asyncio.gather(
+                session.get(slow, mode="http"), session.get(quick, mode="http")
+            )
+        # One request's bytes must not end up in the other's count.
+        for single, both in zip(alone, (answer.transferred for answer in together), strict=True):
+            assert abs(both - single) < 100, (alone, [answer.transferred for answer in together])
 
     run(scenario)
 

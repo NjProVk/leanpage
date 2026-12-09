@@ -591,7 +591,7 @@ class HttpClients:
         relation = None
         history: list[Response] = []
         hinted = False
-        self._received = 0
+        received = 0  # This request's bytes: requests at the same time keep their own.
         started = time.perf_counter()
         try:
             async with compat.timeout(plan.timeout):
@@ -639,7 +639,9 @@ class HttpClients:
                         values["sec-fetch-site"] = relation
                     h1 = url.startswith("http:") or _origin(url) in self._h1
                     if preflight is not None:
-                        await self._preflight(client, preflight, values, url, proxy, plan, h1)
+                        received += await self._preflight(
+                            client, preflight, values, url, proxy, plan, h1
+                        )
                     headers, order = build(
                         template,
                         values,
@@ -651,6 +653,7 @@ class HttpClients:
                     answer = await self._request(
                         client, method, url, headers, order, body, plan.timeout
                     )
+                    received += _size(answer)
                     await self._keep_cookies(cdp, context, answer, url)
                     folded = _fold(answer)
                     if not script:
@@ -698,7 +701,7 @@ class HttpClients:
             reason=str(answer.reason or ""),
         )
         response.history = history
-        response.transferred = self._received
+        response.transferred = received
         return response
 
     async def _request(self, client, method, url, headers, order, body, timeout):
@@ -714,7 +717,6 @@ class HttpClients:
             http_version=CurlHttpVersion.V1_1 if url.startswith("http:") else None,
             extra_fp={"header_order": order},  # curl drops Connection over HTTP/2 itself.
         )
-        self._received += answer.header_size + answer.download_size  # As they came.
         if url.startswith("https:"):
             if answer.http_version in (1, 2):  # curl's numbers for HTTP/1.0 and 1.1.
                 self._h1.add(_origin(url))
@@ -722,15 +724,16 @@ class HttpClients:
                 self._h1.discard(_origin(url))
         return answer
 
-    async def _preflight(self, client, template, values, url, proxy, plan, h1) -> None:
-        """The OPTIONS request Chrome sends first for a cross-origin request that needs one."""
+    async def _preflight(self, client, template, values, url, proxy, plan, h1) -> int:
+        """The OPTIONS request Chrome sends first for a cross-origin request that needs one.
+        Returns the bytes it brought: none when a passed one is still remembered."""
         learnt = {name.lower(): value for name, value in template}
         method = learnt.get("access-control-request-method", "")
         named = _names(learnt.get("access-control-request-headers", ""))
         origin = values["origin"]
         key = (proxy, origin, url, method, frozenset(named))
         if self._preflights.get(key, 0) > time.monotonic():
-            return  # Chrome keeps a passed preflight for its Access-Control-Max-Age.
+            return 0  # Chrome keeps a passed preflight for its Access-Control-Max-Age.
         sent = {name: values[name] for name in ("origin", "referer", "sec-fetch-site")}
         for name in ("user-agent", "accept-language"):
             if name in values:
@@ -754,6 +757,7 @@ class HttpClients:
         with contextlib.suppress(ValueError):
             seconds = min(int(folded.get("access-control-max-age", "5")), 7200)
             self._preflights[key] = time.monotonic() + seconds
+        return _size(answer)
 
     @staticmethod
     async def _keep_cookies(cdp, context: str, answer, url: str) -> None:
@@ -764,6 +768,11 @@ class HttpClients:
         ]
         if cookies:
             await cdp.send("Storage.setCookies", {"cookies": cookies, "browserContextId": context})
+
+
+def _size(answer) -> int:
+    """The bytes an answer brought, compressed, as they came: its headers and body."""
+    return answer.header_size + answer.download_size
 
 
 def _translated(exc: Exception, url: str, proxy) -> Exception:
