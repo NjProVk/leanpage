@@ -4,6 +4,7 @@ import contextlib
 import fnmatch
 import inspect
 import json
+import logging
 import re
 import time
 from collections.abc import Iterable
@@ -21,6 +22,8 @@ from .fingerprint import Fingerprint
 from .proxy import Proxy
 from .turnstile import ChallengeStatus, Turnstile
 from .waits import Navigation, NetworkIdle
+
+log = logging.getLogger(__name__)
 
 
 def scoped_script(script: str, pattern: str | None = None) -> str:
@@ -43,7 +46,11 @@ class AsyncPage(Actions):
         proxy: Proxy | None,
         auto_turnstile: bool = False,
         turnstile_timeout: float = 30.0,
+        file_filter=None,
+        dialogs="accept",
     ):
+        if file_filter is not None and not callable(file_filter):
+            raise TypeError("file_filter must be a function that takes a file:// address")
         self._cdp = cdp
         self.target_id = target
         self.session_id = session
@@ -61,6 +68,8 @@ class AsyncPage(Actions):
         self._generations: dict[str, int] = {}  # Bumped when a frame gets a new document.
         self._remote: dict[str, str] = {}  # Out-of-process frame id -> its session.
         self._dialogs: Any = "accept"
+        self.dialogs = dialogs  # Checked by the setter.
+        self._file_filter = file_filter
         self.last_dialog: dict | None = None
         self._response: dict = {}
         self._elapsed = 0.0
@@ -145,14 +154,18 @@ class AsyncPage(Actions):
         for script in init_scripts:
             await self.add_init_script(script)
         auth = self._proxy is not None and self._proxy.username is not None
-        if auth or self._blocked:
+        files = self._file_filter is not None
+        if auth or self._blocked or files:
             self._on("Fetch.requestPaused", self._request_paused)
             self._on("Fetch.authRequired", self._auth_required)
-            patterns = (
-                [{"urlPattern": "*"}]
-                if auth
-                else [{"urlPattern": "*", "resourceType": kind} for kind in self._blocked]
-            )
+            # One Fetch.enable for everything: a second call would replace these patterns,
+            # and the proxy's login would stop working.
+            if auth:
+                patterns = [{"urlPattern": "*"}]  # Every request, file:// ones included.
+            else:
+                patterns = [{"urlPattern": "*", "resourceType": kind} for kind in self._blocked]
+                if files:
+                    patterns.append({"urlPattern": "file:*"})
             await self.send("Fetch.enable", {"patterns": patterns, "handleAuthRequests": auth})
 
     def _response_received(self, event: dict) -> None:
@@ -180,13 +193,15 @@ class AsyncPage(Actions):
     @property
     def dialogs(self):
         """What happens to alert(), confirm() and prompt(): "accept" (the default), "dismiss",
-        or a function that gets the dialog and returns True, False or the text for a prompt."""
+        a function that gets the dialog and returns True, False or the text for a prompt, or
+        None: leanpage does not answer, and the caller answers Page.javascriptDialogOpening
+        itself with Page.handleJavaScriptDialog."""
         return self._dialogs
 
     @dialogs.setter
     def dialogs(self, policy) -> None:
-        if not callable(policy) and policy not in {"accept", "dismiss"}:
-            raise ValueError('dialogs must be "accept", "dismiss" or a function')
+        if policy is not None and not callable(policy) and policy not in {"accept", "dismiss"}:
+            raise ValueError('dialogs must be "accept", "dismiss", None or a function')
         self._dialogs = policy
 
     async def _dialog_opening(self, event: dict) -> None:
@@ -197,6 +212,8 @@ class AsyncPage(Actions):
             "url": event.get("url", ""),
         }
         self.last_dialog = dialog
+        if self._dialogs is None:
+            return  # The caller answers; until then the page waits, as a browser would.
         try:
             policy = self._dialogs
             answer = policy(dialog) if callable(policy) else policy == "accept"
@@ -214,6 +231,11 @@ class AsyncPage(Actions):
     async def _request_paused(self, event: dict) -> None:
         try:
             params = {"requestId": event["requestId"]}
+            url = event["request"]["url"]
+            if self._file_filter is not None and url[:5].lower() == "file:":
+                if not await self._file_allowed(url):
+                    await self.send("Fetch.failRequest", params | {"errorReason": "AccessDenied"})
+                    return
             if event.get("resourceType") in self._blocked:
                 await self.send("Fetch.failRequest", params | {"errorReason": "BlockedByClient"})
             else:
@@ -221,6 +243,17 @@ class AsyncPage(Actions):
         except Exception as exc:
             if not self._closed:
                 self._handler_error = exc
+
+    async def _file_allowed(self, url: str) -> bool:
+        """The file_filter's answer; a filter that fails denies, as a closed door should."""
+        try:
+            answer = self._file_filter(url)
+            if inspect.isawaitable(answer):
+                answer = await answer
+            return bool(answer)
+        except Exception as exc:
+            log.warning("file_filter failed for %s, access denied: %r", url, exc)
+            return False
 
     async def _auth_required(self, event: dict) -> None:
         request_id = event["requestId"]

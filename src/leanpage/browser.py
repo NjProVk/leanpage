@@ -43,6 +43,8 @@ class AsyncBrowser:
         init_scripts: Iterable[str] = (),
         font_preferences: FontPreferences | None = None,
         extensions: Iterable[str | Path] = (),
+        file_filter=None,
+        dialogs="accept",
     ):
         if timeout <= 0 or concurrency < 1:
             raise ValueError("timeout and concurrency must be positive")
@@ -72,6 +74,14 @@ class AsyncBrowser:
         self.cleanup = cleanup
         self.font_preferences = font_preferences
         self.extensions = tuple(extensions)
+        if file_filter is not None and not callable(file_filter):
+            raise TypeError("file_filter must be a function that takes a file:// address")
+        if dialogs is not None and not callable(dialogs) and dialogs not in {"accept", "dismiss"}:
+            raise ValueError('dialogs must be "accept", "dismiss", None or a function')
+        # Asked about every file:// request of every page and popup this browser attaches:
+        # True lets it through, False refuses it (AccessDenied). It may be async.
+        self.file_filter = file_filter
+        self.dialogs = dialogs  # For every page this browser opens or attaches.
         if isinstance(init_scripts, str):
             raise TypeError("init_scripts must be an iterable of JavaScript source strings")
         self.init_scripts = list(init_scripts)
@@ -320,6 +330,8 @@ class AsyncBrowser:
             proxy=self.proxy,
             auto_turnstile=self.auto_turnstile,
             turnstile_timeout=self.turnstile_timeout,
+            file_filter=self.file_filter,
+            dialogs=self.dialogs,
         )
         try:
             await page._initialize(self.fingerprint, self.init_scripts, identity)

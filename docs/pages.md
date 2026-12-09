@@ -96,6 +96,13 @@ print(page.last_dialog)        # {"type": "confirm", "message": "Sure?", "defaul
 A function gets the dialog and returns `True` (OK), `False` (Cancel) or the text for a prompt;
 it can be `async`.
 
+`page.dialogs = None` leaves dialogs to your own code: leanpage records `last_dialog` and does
+not answer, so the page waits, as a browser with a person in front of it would, and the
+`Page.javascriptDialogOpening` event reaches whoever listens for it on the page's session. Answer
+with `page.send("Page.handleJavaScriptDialog", {"accept": True})`. A click that opens a dialog
+returns only once it is answered. `AsyncBrowser(dialogs=...)` sets the same for every page the
+browser opens or attaches.
+
 ## Frames
 
 The document inside an `<iframe>` is a frame. It has every reading and input method of a page:

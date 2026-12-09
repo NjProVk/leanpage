@@ -1,0 +1,152 @@
+"""Browser options for embedding leanpage: a filter for local files, dialogs left to the caller."""
+
+import asyncio
+
+import pytest
+
+from helpers import TEMP, Served, run
+from leanpage.chromium import _with_disabled_features
+
+pytest.importorskip("curl_cffi", reason='needs pip install "leanpage[full]"')
+
+from leanpage import AsyncBrowser, NavigationError  # noqa: E402
+
+
+@pytest.fixture
+def site(tmp_path):
+    """Local files: a page that shows an allowed image and frame, and a secret frame."""
+    (tmp_path / "top.html").write_text(
+        '<html><body><h1 id="top">top</h1><img id="pic" src="pic.png">'
+        '<iframe id="open" src="open.html"></iframe>'
+        '<iframe id="secret" src="secret.html"></iframe></body></html>'
+    )
+    (tmp_path / "open.html").write_text("<html><body>open frame</body></html>")
+    (tmp_path / "secret.html").write_text("<html><body>secret frame</body></html>")
+    (tmp_path / "pic.png").write_bytes(b"")
+    return tmp_path
+
+
+def test_file_filter_decides_every_file_request(site):
+    asked: list[str] = []
+
+    def allow(url: str) -> bool:
+        asked.append(url.rsplit("/", 1)[-1])
+        return "secret" not in url
+
+    async def scenario(origin):
+        async with AsyncBrowser(temp_dir=TEMP, file_filter=allow) as browser:
+            page = await browser.open((site / "top.html").as_uri(), allow_file=True)
+            await asyncio.sleep(0.3)  # The frames finish loading.
+            assert await page.text("#top") == "top"
+            # Each file:// page is an origin of its own: read the frames through leanpage.
+            assert await (await page.frame("#open")).text() == "open frame"
+            secret = await page.frame("#secret")
+            assert await secret.text() != "secret frame", "refused: an error page instead"
+            assert {"top.html", "open.html", "secret.html", "pic.png"} <= set(asked)
+            with pytest.raises(NavigationError, match="ACCESS_DENIED"):
+                await page.goto((site / "secret.html").as_uri(), allow_file=True)
+
+            # A popup that leanpage attaches gets the same filter.
+            await page.evaluate("window.open('about:blank', 'popup')")
+            await asyncio.sleep(0.3)
+            targets = (await page.send("Target.getTargets"))["targetInfos"]
+            popup_id = next(
+                info["targetId"]
+                for info in targets
+                if info["type"] == "page" and info["targetId"] != page.target_id
+            )
+            popup = await browser.attach_page(popup_id)
+            with pytest.raises(NavigationError, match="ACCESS_DENIED"):
+                await popup.goto((site / "secret.html").as_uri(), allow_file=True)
+            await popup.goto((site / "open.html").as_uri(), allow_file=True)
+            assert await popup.text() == "open frame"
+            await popup.close()
+            await page.close()
+
+    run(scenario)
+
+
+def test_an_async_or_failing_filter(site):
+    async def slow_allow(url: str) -> bool:
+        await asyncio.sleep(0.01)
+        return url.endswith("open.html")
+
+    def broken(url: str) -> bool:
+        raise RuntimeError("no idea")
+
+    async def scenario(origin):
+        async with AsyncBrowser(temp_dir=TEMP, file_filter=slow_allow) as browser:
+            async with await browser.open((site / "open.html").as_uri(), allow_file=True) as page:
+                assert await page.text() == "open frame"
+                with pytest.raises(NavigationError, match="ACCESS_DENIED"):
+                    await page.goto((site / "top.html").as_uri(), allow_file=True)
+        async with AsyncBrowser(temp_dir=TEMP, file_filter=broken) as browser:
+            page = await browser.new_page()
+            with pytest.raises(NavigationError, match="ACCESS_DENIED"):
+                await page.goto((site / "open.html").as_uri(), allow_file=True)
+            await page.close()
+        with pytest.raises(TypeError):
+            AsyncBrowser(file_filter="no")
+
+    run(scenario)
+
+
+def test_the_filter_and_a_proxy_login_share_one_interception(site):
+    with Served(users={"anna": "secret"}) as (origin, proxy):
+
+        async def scenario():
+            async with AsyncBrowser(
+                temp_dir=TEMP, proxy=proxy.url("anna"), file_filter=lambda url: "secret" not in url
+            ) as browser:
+                async with await browser.open(origin.url("/headers")) as page:
+                    echo = await page.evaluate("JSON.parse(document.body.innerText)")
+                    assert echo["headers"]["x-proxy-user"] == "anna", "the proxy login works"
+                    await page.goto((site / "open.html").as_uri(), allow_file=True)
+                    assert await page.text() == "open frame"
+                    with pytest.raises(NavigationError, match="ACCESS_DENIED"):
+                        await page.goto((site / "secret.html").as_uri(), allow_file=True)
+                    await page.goto(origin.url("/headers"))  # And the proxy still answers.
+                    echo = await page.evaluate("JSON.parse(document.body.innerText)")
+                    assert echo["headers"]["x-proxy-user"] == "anna"
+
+        asyncio.run(scenario())
+
+
+def test_dialogs_can_be_left_to_the_caller():
+    async def scenario(origin):
+        async with AsyncBrowser(temp_dir=TEMP, dialogs=None) as browser:
+            page = await browser.open(origin.url("/form"))
+            assert page.dialogs is None
+            opened: asyncio.Queue = asyncio.Queue()
+            page._cdp.on("Page.javascriptDialogOpening", opened.put_nowait, page.session_id)
+            click = asyncio.create_task(page.click("#ask"))
+            dialog = await asyncio.wait_for(opened.get(), 10)
+            assert dialog["type"] == "confirm" and dialog["message"] == "Sure?"
+            await asyncio.sleep(0.2)
+            assert not click.done() or await page.evaluate("out.textContent") == "", "waiting"
+            await page.send("Page.handleJavaScriptDialog", {"accept": False})
+            await click
+            assert await page.text("#out") == "confirm:false"
+            assert page.last_dialog["message"] == "Sure?"
+            page.dialogs = "accept"  # And back to answering by itself.
+            await page.click("#ask")
+            assert await page.text("#out") == "confirm:true"
+            await page.close()
+        async with AsyncBrowser(temp_dir=TEMP, dialogs="dismiss") as browser:
+            async with await browser.open(origin.url("/form")) as page:
+                await page.click("#ask")
+                assert await page.text("#out") == "confirm:false"
+        with pytest.raises(ValueError):
+            AsyncBrowser(dialogs="maybe")
+
+    run(scenario)
+
+
+def test_disabled_features_are_merged_into_one_switch():
+    merged = _with_disabled_features(
+        ["--a", "--disable-features=Foo,PreconnectToSearch", "--b", "--disable-features=Bar"],
+        ("PreconnectToSearch", "SearchEnginePreconnect2"),
+    )
+    switches = [arg for arg in merged if arg.startswith("--disable-features=")]
+    assert switches == ["--disable-features=Foo,PreconnectToSearch,Bar,SearchEnginePreconnect2"]
+    assert merged[:2] == ["--a", "--b"], "other switches keep their order"

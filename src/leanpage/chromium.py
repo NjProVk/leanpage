@@ -87,6 +87,30 @@ def _unwrapped(found: str) -> str:
     return found
 
 
+# Chromium's own connections that would otherwise go through a customer's proxy: it keeps a
+# connection to its default search engine (google.com) open, with retries and a ping every
+# 27 s (SearchEnginePreconnect2, on by default since about 2025; PreconnectToSearch before).
+_ALWAYS_DISABLED = ("PreconnectToSearch", "SearchEnginePreconnect2")
+
+
+def _with_disabled_features(args: list[str], always: tuple[str, ...]) -> list[str]:
+    """`args` with every --disable-features merged into one that also lists `always`.
+
+    Chromium reads only the last --disable-features it is given, so two of them, ours and
+    a caller's, would silently undo each other.
+    """
+    prefix = "--disable-features="
+    names: list[str] = []
+    kept = []
+    for arg in args:
+        if arg.startswith(prefix):
+            names += [name for name in arg[len(prefix) :].split(",") if name]
+        else:
+            kept.append(arg)
+    names = list(dict.fromkeys([*names, *always]))
+    return [*kept, prefix + ",".join(names)]
+
+
 def find_browser(executable: str | Path | None = None) -> str:
     explicit = executable or os.environ.get("LEANPAGE_EXECUTABLE")
     if explicit:
@@ -397,7 +421,7 @@ class Chromium:
                 args.append("--disable-dev-shm-usage")
         elif self.sandbox is False:
             args.append("--no-sandbox")
-        args.extend(self.args)
+        args = _with_disabled_features(args + list(self.args), _ALWAYS_DISABLED)
         if "--no-startup-window" not in self.args:
             args.append("about:blank")
         try:

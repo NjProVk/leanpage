@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.1
+
+### Added
+
+- `AsyncBrowser(file_filter=...)`: a function, plain or async, that decides every `file://`
+  request of every page and popup the browser opens or attaches. Refused requests fail with
+  `AccessDenied`. It shares one `Fetch.enable` with the login of an authenticated proxy.
+- `dialogs=None`, on a page or as `AsyncBrowser(dialogs=...)` for all of them: leanpage leaves
+  `alert()`, `confirm()` and `prompt()` unanswered, and the caller answers
+  `Page.javascriptDialogOpening` itself.
+
+### Fixed
+
+- The interactive `Browser` kept a connection to Chromium's default search engine
+  (google.com) open through its proxy, as sessions did before 0.4.0. Every Chromium leanpage
+  starts now switches it off, and `--disable-features` given in `args` is merged with
+  leanpage's own instead of replacing it.
+
 ## 0.4.0
 
 ### Added

@@ -86,6 +86,28 @@ with Browser(headless=True) as browser:
 Images, media and fonts are blocked by default. For faithful screenshots pass
 `block_resources=()`.
 
+## Local files and dialogs
+
+Two options for embedding a browser in a tool that others drive, such as an MCP server:
+
+```python
+def allowed(url: str) -> bool:                 # may also be async
+    return url.startswith("file:///srv/public/")
+
+async with AsyncBrowser(file_filter=allowed, dialogs=None) as browser:
+    page = await browser.open("file:///srv/public/report.html", allow_file=True)
+```
+
+`file_filter` is asked about every `file://` request of every page and popup the browser opens
+or attaches: documents, frames, images, scripts. `True` lets it through; `False` refuses it as
+`AccessDenied`, so a navigation raises `NavigationError` (`net::ERR_ACCESS_DENIED`). A filter
+that raises an exception refuses as well. The requests are paused through the same
+`Fetch.enable` that answers an authenticated proxy's login, so both work together.
+
+`dialogs` is what `page.dialogs` is for each page: `"accept"` (default), `"dismiss"`, a
+function, or `None` to leave `alert()`, `confirm()` and `prompt()` to your code; see
+[pages.md](pages.md#dialogs).
+
 ## Proxies
 
 `Browser(proxy=...)` takes the same formats as a session and applies the proxy to both HTTP mode
