@@ -34,6 +34,8 @@ class Retry:
     methods      methods that may be repeated. POST is not: it may have been delivered.
     timeouts     repeat when no document arrived in time
     errors       repeat on proxy and connection failures (not on certificate or DNS errors)
+    blocks       repeat when `detect_blocks` recognised a protection's page instead of the
+                 site's (see `leanpage.blocks`)
 
     With a `ProxyPool`, each repeat goes through a proxy this request has not used yet.
     """
@@ -45,6 +47,7 @@ class Retry:
     methods: frozenset[str] = frozenset({"GET"})
     timeouts: bool = True
     errors: bool = True
+    blocks: bool = True
 
     def __post_init__(self):
         if self.total < 0 or self.backoff < 0 or self.max_backoff < 0:

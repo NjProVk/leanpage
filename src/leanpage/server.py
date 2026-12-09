@@ -166,6 +166,7 @@ def _answer(response, with_text: bool = True) -> dict:
         "attempts": response.attempts,
         "proxy": response.proxy,
         "transferred": response.transferred,
+        "blocked": response.blocked,
         "complete": response.complete,
         "mode": response.mode,
         "headers": response.headers,

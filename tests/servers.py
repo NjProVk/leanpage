@@ -251,6 +251,12 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
             return _response(code, b"", [("Location", f"/chain/{left - 1}")])
         if path == "/redirect":
             return _response(302, b"", [("Location", "/")])
+        if path == "/guarded":  # A protection that turns away the proxy user "flagged".
+            if headers.get("x-proxy-user") == "flagged":
+                page = b"<html><head><title>Just a moment...</title></head><body></body></html>"
+                wall = [html, ("Server", "cloudflare"), ("cf-mitigated", "challenge")]
+                return _response(403, page, wall)
+            return _response(200, b"<html><body>the site itself</body></html>", [html])
         if path == "/early":  # The answer at once; a blocking script holds up the rest.
             page = b"""<html><body><div class="hit">found</div>
 <script src="/delay/1500/app-bundle.js"></script><p id="tail">tail</p></body></html>"""

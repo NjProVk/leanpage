@@ -80,6 +80,8 @@ class Response:
     elapsed      seconds this attempt took, without waiting for a free tab
     attempts     how many attempts were made (1 unless retries happened)
     proxy        `user@host:port` of the proxy that served it, or None; never the password
+    blocked      with `detect_blocks`: what answered instead of the site ("cloudflare",
+                 "captcha", "rate-limit", ...; see `leanpage.blocks`), or None
     transferred  bytes received from the network for it: headers and bodies as they came,
                  compressed; in fast and full mode with the page's scripts, styles and data.
                  Raw and status mode count the headers and the declared body length.
@@ -102,6 +104,7 @@ class Response:
         "_reason",
         "_tree",
         "attempts",
+        "blocked",
         "captured",
         "complete",
         "data",
@@ -149,6 +152,7 @@ class Response:
         self.pdf: bytes | None = None
         self.history: list[Response] = []
         self.transferred = 0
+        self.blocked: str | None = None
         self._body = body
         self._reason = reason
         self._tree = None

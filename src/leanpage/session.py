@@ -32,6 +32,7 @@ from urllib.parse import urldefrag, urlencode, urlsplit
 from . import compat
 from .auto import needs_rendering
 from .blocking import FAST_RESOURCES, TRACKERS
+from .blocks import detect
 from .engine import Engine, create, engine_for_running_loop, spawn
 from .errors import (
     BrowserClosedError,
@@ -111,6 +112,7 @@ _SESSION_OPTIONS = frozenset(
         "dev_cache",
         "dev_cache_ttl",
         "max_bytes",
+        "detect_blocks",
         "base_url",
         "rate_limit",
         "viewport",
@@ -349,6 +351,11 @@ class AsyncSession:
     dev_cache        a folder that keeps every GET response, so a site is asked only once
                      while you write a parser; `dev_cache_ttl` seconds limits how old a
                      kept answer may be. For development, not for production.
+    detect_blocks    experimental, off by default. True: each answer is checked for a bot
+                     protection's or rate limit's page (Cloudflare, Akamai, DataDome, a
+                     captcha, ...; see `leanpage.blocks`). `response.blocked` names it; such
+                     an answer is retried like a failed one (`Retry.blocks`), and a pool's
+                     proxy rests for that site only.
     max_bytes        a traffic budget: once the session's responses have brought this many
                      bytes (see `Response.transferred`), it refuses to start more requests
                      with `TrafficLimitExceeded`. `stats()` shows what was spent.
@@ -387,6 +394,7 @@ class AsyncSession:
         dev_cache=None,
         dev_cache_ttl: float | None = None,
         max_bytes: int | None = None,
+        detect_blocks: bool = False,
     ):
         self._mode = _mode(mode)
         self._wait_until = _wait_until(wait_until)
@@ -423,6 +431,7 @@ class AsyncSession:
         ):
             raise ValueError("max_bytes must be a whole number of bytes, 0 or more")
         self._max_bytes = max_bytes
+        self._detect_blocks = bool(detect_blocks)
         # Responses and the bytes they brought: in all, per mode and per proxy.
         self._traffic: dict = {"requests": 0, "received": 0, "modes": Counter(), "proxies": {}}
         self._auto_zone = timezone == "auto"
@@ -734,7 +743,7 @@ class AsyncSession:
                     f"The session has received {self._traffic['received']} bytes, its "
                     f"max_bytes is {self._max_bytes}: {plan.url} is not requested"
                 )
-            proxy = self._pool._pick(tried) if self._pool else self._proxy
+            proxy = self._pool._pick(tried, site=host) if self._pool else self._proxy
             if self._rate:
                 await self._rate.wait(host)
             try:
@@ -763,15 +772,22 @@ class AsyncSession:
                 tried.append(proxy)
                 await asyncio.sleep(policy.pause(attempt))
                 continue
+            if self._detect_blocks:
+                text = "" if response.mode == "status" else response.text
+                response.blocked = detect(
+                    response.status_code, response.headers, text, response.url
+                )
             self._count(proxy, response)
             if proxy and self._pool:
-                accepted = response.status_code not in _REFUSED
+                accepted = response.status_code not in _REFUSED and not response.blocked
                 self._pool._report(
                     proxy,
                     accepted,
                     response.elapsed,
                     status=response.status_code,
                     received=response.transferred,
+                    site=host,
+                    blocked=response.blocked,
                 )
             if response.mode in ("fast", "full"):
                 # The client hints this page asked Chrome for, for later mode="http" requests.
@@ -779,11 +795,15 @@ class AsyncSession:
                 self._http.note(proxy, response.url, response.headers)
             response.attempts = attempt
             response.proxy = proxy.label if proxy else None
-            if response.status_code not in policy.statuses or attempt > policy.total:
+            again = response.status_code in policy.statuses or (
+                response.blocked is not None and policy.blocks
+            )
+            if not again or attempt > policy.total or not repeatable:
                 return response
-            if not repeatable:
-                return response
-            log.info("Attempt %d for %s answered %d", attempt, plan.url, response.status_code)
+            if response.blocked:
+                log.info("Attempt %d for %s: %s answered", attempt, plan.url, response.blocked)
+            else:
+                log.info("Attempt %d for %s answered %d", attempt, plan.url, response.status_code)
             tried.append(proxy)
             await asyncio.sleep(policy.pause(attempt, response.headers.get("retry-after")))
 

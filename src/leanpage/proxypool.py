@@ -56,6 +56,8 @@ class ProxyStats:
                             answers with these status codes
     last_error              the last failure: "ProxyError: ...", "HTTP 429", ...; None so far
     received                bytes its answers brought (see `Response.transferred`)
+    blocked                 answers that `detect_blocks` recognised as a protection's page
+    blocked_on              the sites it rests for after such an answer, until its rest ends
     """
 
     proxy: str
@@ -73,6 +75,8 @@ class ProxyStats:
     status_5xx: int = 0
     last_error: str | None = None
     received: int = 0
+    blocked: int = 0
+    blocked_on: tuple[str, ...] = ()
 
 
 class _State:
@@ -81,9 +85,11 @@ class _State:
         "in_a_row",
         "last_error",
         "moving",
+        "blocked",
         "proxy",
         "received",
         "requests",
+        "sites",
         "rests",
         "resting_until",
         "seconds",
@@ -107,6 +113,9 @@ class _State:
         self.resting_until = 0.0
         self.status_403 = self.status_429 = self.status_5xx = 0
         self.received = 0  # Bytes its answers brought.
+        self.blocked = 0
+        # Sites that answered it with a protection's page: site -> (rests so far, rest end).
+        self.sites: dict[str, tuple[int, float]] = {}
         self.last_error: str | None = None
 
 
@@ -232,6 +241,10 @@ class ProxyPool:
                     status_5xx=state.status_5xx,
                     last_error=state.last_error,
                     received=state.received,
+                    blocked=state.blocked,
+                    blocked_on=tuple(
+                        sorted(site for site, (_, until) in state.sites.items() if until > now)
+                    ),
                 )
                 for state in self._states
             ]
@@ -245,7 +258,7 @@ class ProxyPool:
             f"rest after {self.max_failures} failures in a row, cooldown {self.cooldown:g} s"
         )
         header = ("proxy", "requests", "ok", "failed", "in a row", "403", "429", "5xx")
-        header += ("avg s", "received", "state", "last error")
+        header += ("avg s", "received", "blocked", "state", "last error")
         rows = [header]
         for entry in entries:
             error = entry.last_error or "-"
@@ -263,13 +276,14 @@ class ProxyPool:
                     str(entry.status_5xx),
                     f"{entry.moving_average_seconds:.3f}" if entry.moving_average_seconds else "-",
                     _size(entry.received),
+                    str(entry.blocked),
                     f"resting {entry.resting:.0f} s" if entry.resting_until else "ready",
                     error,
                 )
             )
         widths = [max(len(row[column]) for row in rows) for column in range(len(header))]
         # Names and words read from the left, numbers from the right.
-        lefts = {0, 10, 11}
+        lefts = {0, 11, 12}
         lines = [summary]
         for row in rows:
             cells = [
@@ -279,7 +293,9 @@ class ProxyPool:
             lines.append("  ".join(cells).rstrip())
         return "\n".join(lines)
 
-    def _pick(self, tried: Iterable[Proxy] = ()) -> Proxy:
+    def _pick(self, tried: Iterable[Proxy] = (), site: str | None = None) -> Proxy:
+        """The next proxy to use: not one tried for this request, not one resting, and not
+        one resting for `site` after it was answered there with a protection's page."""
         tried = set(tried)
         with self._lock:
             if not self._states:
@@ -289,9 +305,13 @@ class ProxyPool:
             order = [self._states[(self._cursor + step) % count] for step in range(count)]
             fresh = [state for state in order if state.proxy not in tried] or order
             now = self._clock()
-            ready = [state for state in fresh if state.resting_until <= now]
+
+            def free_at(state: _State) -> float:
+                return max(state.resting_until, state.sites.get(site, (0, 0.0))[1])
+
+            ready = [state for state in fresh if free_at(state) <= now]
             if not ready:
-                chosen = min(fresh, key=lambda state: state.resting_until)
+                chosen = min(fresh, key=free_at)
             elif self.strategy == "random":
                 chosen = random.choice(ready)
             else:
@@ -307,6 +327,8 @@ class ProxyPool:
         status: int | None = None,
         error: BaseException | None = None,
         received: int = 0,
+        site: str | None = None,
+        blocked: str | None = None,
     ) -> None:
         """Record one page load through `proxy`.
 
@@ -314,7 +336,23 @@ class ProxyPool:
         status    the HTTP status of the answer, when one came
         error     the exception, when none came
         received  bytes the answer brought
+        blocked   what answered instead of `site` (see `leanpage.blocks`): the proxy rests
+                  for that site only, longer each time, and stays in use for others
         """
+        if blocked and site:
+            with self._lock:
+                state = next((state for state in self._states if state.proxy == proxy), None)
+                if state is None:
+                    return
+                state.requests += 1
+                state.received += received
+                state.blocked += 1
+                state.failed += 1
+                state.last_error = f"blocked on {site}: {blocked}"
+                rests = state.sites.get(site, (0, 0.0))[0] + 1
+                rest = self.cooldown * min(2 ** (rests - 1), 8)
+                state.sites[site] = (rests, self._clock() + rest)
+            return
         if succeeded:
             problem = None
         elif error is not None:
