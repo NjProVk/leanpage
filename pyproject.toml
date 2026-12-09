@@ -43,6 +43,11 @@ parse = ["selectolax>=0.4"]
 http = ["curl_cffi>=0.17"]
 # The interactive browser API and plain-HTTP mode: Browser, AsyncBrowser, pools.
 full = ["curl_cffi>=0.17", "selectolax>=0.4"]
+# Integrations, each in leanpage.integrations; see docs/integrations.md.
+otel = ["opentelemetry-api>=1.20"]
+scrapy = ["scrapy>=2.14"]
+langchain = ["langchain-core>=0.3"]
+llamaindex = ["llama-index-core>=0.10"]
 dev = [
     "pytest>=8",
     "ruff==0.17.6",  # Pinned: a new ruff may format differently and fail CI.
