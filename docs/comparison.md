@@ -44,5 +44,36 @@ show what each tool waits for and costs, not the network.
 
 ## Results
 
-The table from the latest run of the workflow goes here, with the date, the runner and the
-versions of the tools.
+The "Compare" workflow on 2026-12-09, GitHub's ubuntu-latest runner, 40 loads per tool and 8
+at once: leanpage 0.5.0, Playwright 1.65.3, Selenium 4.54.0, Crawlee 1.11.5, curl_cffi
+0.17.1, Google Chrome 158.0.8127.88.
+
+| Tool | Start | One by one | Pages/s, 8 at once | Memory |
+| --- | --- | --- | --- | --- |
+| leanpage, fast mode | 0.82 s | 66 ms | 22.6 | 476 MB |
+| leanpage, raw mode | 0.34 s | 6 ms | 146.0 | 369 MB |
+| leanpage, http mode | 0.54 s | 1 ms | 1852.4 | 306 MB |
+| Playwright | 0.61 s | 179 ms | 12.5 | 628 MB |
+| Playwright, images blocked | 0.70 s | 211 ms | 14.8 | 638 MB |
+| Selenium | 0.68 s | 102 ms | 10.6 | 1275 MB |
+| Crawlee, PlaywrightCrawler | 1.37 s | 469 ms | 3.0 | 682 MB |
+| Crawlee, BeautifulSoupCrawler | 0.03 s | 1 ms | 1507.2 | no browser |
+
+Reading it:
+
+- Rendered pages: leanpage's fast mode loaded one page in 66 ms and 22.6 pages a second at
+  8 at once, against 179 ms and 12.5 for Playwright, 102 ms and 10.6 for Selenium, and 469 ms
+  and 3.0 for Crawlee's PlaywrightCrawler. It reuses tabs, reads the page at
+  DOMContentLoaded without stylesheets, images and fonts, and needs no driver process
+  between Python and Chrome; the others load the stylesheet and the images.
+- Blocking images alone did not make Playwright faster here: a route sends every request
+  through its driver, which costs more than the images it saves on this page.
+- Selenium drives one page per browser, so 8 at once took 8 browsers and 1.3 GB.
+- leanpage's start includes reading Chrome's own User-Agent and client hints once, which
+  the other tools do not do; Crawlee's start includes its storage.
+- Without rendering, leanpage's http mode and Crawlee's BeautifulSoupCrawler are both HTTP
+  clients: 1852 and 1507 pages a second. leanpage keeps its Chrome running for the cookies
+  and the headers it learns from it, which is the 306 MB; Crawlee's crawler starts no
+  browser at all.
+- This is one run on a shared runner, and numbers move between runs. Run the workflow again
+  to see by how much.

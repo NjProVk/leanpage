@@ -18,6 +18,19 @@ from .fingerprint import Fingerprint
 from .fonts import FontPreferences
 from .page import AsyncPage, scoped_script
 from .proxy import Proxy
+from .relay import Relay, Resolver
+
+
+def _curl_dns(resolver: Resolver) -> dict:
+    """curl's options for the caller's DNS servers: DNS over HTTPS if one is given."""
+    secure = [server[1] for server in resolver.servers if server[0] == "https"]
+    if secure:
+        return {CurlOpt.DOH_URL: secure[0].encode()}
+    plain = [
+        f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        for _kind, host, port in resolver.servers
+    ]
+    return {CurlOpt.DNS_SERVERS: ",".join(plain).encode()}
 
 
 class AsyncBrowser:
@@ -45,6 +58,7 @@ class AsyncBrowser:
         extensions: Iterable[str | Path] = (),
         file_filter=None,
         dialogs="accept",
+        dns=None,
     ):
         if timeout <= 0 or concurrency < 1:
             raise ValueError("timeout and concurrency must be positive")
@@ -62,6 +76,9 @@ class AsyncBrowser:
             Fingerprint.generate(seed, protection=protection) if privacy else None
         )
         self.proxy = Proxy.parse(proxy) if proxy else None
+        # DNS servers instead of the system's: "1.1.1.1", a list, or "https://.../dns-query".
+        self.resolver = Resolver(dns) if dns else None
+        self._relay: Relay | None = None  # Only in a pool: the pool's processes are shared.
         self.timeout = timeout
         self.concurrency = concurrency
         self.impersonate = impersonate
@@ -154,6 +171,7 @@ class AsyncBrowser:
             executable=self.executable,
             headless=self.headless,
             proxy=self.proxy,
+            resolver=self.resolver,
             privacy=self.fingerprint is not None,
             mask_automation=bool(self.fingerprint and self.fingerprint.mask_automation),
             timeout=self.timeout,
@@ -182,12 +200,20 @@ class AsyncBrowser:
             # libcurl itself reads proxy env vars. Override that explicitly and do
             # not let NO_PROXY bypass a proxy that the caller deliberately selected.
             options = {CurlOpt.NOPROXY: ""} if self.proxy else {CurlOpt.PROXY: ""}
+            address = self.proxy.curl if self.proxy else None
+            if self.resolver is not None:
+                options |= _curl_dns(self.resolver)
+                if self.proxy and self.proxy.scheme.startswith("socks"):
+                    # The caller's DNS decides: curl looks names up and hands the proxy
+                    # addresses, as the browser's relay does.
+                    scheme = "socks4" if self.proxy.scheme.startswith("socks4") else "socks5"
+                    address = scheme + address[address.index("://") :]
             self._http = AsyncSession(
                 max_clients=self.concurrency,
                 timeout=self.timeout,
                 impersonate=self.impersonate,
                 headers=headers,
-                proxy=self.proxy.url if self.proxy else None,
+                proxy=address,
                 trust_env=False,
                 curl_options=options,
             )

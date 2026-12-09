@@ -49,7 +49,7 @@ Driving a headless browser from a long-running service tends to end in the same 
 | Browser processes pile up after crashes, timeouts and restarts | Every tab is closed, also on cancellation. Chrome and its helpers stop when the last session closes, at interpreter exit, and by a watchdog when Python is killed |
 | `/tmp` fills with abandoned browser profiles | The profile goes with the browser. Profiles of a killed process are recognised and swept |
 | One browser per proxy uses up the server's memory | One Chrome, one isolated context per session, at most `max_pages` tabs at a time |
-| Proxies need a login, and each task its own | Any number of authenticated proxies side by side, without extensions or helper processes |
+| Proxies need a login, and each task its own | Any number of authenticated proxies side by side, HTTP, HTTPS, SOCKS4, SOCKS4a and SOCKS5, without extensions; DNS servers of your own with `dns=` |
 | Proxies die, sites answer 429 | `ProxyPool` rotates, rests failing proxies and retries through another one; `Retry` and `RateLimit` do the rest |
 | A browser is too slow for bulk work | Pages are read as soon as their content exists. Raw and status mode skip rendering; auto mode renders only the pages that need it; http mode sends the browser's own request without a tab. Tabs are reused |
 | Proxy traffic is paid by the gigabyte | Fast mode leaves out images, fonts and trackers, `stop_when` stops a page once its data is there, a static cache shares files that never change; `response.transferred`, `session.stats()` and a `max_bytes` budget count it |
@@ -470,9 +470,22 @@ through its own account on an authenticated proxy, PSS summed over all Chrome pr
 The 10 processes are Chrome's 9 and the watchdog. A real page needs far more memory per open
 tab than the test page, typically 50 to 300 MB; that is what `max_pages` limits.
 
-**Against Playwright, Selenium and Crawlee**, the same page with the same Chrome:
-[docs/comparison.md](https://github.com/NjProVk/leanpage/blob/main/docs/comparison.md) says how
-it is measured, and the "Compare" workflow measures it on a clean GitHub runner.
+**Against Playwright, Selenium and Crawlee**, the same local page with the same Chrome 158,
+40 loads per tool on a GitHub runner (ubuntu-latest), with the "Compare" workflow:
+
+| | Start | One by one | Pages/s, 8 at once | Memory |
+| --- | --- | --- | --- | --- |
+| leanpage, fast mode | 0.82 s | 66 ms | 22.6 | 476 MB |
+| leanpage, raw mode | 0.34 s | 6 ms | 146 | 369 MB |
+| leanpage, http mode | 0.54 s | 1 ms | 1852 | 306 MB |
+| Playwright | 0.61 s | 179 ms | 12.5 | 628 MB |
+| Playwright, images blocked | 0.70 s | 211 ms | 14.8 | 638 MB |
+| Selenium | 0.68 s | 102 ms | 10.6 | 1275 MB |
+| Crawlee, PlaywrightCrawler | 1.37 s | 469 ms | 3.0 | 682 MB |
+| Crawlee, BeautifulSoupCrawler | 0.03 s | 1 ms | 1507 | no browser |
+
+How it is measured and what each row does:
+[docs/comparison.md](https://github.com/NjProVk/leanpage/blob/main/docs/comparison.md).
 
 ## Nothing left behind
 
@@ -588,7 +601,8 @@ Session(dev_cache=".leanpage-cache")    # each page asked for once while you wri
   page loads. Pages from `open()` send them with every request.
 - Privacy settings make a server's browser consistent, not invisible. The IP address, the TLS
   handshake and how pages are used are outside their reach.
-- Chrome has no SOCKS authentication; such a proxy is rejected when the session is created.
+- A SOCKS proxy with a password, SOCKS4a and `dns=` go through a small relay on 127.0.0.1,
+  because Chrome cannot do them itself; the relay passes bytes and adds a little CPU.
 - Auto mode judges a page by its HTML; a site that hides its content in an unusual way can be
   read raw when it should have been rendered. Ask for `mode="fast"` there.
 - The HTTP API speaks plain HTTP: put a reverse proxy with TLS in front when it leaves the

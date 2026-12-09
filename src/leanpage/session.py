@@ -50,6 +50,8 @@ from .persona import Persona, geo_services, zone_from
 from .persona import apply as apply_persona
 from .proxy import Proxy
 from .proxypool import ProxyPool
+from .relay import Relay, Resolver
+from .relay import needed as relay_needed
 from .response import Response, decode
 from .retry import RateLimit, Retry, is_transient
 from .staticcache import StaticCache
@@ -116,6 +118,7 @@ _SESSION_OPTIONS = frozenset(
         "max_bytes",
         "detect_blocks",
         "static_cache",
+        "dns",
         "base_url",
         "rate_limit",
         "viewport",
@@ -279,9 +282,7 @@ def _proxies(proxy, proxies) -> tuple[Proxy | None, ProxyPool | None]:
             raise ValueError("The proxy pool is empty")  # Never a silent direct connection.
         return None, source
     if isinstance(source, str):
-        single = Proxy.lenient(source)
-        single.validate_browser()
-        return single, None
+        return Proxy.lenient(source), None
     pool = ProxyPool(source)
     if not len(pool):
         raise ValueError("The proxy list is empty")
@@ -293,7 +294,9 @@ class AsyncSession:
 
     proxy            one proxy, a list of them, or a `ProxyPool` to rotate through.
                      "http://user:password@host:port", "host:port:user:password",
-                     "socks5://host:port" (Chromium has no SOCKS authentication).
+                     "socks5://user:password@host:port", "socks4a://host:port".
+                     Chromium cannot log in to a SOCKS proxy or speak SOCKS4a: leanpage
+                     then runs a small relay on 127.0.0.1 that does it.
                      `proxies={"https": ...}` also works. None means a direct connection.
     headers          sent with the page request itself, not with its subresources.
     timeout          seconds for one attempt. Waiting for a free tab is not counted.
@@ -359,6 +362,10 @@ class AsyncSession:
                      captcha, ...; see `leanpage.blocks`). `response.blocked` names it; such
                      an answer is retried like a failed one (`Retry.blocks`), and a pool's
                      proxy rests for that site only.
+    dns              DNS servers to look names up with instead of the system's: "1.1.1.1",
+                     ["1.1.1.1", "8.8.8.8:53"], or DNS over HTTPS, "https://.../dns-query".
+                     For direct connections and SOCKS proxies, through the relay; an HTTP
+                     proxy looks names up itself.
     static_cache     True, or a `StaticCache` shared by several sessions: scripts, styles,
                      fonts and images that their servers mark as never changing are kept in
                      memory and served to later page loads without a request. Kept per
@@ -403,6 +410,7 @@ class AsyncSession:
         max_bytes: int | None = None,
         detect_blocks: bool = False,
         static_cache=None,
+        dns=None,
     ):
         self._mode = _mode(mode)
         self._wait_until = _wait_until(wait_until)
@@ -447,6 +455,9 @@ class AsyncSession:
         if static_cache is not None and not isinstance(static_cache, StaticCache):
             raise TypeError("static_cache takes True or a StaticCache")
         self._static = static_cache
+        self._resolver = Resolver(dns) if dns else None
+        # Relays on 127.0.0.1 for what Chromium cannot do with a proxy itself, per proxy.
+        self._relays: dict[Proxy | None, Relay] = {}
         # Responses and the bytes they brought: in all, per mode and per proxy.
         self._traffic: dict = {"requests": 0, "received": 0, "modes": Counter(), "proxies": {}}
         self._auto_zone = timezone == "auto"
@@ -475,6 +486,44 @@ class AsyncSession:
             raise RuntimeError("Use an AsyncSession from one event loop only")
         return self._engine
 
+    def _relayed(self, proxy: Proxy | None, since: float, error, url: str):
+        """The error Chromium would give without the relay, for a failure through it: a
+        name the session's DNS servers do not know, or a direct connection that failed."""
+        relay = self._relays.get(proxy)
+        if relay is None or "SOCKS" not in str(error).upper():
+            return None
+        names = [name for name, when in relay.unresolved.items() if when >= since]
+        if names:
+            return NavigationError(
+                f"net::ERR_NAME_NOT_RESOLVED for {url}: the DNS servers given do not know "
+                f"{names[-1]}"
+            )
+        if proxy is None:
+            return NavigationError(f"net::ERR_CONNECTION_FAILED for {url}")
+        return None
+
+    async def _relay(self, proxy: Proxy | None) -> Relay:
+        relay = self._relays.get(proxy)
+        if relay is None:
+            relay = Relay(proxy, self._resolver)
+            await relay.start()
+            self._relays[proxy] = relay
+        return relay
+
+    async def _server_for(self, proxy: Proxy | None) -> str | None:
+        """The proxy Chromium is given: the real one, or the relay that does for it what
+        Chromium cannot (a SOCKS login, SOCKS4a, the caller's DNS)."""
+        if relay_needed(proxy, self._resolver):
+            return (await self._relay(proxy)).address
+        return proxy.server if proxy else None
+
+    async def _curl_route(self, proxy: Proxy | None) -> str | None:
+        """The proxy curl is given in http mode. curl logs in to SOCKS proxies itself;
+        with the caller's DNS, it goes through the relay, which looks names up."""
+        if self._resolver is not None and (proxy is None or proxy.scheme.startswith("socks")):
+            return (await self._relay(proxy)).address.replace("socks5://", "socks5h://", 1)
+        return proxy.curl if proxy else None
+
     async def _context(self, engine: Engine, cdp, proxy: Proxy | None) -> str:
         if self._bound != engine.generation:
             self._contexts.clear()  # They died with the Chromium that held them.
@@ -486,8 +535,9 @@ class AsyncSession:
             if proxy in self._contexts:
                 return self._contexts[proxy]
             params: dict = {"disposeOnDetach": True, "proxyServer": "direct://"}
-            if proxy:
-                params |= {"proxyServer": proxy.server, "proxyBypassList": "<-loopback>"}
+            server = await self._server_for(proxy)
+            if server:
+                params |= {"proxyServer": server, "proxyBypassList": "<-loopback>"}
             created = await create(
                 cdp,
                 "Target.createBrowserContext",
@@ -762,6 +812,7 @@ class AsyncSession:
             proxy = self._pool._pick(tried, site=host) if self._pool else self._proxy
             if self._rate:
                 await self._rate.wait(host)
+            began = time.monotonic()
             try:
                 if plan.mode == "http":
                     response = await self._load_http(engine, plan, proxy)
@@ -778,11 +829,18 @@ class AsyncSession:
                 log.warning("Chromium exited; repeating GET %s on a new one", plan.url)
                 continue
             except (NavigationError, RequestTimeout) as error:
+                relayed = self._relayed(proxy, began, error, plan.url)
+                if relayed is not None:
+                    error = relayed
+                    if "ERR_NAME_NOT_RESOLVED" in str(error):
+                        raise error from None  # Another attempt or proxy would not help.
                 if proxy and self._pool and is_transient(error):
                     self._pool._report(proxy, False, error=error)
                 if attempt > policy.total or not repeatable or not policy.covers_error(error):
                     if attempt > 1:
                         compat.add_note(error, f"leanpage: gave up after {attempt} attempts")
+                    if relayed is not None:
+                        raise relayed from None
                     raise
                 log.info("Attempt %d for %s failed: %s", attempt, plan.url, error)
                 tried.append(proxy)
@@ -1149,9 +1207,10 @@ class AsyncSession:
         cookies = self._cookies_for(plan, context)
         if cookies:
             await cdp.send("Storage.setCookies", {"cookies": cookies, "browserContextId": context})
+        route = await self._curl_route(proxy)
         self._busy[proxy] += 1
         try:
-            response = await self._http.send(cdp, context, engine, plan, proxy)
+            response = await self._http.send(cdp, context, engine, plan, proxy, route)
         except (LeanpageError, TimeoutError) as error:
             if self._debug_dir:
                 await keep_evidence(self._debug_dir, plan.url, plan.mode, None, error)
@@ -1422,6 +1481,8 @@ class AsyncSession:
                     return_exceptions=True,
                 )
         finally:
+            relays, self._relays = tuple(self._relays.values()), {}
+            await asyncio.gather(*(relay.close() for relay in relays), return_exceptions=True)
             await engine.release(self)
 
     async def __aenter__(self) -> "AsyncSession":

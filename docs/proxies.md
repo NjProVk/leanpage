@@ -9,7 +9,10 @@ Session(proxy="http://user:password@host:8080")
 Session(proxy="user:password@host:8080")          # http is assumed
 Session(proxy="host:8080:user:password")          # the way proxy lists are often sold
 Session(proxy="https://user:password@host:8443")
-Session(proxy="socks5://host:1080")
+Session(proxy="socks5://user:password@host:1080")   # names looked up by the proxy
+Session(proxy="socks5h://host:1080")              # the same: Chrome sends SOCKS5 proxies names
+Session(proxy="socks4://user@host:1080")          # names looked up here; user as SOCKS4 user id
+Session(proxy="socks4a://host:1080")              # names looked up by the proxy
 Session(proxy=None)                               # direct; system proxy settings are ignored
 Session(proxies={"https": "http://user:password@host:8080"})   # requests / curl_cffi form
 ```
@@ -22,16 +25,43 @@ body is never downloaded.
 Things to know:
 
 - A password with special characters must be URL-encoded in the `user:password@host` forms.
-- Chromium has no SOCKS authentication. `socks5://user:password@...` is rejected with a
-  `ValueError` when the session is created, not later at the first request.
+- Chromium cannot log in to a SOCKS proxy and does not speak SOCKS4a. For those, leanpage
+  runs a small SOCKS5 relay on 127.0.0.1 for the session: Chromium connects to it without a
+  password, the relay logs in to your proxy and passes the bytes on. TLS still runs between
+  Chromium and the site, so the site sees the same browser. Other proxies go to Chromium as
+  they are.
+- An address leanpage cannot use, such as `ftp://...`, is rejected with a `ValueError` when
+  the session is created, not later at the first request.
 - Many accounts on one gateway address work side by side: sessions do not share credentials.
-- Chromium's own background traffic does not go through your proxies. A test checks that a
-  proxied session sends nothing but the pages you asked for.
+- Chromium's own background traffic does not go through your proxies: the preconnection to
+  its default search engine and the AI Mode check it makes for every profile are switched
+  off. A test checks that a proxied session sends nothing but the pages you asked for.
 - WebRTC is restricted so that it cannot reveal the server's address around the proxy.
 
 Authentication needs no extension and no local helper. leanpage answers the proxy's challenge
 for the page request; Chromium then remembers the credentials for that session, so the page's
 other requests need no further handling.
+
+## DNS servers of your own
+
+```python
+Session(dns="1.1.1.1")
+Session(dns=["1.1.1.1", "8.8.8.8:53"])                    # the next one when one does not answer
+Session(dns="https://cloudflare-dns.com/dns-query")       # DNS over HTTPS
+Session(proxy="socks5://user:password@host:1080", dns="1.1.1.1")
+```
+
+Names are then looked up through these servers instead of the system's, for the pages,
+everything they load, and http mode. Chromium has no DNS setting per browser context, so this
+goes through the same relay as a SOCKS login: Chromium hands it the names, and the relay
+looks them up. Answers are kept for their TTL; `localhost` is always 127.0.0.1.
+
+Without `dns`, a SOCKS5 or SOCKS4a proxy, or an HTTP proxy, looks names up itself, which is
+usually what you want: the lookups come from the proxy's country, not from your server. With
+`dns` and a SOCKS proxy, the relay looks names up and hands the proxy addresses; the lookups
+then leave from your server. An HTTP proxy always looks names up itself, so `dns` does not
+apply to it. A name the servers do not know fails with `NavigationError`
+(`net::ERR_NAME_NOT_RESOLVED`), which is not retried and does not count against the proxy.
 
 ## Many proxies: `ProxyPool`
 

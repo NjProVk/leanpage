@@ -111,8 +111,10 @@ function, or `None` to leave `alert()`, `confirm()` and `prompt()` to your code;
 ## Proxies
 
 `Browser(proxy=...)` takes the same formats as a session and applies the proxy to both HTTP mode
-and rendering. HTTP mode supports SOCKS5 with a password; Chromium does not. A failed proxy
-never falls back to a direct connection.
+and rendering. A SOCKS proxy with a password, or SOCKS4a, goes to Chromium through a small
+relay on 127.0.0.1 that logs in for it (see [proxies.md](proxies.md)); HTTP mode logs in
+itself. `Browser(dns="1.1.1.1")` looks names up through DNS servers of your own, in both. A
+failed proxy never falls back to a direct connection.
 
 ## Pools: many identities, few browsers
 

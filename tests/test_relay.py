@@ -1,0 +1,164 @@
+"""SOCKS logins, SOCKS4 and SOCKS4a, and DNS servers of one's own: the relay on 127.0.0.1."""
+
+import pytest
+
+from helpers import TEMP, run
+from leanpage import AsyncSession, NavigationError, ProxyError
+from leanpage.proxy import Proxy
+from leanpage.relay import Resolver, needed
+from servers import DnsServer, SocksProxy
+from test_httpmode import needs_curl
+
+ECHO = "() => JSON.parse(document.body.innerText)"
+
+
+def test_only_what_chromium_cannot_do_goes_through_the_relay():
+    dns = Resolver("1.1.1.1")
+    assert not needed(None, None)
+    assert needed(None, dns)
+    assert not needed(Proxy.parse("http://u:p@h:1"), None)
+    assert not needed(Proxy.parse("http://h:1"), dns)  # An HTTP proxy looks names up itself.
+    assert not needed(Proxy.parse("socks5://h:1"), None)
+    assert not needed(Proxy.parse("socks4://h:1"), None)
+    assert needed(Proxy.parse("socks5://u:p@h:1"), None)
+    assert needed(Proxy.parse("socks4a://h:1"), None)
+    assert needed(Proxy.parse("socks5h://h:1"), dns)
+
+
+def test_proxy_addresses_for_chromium_and_curl():
+    proxy = Proxy.parse("socks5h://us%40er:p%3Ass@h:1080")
+    assert proxy.server == "socks5://h:1080"
+    assert proxy.curl == "socks5h://us%40er:p%3Ass@h:1080"
+    assert not proxy.http_login and Proxy.parse("http://u:p@h:1").http_login
+    assert Proxy.parse("socks4a://h:1").curl == "socks4a://h:1"
+    with pytest.raises(ValueError, match="socks4"):
+        Proxy.parse("ftp://h:1")
+
+
+def test_dns_servers_are_checked():
+    resolver = Resolver(["1.1.1.1", "[2606:4700::1111]:53", "8.8.8.8:5353", "https://d.test/q"])
+    assert resolver.servers == [
+        ("udp", "1.1.1.1", 53),
+        ("udp", "2606:4700::1111", 53),
+        ("udp", "8.8.8.8", 5353),
+        ("https", "https://d.test/q"),
+    ]
+    with pytest.raises(ValueError, match="IP addresses of DNS servers"):
+        Resolver("dns.google")
+
+
+def test_a_socks5_login_goes_through_the_relay():
+    async def scenario(origin):
+        socks = await SocksProxy({"user": "secret"}).start()
+        try:
+            async with AsyncSession(proxy=socks.url("socks5", "user")) as session:
+                page = await session.get(origin.url("/"), wait_for="#js")
+                raw = await session.get(origin.url("/headers"), mode="raw")
+            assert page.status_code == raw.status_code == 200
+            assert 'data-app="loaded"' in page.text  # The script from the other host too.
+            assert ("user", "127.0.0.1", origin.port) in socks.served
+            assert ("user", "localhost", origin.port) in socks.served  # Named, not looked up.
+            wrong = socks.url("socks5", "user", password="wrong")
+            async with AsyncSession(proxy=wrong, retry=0) as session:
+                with pytest.raises(ProxyError, match="ERR_SOCKS"):
+                    await session.get(origin.url("/headers"), mode="raw")
+        finally:
+            await socks.close()
+
+    run(scenario)
+
+
+def test_socks4_and_socks4a():
+    async def scenario(origin):
+        socks = await SocksProxy().start()
+        try:
+            for scheme in ("socks4", "socks4a"):
+                async with AsyncSession(proxy=socks.url(scheme)) as session:
+                    answer = await session.get(origin.url("/headers", host="localhost"), mode="raw")
+                assert answer.status_code == 200
+            assert [host for _user, host, _port in socks.served] == ["127.0.0.1", "localhost"]
+        finally:
+            await socks.close()
+
+    run(scenario)
+
+
+def test_names_are_looked_up_through_the_given_dns():
+    async def scenario(origin):
+        dns = await DnsServer({"shop.test": "127.0.0.1"}).start()
+        try:
+            async with AsyncSession(dns=dns.address(), retry=0) as session:
+                page = await session.get(f"http://shop.test:{origin.port}/headers", mode="raw")
+                assert page.json()["headers"]["host"] == f"shop.test:{origin.port}"
+                with pytest.raises(NavigationError, match="ERR_NAME_NOT_RESOLVED"):
+                    await session.get(f"http://nowhere.test:{origin.port}/", mode="raw")
+            assert {"shop.test", "nowhere.test"} <= set(dns.asked)
+        finally:
+            await dns.close()
+
+    run(scenario)
+
+
+def test_with_a_socks_proxy_the_given_dns_decides():
+    async def scenario(origin):
+        dns = await DnsServer({"shop.test": "127.0.0.1"}).start()
+        socks = await SocksProxy({"user": "secret"}).start()
+        try:
+            proxy = socks.url("socks5h", "user")
+            async with AsyncSession(proxy=proxy, dns=dns.address()) as session:
+                page = await session.get(f"http://shop.test:{origin.port}/headers", mode="raw")
+            assert page.status_code == 200
+            assert socks.served == [("user", "127.0.0.1", origin.port)]  # An address.
+        finally:
+            await socks.close()
+            await dns.close()
+
+    run(scenario)
+
+
+@needs_curl
+def test_http_mode_logs_in_to_socks_and_uses_the_given_dns():
+    async def scenario(origin):
+        dns = await DnsServer({"shop.test": "127.0.0.1"}).start()
+        socks = await SocksProxy({"user": "secret"}).start()
+        try:
+            async with AsyncSession(proxy=socks.url("socks5", "user")) as session:
+                answer = await session.get(origin.url("/headers"), mode="http")
+            assert answer.status_code == 200
+            assert socks.served == [("user", "127.0.0.1", origin.port)]
+            async with AsyncSession(dns=dns.address()) as session:
+                named = await session.get(f"http://shop.test:{origin.port}/headers", mode="http")
+            assert named.json()["headers"]["host"] == f"shop.test:{origin.port}"
+        finally:
+            await socks.close()
+            await dns.close()
+
+    run(scenario)
+
+
+@needs_curl
+def test_the_interactive_browser_uses_the_relay_too():
+    from leanpage import AsyncBrowser, AsyncBrowserPool
+
+    async def scenario(origin):
+        dns = await DnsServer({"shop.test": "127.0.0.1"}).start()
+        socks = await SocksProxy({"user": "secret"}).start()
+        address = f"http://shop.test:{origin.port}/headers"
+        try:
+            options = {"proxy": socks.url("socks5", "user"), "dns": dns.address()}
+            async with AsyncBrowser(temp_dir=TEMP, **options) as browser:
+                async with await browser.open(address) as page:
+                    assert (await page.call(ECHO))["headers"]["host"] == f"shop.test:{origin.port}"
+                fetched = await browser.get(address)  # Its HTTP mode, through curl.
+                assert fetched.status_code == 200
+            async with AsyncBrowserPool(processes=1, temp_dir=TEMP) as pool:
+                session = pool.session(**options)
+                async with await session.open(address) as page:
+                    assert (await page.call(ECHO))["method"] == "GET"
+            assert all(user == "user" for user, _host, _port in socks.served)
+            assert len(socks.served) >= 3 and "shop.test" in dns.asked
+        finally:
+            await socks.close()
+            await dns.close()
+
+    run(scenario)

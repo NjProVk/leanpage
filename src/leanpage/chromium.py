@@ -16,6 +16,8 @@ from .errors import BrowserNotFoundError, LeanpageError, ProtocolError
 from .fonts import FontPreferences
 from .processes import SUSPENDED, ProcessTree, Watchdog, adopted_helpers, kill_strays
 from .proxy import Proxy
+from .relay import Relay, Resolver
+from .relay import needed as relay_needed
 from .storage import PID, ProfileDirectory
 from .workers import Workers
 
@@ -87,10 +89,17 @@ def _unwrapped(found: str) -> str:
     return found
 
 
-# Chromium's own connections that would otherwise go through a customer's proxy: it keeps a
-# connection to its default search engine (google.com) open, with retries and a ping every
-# 27 s (SearchEnginePreconnect2, on by default since about 2025; PreconnectToSearch before).
-_ALWAYS_DISABLED = ("PreconnectToSearch", "SearchEnginePreconnect2")
+# Chromium's own requests that would otherwise go through a customer's proxy, from every
+# browser context: it keeps a connection to its default search engine (google.com) open,
+# with retries and a ping every 27 s (SearchEnginePreconnect2, on by default since about
+# 2025; PreconnectToSearch before), and newer versions ask www.google.com whether the
+# profile may use AI Mode (/async/folae, AimEnabled and AimServerRequestOnStartupEnabled).
+_ALWAYS_DISABLED = (
+    "PreconnectToSearch",
+    "SearchEnginePreconnect2",
+    "AimEnabled",
+    "AimServerRequestOnStartupEnabled",
+)
 
 
 def _with_disabled_features(args: list[str], always: tuple[str, ...]) -> list[str]:
@@ -188,8 +197,13 @@ class Chromium:
         extensions: tuple = (),
         args: Iterable[str] = (),
         sandbox: bool | None = None,
+        resolver: Resolver | None = None,
     ):
         self.args = tuple(args)
+        # DNS servers of the caller's (see relay.py), and the relay that uses them or logs
+        # in to a SOCKS proxy, which Chromium cannot.
+        self.resolver = resolver
+        self._relay: Relay | None = None
         self.sandbox = sandbox
         self._watchdog: Watchdog | None = None
         self._adopted: list[int] = []
@@ -355,8 +369,9 @@ class Chromium:
         executable = find_browser(self.executable)
         if self.font_preferences:
             self.font_preferences.validate()
-        if self.proxy:
-            self.proxy.validate_browser()
+        if relay_needed(self.proxy, self.resolver):
+            self._relay = Relay(self.proxy, self.resolver)
+            await self._relay.start()
         # Off the loop: this also sweeps profiles abandoned by a process that was killed.
         # If we are cancelled meanwhile, the unreferenced lock is released and the next
         # start reclaims the directory.
@@ -392,16 +407,19 @@ class Chromium:
             args.append("--load-extension=" + ",".join(str(path) for path in self.extensions))
         if self.mask_automation:
             args.append("--disable-blink-features=AutomationControlled")
-        if self.proxy:
+        if self.proxy or self._relay:
+            server = self._relay.address if self._relay else self.proxy.server
             args.extend(
                 [
-                    f"--proxy-server={self.proxy.server}",
+                    f"--proxy-server={server}",
                     "--proxy-bypass-list=<-loopback>",
                     "--disable-quic",
                 ]
             )
-            if self.proxy.scheme.startswith("socks"):
-                args.append(f"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE {self.proxy.host}")
+            if self._relay or self.proxy.scheme.startswith("socks"):
+                # Names go to the proxy, or to the relay: none is looked up here.
+                own = "127.0.0.1" if self._relay else self.proxy.host
+                args.append(f"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE {own}")
         else:
             # Explicit proxy=None means direct, regardless of OS proxy configuration.
             args.append("--no-proxy-server")
@@ -517,6 +535,9 @@ class Chromium:
             # This runs even if CDP/worker shutdown fails or the root already died.
             tree = self._kill_tree()
             await asyncio.to_thread(self._collect, tree)
+            if self._relay is not None:
+                await self._relay.close()
+                self._relay = None
         await self._clean_profile()
         # Only now: had cleanup failed, the watchdog would still finish it when we exit.
         await asyncio.to_thread(self._release_watchdog)

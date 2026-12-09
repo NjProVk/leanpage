@@ -192,7 +192,6 @@ class ProxyPool:
 
     def add(self, proxy: str) -> None:
         parsed = Proxy.lenient(proxy)
-        parsed.validate_browser()
         with self._lock:
             if all(state.proxy != parsed for state in self._states):
                 self._states.append(_State(parsed))

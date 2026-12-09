@@ -376,7 +376,7 @@ def test_a_proxy_per_request_and_no_password_in_answers():
                 wrong = f"http://anna:not-the-pass@127.0.0.1:{proxy.port}"
                 rejected = await client.fetch(url=origin.url("/"), proxy=wrong)
                 assert rejected.status == 502 and rejected.error["type"] == "ProxyError"
-                invalid = await client.fetch(url=origin.url("/"), proxy="socks5://u:pw@h:1")
+                invalid = await client.fetch(url=origin.url("/"), proxy="ftp://u:pw@h:1")
                 assert invalid.status == 400
                 for reply in (through, rejected, invalid):
                     assert b"s3cret-pass" not in reply.body and b"not-the-pass" not in reply.body

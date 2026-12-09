@@ -29,6 +29,13 @@
   `robots=True`.
 - `StaticCache` and `static_cache=`: scripts, stylesheets, fonts and images that their server
   marks as never changing, shared by sessions from memory, per proxy and per site of the page.
+- SOCKS proxies with a login (`socks5://user:password@...`), SOCKS4 and SOCKS4a. Chromium
+  cannot log in to a SOCKS proxy or speak SOCKS4a: leanpage runs a small SOCKS5 relay on
+  127.0.0.1 for them, which logs in and passes the bytes on. Sessions, the interactive
+  `Browser` and its pools use it; http mode logs in itself.
+- `dns=`: DNS servers of your own, plain (`"1.1.1.1"`, `"8.8.8.8:53"`) or DNS over HTTPS, for
+  sessions and `Browser`, through the same relay. A name they do not know fails with
+  `net::ERR_NAME_NOT_RESOLVED`.
 - `session.start()` and `session.closed`, for a session used without `with`.
 - `--stop-when`, `--wait-until settled` and `--mode http` on the command line.
 - `benchmarks/compare.py` and a manual "Compare" workflow: leanpage against Playwright,
@@ -39,9 +46,15 @@
 - `json=` bodies are written as a page's script writes them with `JSON.stringify`:
   `{"k":1}` instead of `{"k": 1}`, and non-ASCII text as UTF-8 instead of `\u` escapes.
 - `leanpage[full]` needs curl_cffi 0.17 or newer, whose Chrome profiles match current Chrome.
+- The interactive `Browser`'s HTTP mode leaves names to a SOCKS5 proxy, as Chromium does
+  (`socks5h`), instead of looking them up itself.
 
 ### Fixed
 
+- Chrome 15x asks www.google.com, for every browser context, whether it may use AI Mode
+  (`/async/folae`), and that request went through the session's proxy. It is switched off
+  in every Chromium leanpage starts (`AimEnabled`, `AimServerRequestOnStartupEnabled`), as
+  the search engine preconnection was in 0.4.0.
 - A page loaded again by the same session (with `Cache-Control: max-age=0`), and any page
   request with headers of its own, sent its headers in alphabetical order, the order in which
   DevTools hands them over, with `Cookie` near the top. They now go out in Chrome's own order,

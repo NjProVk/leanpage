@@ -565,3 +565,160 @@ def self_signed_certificate(directory: Path) -> tuple[str, str] | None:
 
 def temporary_directory() -> tempfile.TemporaryDirectory:
     return tempfile.TemporaryDirectory(prefix="leanpage-cert-", ignore_cleanup_errors=True)
+
+
+class SocksProxy:
+    """A SOCKS4, SOCKS4a and SOCKS5 proxy. With `users`, SOCKS5 asks for a login (RFC 1929).
+    `served` notes (user, host as it was asked for, port) of every connection made."""
+
+    def __init__(self, users: dict[str, str] | None = None):
+        self.users = users
+        self.served: list[tuple[str | None, str, int]] = []
+        self.port = 0
+        self._server = None
+        self._tasks: set[asyncio.Task] = set()
+
+    async def start(self) -> "SocksProxy":
+        self._server, self.port = await _listen(self._client)
+        return self
+
+    def url(self, scheme: str = "socks5", user: str | None = None, password=None) -> str:
+        login = ""
+        if user is not None:
+            secret = self.users[user] if password is None else password
+            login = f"{user}:{secret}@" if scheme.startswith("socks5") else f"{user}@"
+        return f"{scheme}://{login}127.0.0.1:{self.port}"
+
+    async def close(self) -> None:
+        self._server.close()
+        for task in tuple(self._tasks):
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    async def _client(self, reader, writer):
+        task = asyncio.current_task()
+        self._tasks.add(task)
+        try:
+            version = (await reader.readexactly(1))[0]
+            if version == 5:
+                target = await self._socks5(reader, writer)
+            else:
+                target = await self._socks4(reader, writer)
+            if target is None:
+                return
+            up_reader, up_writer, reply = target
+            writer.write(reply)
+            await writer.drain()
+            await asyncio.gather(
+                AuthProxy._pipe(reader, up_writer), AuthProxy._pipe(up_reader, writer)
+            )
+        except (ConnectionError, asyncio.IncompleteReadError, ValueError, OSError):
+            pass
+        finally:
+            self._tasks.discard(task)
+            writer.close()
+
+    async def _open(self, user, host, port):
+        self.served.append((user, host, port))
+        try:
+            return await asyncio.open_connection(AuthProxy._host(host), port)
+        except OSError:
+            return None
+
+    async def _socks5(self, reader, writer):
+        methods = await reader.readexactly((await reader.readexactly(1))[0])
+        user = None
+        if self.users is not None:
+            if 2 not in methods:
+                writer.write(b"\x05\xff")
+                return None
+            writer.write(b"\x05\x02")
+            await reader.readexactly(1)
+            name = (await reader.readexactly((await reader.readexactly(1))[0])).decode()
+            secret = (await reader.readexactly((await reader.readexactly(1))[0])).decode()
+            if self.users.get(name) != secret:
+                writer.write(b"\x01\x01")
+                return None
+            writer.write(b"\x01\x00")
+            user = name
+        else:
+            writer.write(b"\x05\x00")
+        _, _command, _, kind = await reader.readexactly(4)
+        if kind == 1:
+            host = ".".join(str(part) for part in await reader.readexactly(4))
+        elif kind == 3:
+            host = (await reader.readexactly((await reader.readexactly(1))[0])).decode()
+        else:
+            raw = await reader.readexactly(16)
+            host = ":".join(raw[i : i + 2].hex() for i in range(0, 16, 2))
+        port = int.from_bytes(await reader.readexactly(2), "big")
+        opened = await self._open(user, host, port)
+        if opened is None:
+            writer.write(bytes([5, 4, 0, 1, 0, 0, 0, 0, 0, 0]))
+            return None
+        return (*opened, bytes([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
+
+    async def _socks4(self, reader, writer):
+        async def until_nul() -> bytes:
+            found = b""
+            while (byte := await reader.readexactly(1)) != b"\0":
+                found += byte
+            return found
+
+        await reader.readexactly(1)  # CONNECT
+        port = int.from_bytes(await reader.readexactly(2), "big")
+        address = await reader.readexactly(4)
+        user = (await until_nul()).decode() or None
+        if address[:3] == b"\0\0\0" and address[3]:  # SOCKS4a: the name follows.
+            host = (await until_nul()).decode()
+        else:
+            host = ".".join(str(part) for part in address)
+        opened = await self._open(user, host, port)
+        if opened is None:
+            writer.write(bytes([0, 91, 0, 0, 0, 0, 0, 0]))
+            return None
+        return (*opened, bytes([0, 90, 0, 0, 0, 0, 0, 0]))
+
+
+class DnsServer(asyncio.DatagramProtocol):
+    """A DNS server on 127.0.0.1 that knows `names` (name to IPv4 address) and no others.
+    `asked` notes every name it was asked about."""
+
+    def __init__(self, names: dict[str, str]):
+        self.names = names
+        self.asked: list[str] = []
+        self.port = 0
+        self._transport = None
+
+    async def start(self) -> "DnsServer":
+        loop = asyncio.get_running_loop()
+        self._transport, _ = await loop.create_datagram_endpoint(
+            lambda: self, local_addr=("127.0.0.1", 0)
+        )
+        self.port = self._transport.get_extra_info("sockname")[1]
+        return self
+
+    def address(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    async def close(self) -> None:
+        self._transport.close()
+
+    def datagram_received(self, data, sender):
+        offset, labels = 12, []
+        while length := data[offset]:
+            labels.append(data[offset + 1 : offset + 1 + length].decode())
+            offset += 1 + length
+        question = data[12 : offset + 5]
+        kind = int.from_bytes(data[offset + 1 : offset + 3], "big")
+        name = ".".join(labels).lower()
+        self.asked.append(name)
+        found = self.names.get(name)
+        answers = b""
+        if found and kind == 1:
+            answers = b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04"
+            answers += bytes(int(part) for part in found.split("."))
+        flags = b"\x81\x80" if found else b"\x81\x83"  # NOERROR, or NXDOMAIN.
+        count = (1 if answers else 0).to_bytes(2, "big")
+        header = data[:2] + flags + b"\x00\x01" + count + b"\x00\x00\x00\x00"
+        self._transport.sendto(header + question + answers, sender)

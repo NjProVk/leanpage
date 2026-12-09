@@ -9,6 +9,8 @@ from .browser import AsyncBrowser
 from .chromium import Chromium
 from .errors import BrowserClosedError, ProtocolError
 from .fonts import FontPreferences
+from .relay import Relay
+from .relay import needed as relay_needed
 
 
 @dataclass(eq=False)
@@ -105,8 +107,6 @@ class AsyncBrowserPool:
 
     async def _attach(self, browser: AsyncBrowser) -> None:
         self._check()
-        if browser.proxy:
-            browser.proxy.validate_browser()
         async with self._lock:
             self._check()
             if len(self._hosts) < self.processes:
@@ -127,7 +127,12 @@ class AsyncBrowserPool:
             else:
                 host = min(self._hosts, key=lambda candidate: len(candidate.clients))
             params = {"disposeOnDetach": True}
-            if browser.proxy:
+            if relay_needed(browser.proxy, browser.resolver):
+                # A SOCKS login, SOCKS4a or the caller's DNS: what Chromium cannot do itself.
+                browser._relay = Relay(browser.proxy, browser.resolver)
+                server = await browser._relay.start()
+                params |= {"proxyServer": server, "proxyBypassList": "<-loopback>"}
+            elif browser.proxy:
                 params |= {"proxyServer": browser.proxy.server, "proxyBypassList": "<-loopback>"}
             else:
                 params["proxyServer"] = "direct://"
@@ -174,6 +179,9 @@ class AsyncBrowserPool:
                     if exc.code != -32000 or "Failed to find context with id" not in str(exc):
                         raise
         finally:
+            if browser._relay is not None:
+                await browser._relay.close()
+                browser._relay = None
             if browser._pool_host:
                 browser._pool_host.clients.discard(browser)
             browser._context_id = None

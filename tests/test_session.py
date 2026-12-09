@@ -174,8 +174,8 @@ def test_proxy_failures_are_proxy_errors():
                 await session.get(origin.url("/"))
 
     run(scenario)
-    with pytest.raises(ValueError):  # Chromium cannot authenticate to SOCKS; say so up front.
-        AsyncSession(proxy="socks5://user:pw@127.0.0.1:1080")
+    with pytest.raises(ValueError):  # Not a proxy leanpage can use: said up front.
+        AsyncSession(proxy="ftp://user:pw@127.0.0.1:1080")
     with pytest.raises(ValueError):
         AsyncSession(proxy=[])
 

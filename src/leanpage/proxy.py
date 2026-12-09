@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
 from urllib.parse import quote, unquote, urlsplit
 
+SCHEMES = frozenset({"http", "https", "socks4", "socks4a", "socks5", "socks5h"})
+
 
 @dataclass(frozen=True)
 class Proxy:
@@ -15,7 +17,7 @@ class Proxy:
     def parse(cls, value: str) -> "Proxy":
         try:
             parts = urlsplit(value)
-            if parts.scheme not in {"http", "https", "socks5", "socks5h"}:
+            if parts.scheme not in SCHEMES:
                 raise ValueError
             if not parts.hostname or parts.port is None:
                 raise ValueError
@@ -31,7 +33,8 @@ class Proxy:
             )
         except ValueError:
             raise ValueError(
-                "Proxy must be http(s)://[user:password@]host:port or socks5(h)://..."
+                "Proxy must be http(s)://[user:password@]host:port, socks5(h)://... "
+                "or socks4(a)://..."
             ) from None
 
     @classmethod
@@ -49,9 +52,28 @@ class Proxy:
 
     @property
     def server(self) -> str:
+        """The address for Chromium, which resolves names through every SOCKS5 proxy."""
         host = f"[{self.host}]" if ":" in self.host else self.host
         scheme = "socks5" if self.scheme == "socks5h" else self.scheme
         return f"{scheme}://{host}:{self.port}"
+
+    @property
+    def http_login(self) -> bool:
+        """Whether Chromium answers this proxy's 407 with the credentials: HTTP(S) ones.
+        A SOCKS login goes through leanpage's relay (see relay.py)."""
+        return self.username is not None and not self.scheme.startswith("socks")
+
+    @property
+    def curl(self) -> str:
+        """The address for curl, credentials included: SOCKS5 resolving names on the proxy,
+        as Chromium does."""
+        credentials = ""
+        if self.username is not None:
+            user = quote(self.username, safe="")
+            credentials = f"{user}:{quote(self.password or '', safe='')}@"
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        scheme = "socks5h" if self.scheme.startswith("socks5") else self.scheme
+        return f"{scheme}://{credentials}{host}:{self.port}"
 
     @property
     def label(self) -> str:
@@ -59,10 +81,3 @@ class Proxy:
         host = f"[{self.host}]" if ":" in self.host else self.host
         address = f"{host}:{self.port}"
         return f"{self.username}@{address}" if self.username else address
-
-    def validate_browser(self) -> None:
-        if self.scheme.startswith("socks") and self.username is not None:
-            raise ValueError(
-                "Chromium does not support authenticated SOCKS proxies. "
-                "Use HTTP(S) proxy auth for rendering; HTTP mode supports SOCKS5 auth."
-            )

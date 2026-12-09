@@ -77,6 +77,7 @@ Session(
     max_bytes=None,
     detect_blocks=False,
     static_cache=None,
+    dns=None,
 )
 ```
 
@@ -108,6 +109,7 @@ Session(
 | `max_bytes` | A traffic budget: once the session's responses have brought this many bytes, it starts no more requests and raises `TrafficLimitExceeded`. See [Traffic](#traffic). |
 | `detect_blocks` | Experimental, off by default. `True`: answers are checked for a bot protection's or rate limit's page; `response.blocked` names it. See [Blocks](#blocks-experimental). |
 | `static_cache` | `True`, or a `StaticCache` several sessions share: scripts, styles, fonts and images that never change are served from memory. See [A static cache](#a-static-cache). |
+| `dns` | DNS servers to look names up with instead of the system's: `"1.1.1.1"`, a list, or DNS over HTTPS, `"https://.../dns-query"`. See [proxies.md](proxies.md#dns-servers-of-your-own). |
 | `impersonate` | Accepted and ignored, so that `curl_cffi` code runs unchanged. This is a real Chromium. |
 
 ## Requests

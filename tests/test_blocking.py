@@ -33,7 +33,7 @@ def test_blocking_session_basics():
     assert_gone(*chromium)
     assert not worker_threads(), "the background thread must end with the last session"
     with pytest.raises(ValueError):
-        Session(proxy="socks5://user:pw@127.0.0.1:1080")
+        Session(proxy="ftp://user:pw@127.0.0.1:1080")
     assert not worker_threads(), "a rejected session must not start the thread"
 
 

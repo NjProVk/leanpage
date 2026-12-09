@@ -23,7 +23,7 @@ import re
 import time
 import warnings
 from http.cookiejar import http2time
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from . import compat
 from .errors import LeanpageError, NavigationError, ProxyError, RequestTimeout
@@ -510,21 +510,13 @@ class HttpClients:
         self._hints: dict = {}  # (proxy, origin): the client hints it asked for.
         self._preflights: dict = {}  # (proxy, origin, url, method, names): valid until.
 
-    def _client(self, proxy, verify: bool):
-        key = (proxy, verify)
+    def _client(self, route: str | None, verify: bool):
+        """A client per proxy address for curl, as `Proxy.curl` or a relay gives it."""
+        key = (route, verify)
         client = self._clients.get(key)
         if client is None:
             curl_requests = _curl()
-            address = None
-            if proxy is not None:
-                credentials = ""
-                if proxy.username is not None:
-                    user = quote(proxy.username, safe="")
-                    credentials = f"{user}:{quote(proxy.password or '', safe='')}@"
-                host = f"[{proxy.host}]" if ":" in proxy.host else proxy.host
-                # Chrome resolves names through a SOCKS5 proxy, not itself.
-                scheme = "socks5h" if proxy.scheme.startswith("socks5") else proxy.scheme
-                address = f"{scheme}://{credentials}{host}:{proxy.port}"
+            address = route
             client = curl_requests.AsyncSession(
                 impersonate=self._target,
                 default_headers=False,  # Ours only, in Chrome's order.
@@ -556,13 +548,13 @@ class HttpClients:
         if asked is not None and _secure(url):
             self._hints[(proxy, _origin(url))] = frozenset(_names(asked) & _HINT_NAMES)
 
-    async def send(self, cdp, context: str, engine, plan, proxy) -> Response:
+    async def send(self, cdp, context: str, engine, plan, proxy, route=None) -> Response:
         navigations = await templates(engine)
         if self._target is None:
             agent = dict((name.lower(), value) for name, value in navigations["navigate"])
             found = re.search(r"Chrome/(\d+)", agent.get("user-agent", ""))
             self._target = impersonation(int(found.group(1)) if found else 999)
-        client = self._client(proxy, plan.verify)
+        client = self._client(route, plan.verify)
         own = {key: value for key, (_, value) in plan.headers.items()}
         values: dict[str, str | None] = {}
         language = own.pop("accept-language", None) or (

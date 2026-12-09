@@ -298,7 +298,7 @@ class Tab:
         plan = self.plan
         document = {"urlPattern": "*", "resourceType": "Document"}
         patterns = [document | {"requestStage": "Response"}]
-        auth = self.proxy is not None and self.proxy.username is not None
+        auth = self.proxy is not None and self.proxy.http_login
         if auth or self.headers or plan.method != "GET":
             patterns.append(document | {"requestStage": "Request"})
         if plan.mode not in EARLY:  # A stopped request never gets as far as subresources.
@@ -338,7 +338,7 @@ class Tab:
         """Make this tab ready for `plan`, sending only what differs from its current state."""
         self._begin(plan)
         self.changed.clear()
-        auth = self.proxy is not None and self.proxy.username is not None
+        auth = self.proxy is not None and self.proxy.http_login
         override = dict(identity or {})
         if self.agent:
             override["userAgent"] = self.agent[1]

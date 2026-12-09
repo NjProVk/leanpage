@@ -153,7 +153,7 @@ class AsyncPage(Actions):
             await self.evaluate(script)
         for script in init_scripts:
             await self.add_init_script(script)
-        auth = self._proxy is not None and self._proxy.username is not None
+        auth = self._proxy is not None and self._proxy.http_login
         files = self._file_filter is not None
         if auth or self._blocked or files:
             self._on("Fetch.requestPaused", self._request_paused)

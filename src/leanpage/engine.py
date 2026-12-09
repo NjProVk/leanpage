@@ -74,9 +74,12 @@ LEAN_ARGS = (
             # Otherwise every proxied context keeps a connection to the default search engine
             # (google.com) open through the customer's proxy: PreconnectToSearch opens it,
             # and SearchEnginePreconnect2 (on by default since ~2025) keeps it alive with
-            # retries and a ping every 27 s.
+            # retries and a ping every 27 s. Newer versions also ask www.google.com, for
+            # each context, whether it may use AI Mode (/async/folae).
             "PreconnectToSearch",
             "SearchEnginePreconnect2",
+            "AimEnabled",
+            "AimServerRequestOnStartupEnabled",
             # Sessions are incognito contexts, where Chromium's "balanced" HTTPS-First mode
             # is on: an http:// site that has no https at all then fails with
             # ERR_BLOCKED_BY_CLIENT instead of loading. Sites that demand https (HSTS, or an

@@ -31,7 +31,7 @@ def test_round_robin_and_formats():
     pool.remove("user:pass@c:3")
     assert len(pool) == 1 and picks(pool, 2) == ["a", "a"]
     with pytest.raises(ValueError):
-        ProxyPool(["socks5://user:pw@h:1080"])
+        ProxyPool(["ftp://user:pw@h:1080"])
     with pytest.raises(ValueError):
         ProxyPool(["a:1"], strategy="fastest")
     with pytest.raises(ProxyError):
