@@ -45,6 +45,7 @@ from .errors import (
 from .extract import compile_spec, extract_html
 from .fingerprint import Fingerprint
 from .httpmode import HttpClients
+from .integrations.otel import traced
 from .keep import DevCache, keep_evidence, load_state, save_state
 from .persona import Persona, geo_services, zone_from
 from .persona import apply as apply_persona
@@ -755,6 +756,7 @@ class AsyncSession:
             and bool(self._humanize if humanize is None else humanize),
         )
 
+    @traced  # A span per request when opentelemetry-api is installed.
     async def request(
         self,
         method: str,
