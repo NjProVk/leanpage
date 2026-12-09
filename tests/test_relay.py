@@ -1,11 +1,17 @@
 """SOCKS logins, SOCKS4 and SOCKS4a, and DNS servers of one's own: the relay on 127.0.0.1."""
 
+import asyncio
+import os
+import sys
+import time
+
 import pytest
 
+import leanpage.relay as relay_module
 from helpers import TEMP, run
 from leanpage import AsyncSession, NavigationError, ProxyError
 from leanpage.proxy import Proxy
-from leanpage.relay import Resolver, needed
+from leanpage.relay import Relay, Resolver, needed
 from servers import DnsServer, SocksProxy
 from test_httpmode import needs_curl
 
@@ -160,5 +166,55 @@ def test_the_interactive_browser_uses_the_relay_too():
         finally:
             await socks.close()
             await dns.close()
+
+    run(scenario)
+
+
+def test_a_client_that_says_nothing_is_dropped(monkeypatch):
+    monkeypatch.setattr(relay_module, "_HANDSHAKE", 0.5)
+
+    async def scenario(origin):
+        relay = Relay(None, Resolver("127.0.0.1"))
+        address = await relay.start()
+        try:
+            port = int(address.rsplit(":", 1)[1])
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            started = time.monotonic()
+            assert await asyncio.wait_for(reader.read(), 5) == b""
+            assert time.monotonic() - started < 3, "dropped at the handshake timeout"
+            writer.close()
+        finally:
+            await relay.close()
+
+    run(scenario)
+
+
+def test_the_resolver_keeps_a_bounded_number_of_names(monkeypatch):
+    async def scenario(origin):
+        resolver = Resolver("127.0.0.1")
+
+        async def ask(name, kind):
+            return ["10.0.0.1"], 300
+
+        monkeypatch.setattr(resolver, "_ask", ask)
+        for index in range(relay_module._KEPT_NAMES + 50):
+            await resolver.resolve(f"host{index}.test")
+        assert len(resolver._kept) <= relay_module._KEPT_NAMES
+
+    run(scenario)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc/net/tcp")
+def test_the_relay_knows_whose_connection_it_is():
+    async def scenario(origin):
+        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            local = writer.get_extra_info("sockname")
+            assert relay_module._owner_uid(local, ("127.0.0.1", port)) == os.getuid()
+        finally:
+            writer.close()
+            server.close()
 
     run(scenario)

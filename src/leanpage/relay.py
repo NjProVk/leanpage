@@ -16,11 +16,11 @@ import asyncio
 import contextlib
 import ipaddress
 import logging
+import os
 import random
 import socket
 import struct
 import time
-import urllib.request
 
 from . import compat
 from .proxy import Proxy
@@ -29,6 +29,8 @@ log = logging.getLogger(__name__)
 
 _CHUNK = 65536
 _TIMEOUT = 15.0  # For one connection to the next hop, its login and its answer.
+_HANDSHAKE = 10.0  # For a client to say where it wants to go; Chromium does at once.
+_KEPT_NAMES = 10_000  # Names the resolver remembers; the oldest go first.
 _A, _AAAA = 1, 28
 # SOCKS5 answers to Chromium: Chromium names the failure after them.
 _FAILED, _NOT_ALLOWED, _UNREACHABLE, _REFUSED = 1, 2, 4, 5
@@ -178,6 +180,8 @@ class Resolver:
         if not found:
             raise OSError(f"{name} has no address")
         self._kept[name] = (time.monotonic() + max(30, min(ttl, 3600)), found)
+        while len(self._kept) > _KEPT_NAMES:
+            del self._kept[next(iter(self._kept))]
         return found
 
     async def _ask(self, name: str, kind: int) -> tuple[list[str], int]:
@@ -228,6 +232,8 @@ class Resolver:
 
 
 def _over_https(url: str, question: bytes) -> bytes:
+    import urllib.request  # Only for DNS over HTTPS, and slow to import.
+
     request = urllib.request.Request(
         url,
         data=question,
@@ -244,6 +250,26 @@ def _over_https(url: str, question: bytes) -> bytes:
 
 async def _read(reader: asyncio.StreamReader, count: int) -> bytes:
     return await reader.readexactly(count)
+
+
+def _owner_uid(local, remote) -> int | None:
+    """The user id of the TCP socket from `local` to `remote` (address, port) on this
+    machine, from /proc/net/tcp; None where the system does not say (not Linux)."""
+
+    def hexed(address) -> str:
+        host, port = address[0], address[1]
+        return f"{socket.inet_aton(host)[::-1].hex().upper()}:{port:04X}"
+
+    try:
+        wanted = (hexed(local), hexed(remote))
+        with open("/proc/net/tcp", encoding="ascii") as table:
+            for line in table:
+                fields = line.split()
+                if len(fields) > 7 and (fields[1], fields[2]) == wanted:
+                    return int(fields[7])
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+    return None
 
 
 class Relay:
@@ -291,19 +317,28 @@ class Relay:
             writer.close()
 
     async def _serve(self, reader, writer) -> None:
-        version, count = await _read(reader, 2)
-        if version != 5:
+        # Chromium cannot log in to a SOCKS proxy, so this one takes no login. Where the
+        # system says whose a connection is (Linux), another user's is turned away.
+        peer, ours = writer.get_extra_info("peername"), writer.get_extra_info("sockname")
+        owner = _owner_uid(peer, ours) if hasattr(os, "getuid") else None
+        if owner is not None and owner != os.getuid():
+            log.warning("Relay refused a connection from another user (uid %d)", owner)
             return
-        await _read(reader, count)
-        writer.write(b"\x05\x00")  # No login: only this machine can reach us.
-        version, command, _, kind = await _read(reader, 4)
-        if kind == 1:
-            host = socket.inet_ntop(socket.AF_INET, await _read(reader, 4))
-        elif kind == 4:
-            host = socket.inet_ntop(socket.AF_INET6, await _read(reader, 16))
-        else:
-            host = (await _read(reader, (await _read(reader, 1))[0])).decode("ascii", "replace")
-        port = struct.unpack(">H", await _read(reader, 2))[0]
+        async with compat.timeout(_HANDSHAKE):  # A client that says nothing is let go.
+            version, count = await _read(reader, 2)
+            if version != 5:
+                return
+            await _read(reader, count)
+            writer.write(b"\x05\x00")
+            version, command, _, kind = await _read(reader, 4)
+            if kind == 1:
+                host = socket.inet_ntop(socket.AF_INET, await _read(reader, 4))
+            elif kind == 4:
+                host = socket.inet_ntop(socket.AF_INET6, await _read(reader, 16))
+            else:
+                size = (await _read(reader, 1))[0]
+                host = (await _read(reader, size)).decode("ascii", "replace")
+            port = struct.unpack(">H", await _read(reader, 2))[0]
         if command != 1:  # Chromium only ever asks to CONNECT.
             writer.write(bytes([5, 7, 0, 1, 0, 0, 0, 0, 0, 0]))
             return
