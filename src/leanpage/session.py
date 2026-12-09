@@ -47,6 +47,7 @@ from .extract import compile_spec, extract_html
 from .fingerprint import Fingerprint
 from .httpmode import HttpClients
 from .keep import DevCache, keep_evidence, load_state, save_state
+from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone, geolocation_of
 from .persona import Persona, geo_services, zone_from
 from .persona import apply as apply_persona
 from .proxy import Proxy
@@ -426,6 +427,8 @@ class AsyncSession:
         dns=None,
         humanize: bool = False,
         shadow_dom: bool = False,
+        mobile: bool = False,
+        geolocation=None,
     ):
         self._mode = _mode(mode)
         # A person's input on open() pages, and a look around each page get() renders.
@@ -433,6 +436,8 @@ class AsyncSession:
         # With `seed`, each page and tab moves the mouse the same way on every run.
         self._seed = seed
         self._shadow_dom = bool(shadow_dom)  # Pages read with their open shadow roots.
+        self._mobile = bool(mobile)  # Chrome on an Android phone instead of a desktop.
+        self._geolocation = geolocation_of(geolocation)
         self._seeds = itertools.count()
         self._wait_until = _wait_until(wait_until)
         self._blocked = _blocked(block_resources)
@@ -582,6 +587,11 @@ class AsyncSession:
                     await cdp.send(
                         "Storage.setCookies",
                         {"cookies": list(self._cookie_records), "browserContextId": context},
+                    )
+                if self._geolocation is not None:  # As if the person had said yes.
+                    await cdp.send(
+                        "Browser.grantPermissions",
+                        {"permissions": ["geolocation"], "browserContextId": context},
                     )
                 carried = self._carried.pop(proxy, None)
                 if carried:
@@ -739,6 +749,10 @@ class AsyncSession:
         page_size = self._viewport if viewport is None else _viewport(viewport)
         if mode in EARLY or mode == "http":
             page_size = None  # Nothing is laid out, so there is nothing to size.
+        if mode == "http" and self._mobile:
+            raise ValueError(
+                'mobile=True is for browser modes: mode="http" sends what desktop Chrome sends'
+            )
         if fetch_from is not None:
             if mode != "http":
                 raise ValueError('fetch_from is for mode="http"')
@@ -778,6 +792,8 @@ class AsyncSession:
             shadow_dom=bool(self._shadow_dom if shadow_dom is None else shadow_dom),
             scroll=scroll,
             collect=collect,
+            mobile=self._mobile,
+            geolocation=self._geolocation,
             humanize=mode not in EARLY
             and mode != "http"
             and bool(self._humanize if humanize is None else humanize),
@@ -1416,7 +1432,7 @@ class AsyncSession:
 
     async def _dress(self, page, identity: dict | None, persona: Persona | None) -> None:
         """Give a page what this session's requests get: User-Agent, headers, screen."""
-        override = dict(identity or {})
+        override = dict((as_phone(identity) if self._mobile else identity) or {})
         agent = self._headers.get("user-agent")
         if agent:
             override["userAgent"] = agent[1]
@@ -1430,18 +1446,30 @@ class AsyncSession:
         extra = {name: value for key, (name, value) in self._headers.items() if key != "user-agent"}
         if extra:
             await page.send("Network.setExtraHTTPHeaders", {"headers": extra})
-        width, height = self._viewport or (0, 0)
+        width, height = self._viewport or (PHONE_SIZE if self._mobile else (0, 0))
+        screen = PHONE_SIZE if self._mobile else self._screen
+        scale = PHONE_SCALE if self._mobile else 1 if self._viewport else 0
         await page.send(
             "Emulation.setDeviceMetricsOverride",
             {
                 "width": width,
                 "height": height,
-                "deviceScaleFactor": 1 if self._viewport else 0,
-                "mobile": False,
-                "screenWidth": self._screen[0],
-                "screenHeight": self._screen[1],
+                "deviceScaleFactor": scale,
+                "mobile": self._mobile,
+                "screenWidth": screen[0],
+                "screenHeight": screen[1],
             },
         )
+        if self._mobile:
+            await page.send(
+                "Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}
+            )
+        if self._geolocation is not None:
+            latitude, longitude = self._geolocation
+            await page.send(
+                "Emulation.setGeolocationOverride",
+                {"latitude": latitude, "longitude": longitude, "accuracy": 20},
+            )
 
     async def get(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return await self.request("GET", url, **options)

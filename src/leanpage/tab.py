@@ -22,6 +22,7 @@ from .errors import (
     ProtocolError,
     ProxyError,
 )
+from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone
 from .persona import Persona
 from .persona import apply as apply_persona
 from .proxy import Proxy
@@ -227,6 +228,8 @@ class Plan:
     shadow_dom: bool = False  # Open shadow roots go into the HTML, in their hosts' place.
     scroll: Any = None  # "end" or a number of screens to scroll down before reading.
     collect: str | None = None  # Keep what this selector matches at every screen.
+    mobile: bool = False  # Chrome on an Android phone: its size, touch and User-Agent.
+    geolocation: tuple[float, float] | None = None  # Where the page is told it is.
 
 
 class Tab:
@@ -426,6 +429,8 @@ class Tab:
             override["acceptLanguage"] = self.headers["accept-language"][1]
         elif persona and persona.languages and override:
             override["acceptLanguage"] = persona.languages
+        if plan.mobile:
+            override = as_phone(override) or override
         if not override and self._applied.get("agent"):
             override = {"userAgent": ""}  # Back to the browser's own.
         wanted = {
@@ -435,8 +440,11 @@ class Tab:
             "insecure": not plan.verify,
             # Raw and status lay nothing out: whatever the tab has can stay.
             "metrics": (
-                self._applied.get("metrics") if plan.mode in EARLY else (plan.viewport, plan.screen)
+                self._applied.get("metrics")
+                if plan.mode in EARLY
+                else (plan.viewport, plan.screen, plan.mobile)
             ),
+            "geolocation": plan.geolocation,
             "bare": bool(plan.screenshot or plan.pdf),
             "persona": persona,
             # Dropped by Chromium before they are sent: no pause, no round trip each.
@@ -461,6 +469,15 @@ class Tab:
             elif name == "metrics" and value:
                 before = self._applied.get("metrics")
                 calls.append(self._metrics(*value, reset=bool(before and before[0])))
+                if bool(value[2]) != bool(before and before[2]):
+                    touch = {"enabled": bool(value[2]), "maxTouchPoints": 5}
+                    calls.append(self._send("Emulation.setTouchEmulationEnabled", touch))
+            elif name == "geolocation":
+                if value:
+                    place = {"latitude": value[0], "longitude": value[1], "accuracy": 20}
+                    calls.append(self._send("Emulation.setGeolocationOverride", place))
+                elif self._applied.get(name):
+                    calls.append(self._send("Emulation.clearGeolocationOverride"))
             elif name == "bare":
                 # Only for pictures: a scrollbar would narrow the layout and show in the image.
                 calls.append(self._send("Emulation.setScrollbarsHidden", {"hidden": value}))
@@ -485,14 +502,17 @@ class Tab:
     async def _persona(self, persona: Persona) -> None:
         self._script = await apply_persona(self._send, persona, self._script)
 
-    async def _metrics(self, viewport, screen, *, reset: bool) -> None:
+    async def _metrics(self, viewport, screen, mobile=False, *, reset: bool) -> None:
+        if mobile:
+            viewport = viewport or PHONE_SIZE
+            screen = PHONE_SIZE
         if reset and not viewport:
             # A size of 0 x 0 does not undo an earlier one: the window's own size comes back
             # only with a reset.
             await self._send("Emulation.clearDeviceMetricsOverride")
         width, height = viewport or (0, 0)  # 0 x 0: the window keeps its own size.
-        metrics = {"width": width, "height": height, "mobile": False}
-        metrics |= {"deviceScaleFactor": 1 if viewport else 0}
+        metrics = {"width": width, "height": height, "mobile": bool(mobile)}
+        metrics |= {"deviceScaleFactor": PHONE_SCALE if mobile else 1 if viewport else 0}
         metrics |= {"screenWidth": screen[0], "screenHeight": screen[1]}
         await self._send("Emulation.setDeviceMetricsOverride", metrics)
 

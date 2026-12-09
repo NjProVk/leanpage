@@ -111,3 +111,38 @@ def test_privacy_options_are_checked():
         AsyncSession(fingerprint={"locale": "en-US"})
     with pytest.raises(ValueError):
         AsyncSession(timezone="  ")
+
+
+PHONE = """async () => {
+  const where = await new Promise((resolve, reject) =>
+    navigator.geolocation.getCurrentPosition(p => resolve(p.coords), reject));
+  const data = navigator.userAgentData;
+  const hints = await data.getHighEntropyValues(['platform', 'model']);
+  return {agent: navigator.userAgent, mobile: data.mobile, platform: hints.platform,
+          touch: navigator.maxTouchPoints, coarse: matchMedia('(pointer: coarse)').matches,
+          width: screen.width, ratio: devicePixelRatio,
+          latitude: where.latitude, longitude: where.longitude};
+}"""
+
+
+def test_a_mobile_session_is_a_phone_where_it_says():
+    async def scenario(origin):
+        async with AsyncSession(mobile=True, geolocation=(52.52, 13.405)) as session:
+            sent = (await session.get(origin.url("/headers"), mode="raw")).json()["headers"]
+            assert "Android" in sent["user-agent"] and "Mobile Safari" in sent["user-agent"]
+            assert sent["sec-ch-ua-mobile"] == "?1" and sent["sec-ch-ua-platform"] == '"Android"'
+            page = await session.get(origin.url("/"), evaluate=f"({PHONE})()")
+            phone = page.result
+            assert phone["mobile"] is True and phone["platform"] == "Android"
+            assert phone["touch"] > 0 and phone["coarse"] and phone["width"] < 500
+            assert phone["ratio"] > 2
+            assert (phone["latitude"], phone["longitude"]) == (52.52, 13.405)
+            async with await session.open(origin.url("/")) as live:
+                assert (await live.call(PHONE))["mobile"] is True
+            with pytest.raises(ValueError):
+                await session.get(origin.url("/"), mode="http")
+        async with AsyncSession() as desktop:
+            agent = await (await desktop.open(origin.url("/"))).evaluate("navigator.userAgent")
+            assert "Mobile" not in agent
+
+    run(scenario)
