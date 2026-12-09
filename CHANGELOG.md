@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- The README opens with the comparison with Playwright, Selenium and Crawlee. The code is the
+  same as in 0.5.0.
+
 ## 0.5.0
 
 ### Added

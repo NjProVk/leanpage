@@ -13,7 +13,7 @@ installed with `pip install "leanpage[full]"`.
 
 from importlib import import_module
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 _EXPORTS = {
     # Sessions: one call, one page.
