@@ -1,9 +1,9 @@
-"""Selectors beyond CSS: text=, role= and xpath=."""
+"""Selectors beyond CSS: text=, role=, xpath=, and the refs of page.outline()."""
 
 import pytest
 
-from helpers import run
-from leanpage import AsyncSession, JavaScriptError
+from helpers import Served, run
+from leanpage import AsyncSession, JavaScriptError, Session
 from leanpage.locators import parse_role, query
 
 
@@ -86,3 +86,72 @@ def test_locators_work_in_frames():
                 assert await frame.text("xpath=//*[@id='said']") == "inner:framed"
 
     run(scenario)
+
+
+def test_an_outline_lists_what_can_be_used_with_refs_that_act():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/locators")) as page:
+                await page.fill("#email", "me@example.com")
+                outline = await page.outline()
+                lines = outline.splitlines()
+                assert lines[0] == '@e1 link "Home"'
+                assert "# Account" in lines and "## Prices" in lines
+                assert '@e2 button "Save draft"' in lines
+                assert '@e3 button "Close dialog"' in lines
+                assert '@e4 textbox "Email address" value="me@example.com"' in lines
+                assert '@e5 textbox "Password" filled' in lines, "never the password itself"
+                assert '@e6 button "Log in"' in lines
+                assert '@e7 checkbox "I agree"' in lines
+                assert '@e8 combobox "Size" value="Large" options="Small | Large"' in lines
+                assert "Decor" not in outline and "ghost" not in outline, "hidden: left out"
+                assert len(outline) < 600, "a few hundred characters for a small page"
+
+                await page.click("@e3")
+                assert await page.text("#out") == "closed"
+                await page.fill("@e4", "you@example.com")
+                assert await page.value("#email") == "you@example.com"
+                await page.check("@e7")
+                assert '@e7 checkbox "I agree" checked' in (await page.outline()).splitlines()
+                assert await page.select("@e8", label="Small") == ["Small"]
+                assert await page.text("@e2") == "Save\n  draft"
+                assert await page.count("@e1") == 1
+
+                # The page's own scripts cannot see the refs.
+                assert (
+                    await page.evaluate(
+                        "Object.getOwnPropertyNames(window).some(n => n.includes('leanpage'))"
+                    )
+                    is False
+                )
+
+                short = await page.outline(limit=2)
+                assert short.splitlines()[-1].startswith("… 7 more")
+                await page.goto(origin.url("/locators"))
+                with pytest.raises(JavaScriptError, match="outline"):
+                    await page.click("@e3", timeout=2)
+
+    run(scenario)
+
+
+def test_frames_have_outlines_of_their_own():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/form")) as page:
+                frame = await page.frame("#same")
+                outline = await frame.outline()
+                assert outline.splitlines()[:2] == ["@e1 textbox", '@e2 button "Press"']
+                await frame.fill("@e1", "by ref")
+                await frame.click("@e2")
+                assert await frame.text("#said") == "inner:by ref"
+
+    run(scenario)
+
+
+def test_blocking_pages_have_outlines():
+    with Served() as origin:
+        with Session() as session:
+            with session.open(origin.url("/locators")) as page:
+                lines = page.outline(limit=1).splitlines()
+                assert lines[0] == '@e1 link "Home"' and lines[-1].startswith("… 7 more")
+                page.click("@e1")

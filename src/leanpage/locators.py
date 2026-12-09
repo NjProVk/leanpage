@@ -311,6 +311,106 @@ _REF_FIND = r"""((ref, every) => {
 })""".replace("REFS", REFS)
 
 
+# page.outline(): the elements a person can use, a line each, with refs; headings between
+# them. Runs in leanpage's own world, where it keeps the refs.
+OUTLINE = (
+    r"""((limit, inView) => {"""
+    + A11Y
+    + r"""
+  const USABLE = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem',
+    'menuitemcheckbox', 'menuitemradio', 'option', 'combobox', 'textbox', 'searchbox',
+    'slider', 'spinbutton', 'treeitem', 'listbox']);
+  const VALUED = new Set(['textbox', 'searchbox', 'spinbutton', 'slider', 'combobox']);
+  const TICKED = new Set(['checkbox', 'radio', 'switch', 'menuitemcheckbox', 'menuitemradio']);
+  const SKIPPED = new Set(['script', 'style', 'noscript', 'template', 'head', 'svg', 'math']);
+  const width = innerWidth, height = innerHeight;
+  const cut = (text, size) => text.length > size ? text.slice(0, size - 1) + '…' : text;
+  const quoted = (text, size = 80) => JSON.stringify(cut(text, size));
+  const area = (e) => {
+    const r = e.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return r;
+    // A styled checkbox hides its input and shows its label.
+    const label = (e.labels || [])[0];
+    const shown = label && label.getBoundingClientRect();
+    return shown && shown.width > 0 && shown.height > 0 ? shown : null;
+  };
+  const describe = (e, role) => {
+    const parts = [role];
+    const name = nameOf(e);
+    if (name) parts.push(quoted(name));
+    const tag = e.localName, type = (e.getAttribute('type') || '').toLowerCase();
+    if (tag === 'select') {
+      const chosen = [...e.selectedOptions].map((o) => words(o.label)).join(', ');
+      if (chosen) parts.push('value=' + quoted(chosen));
+      const options = [...e.options].map((o) => words(o.label));
+      const shownOptions = options.slice(0, 12).join(' | ') + (options.length > 12 ? ' | …' : '');
+      parts.push('options=' + quoted(shownOptions, 160));
+    } else if (VALUED.has(role)) {
+      const value = 'value' in e && typeof e.value === 'string' ? e.value
+        : e.isContentEditable ? e.innerText : e.getAttribute('aria-valuenow') || '';
+      if (value && type === 'password') parts.push('filled');
+      else if (value) parts.push('value=' + quoted(value));
+    }
+    if (TICKED.has(role)) {
+      const mixed = e.indeterminate || e.getAttribute('aria-checked') === 'mixed';
+      if (mixed) parts.push('mixed');
+      else if (stateOf(e, 'checked')) parts.push('checked');
+    }
+    if ((role === 'tab' || role === 'option' || role === 'treeitem') && stateOf(e, 'selected'))
+      parts.push('selected');
+    if (stateOf(e, 'pressed')) parts.push('pressed');
+    const expanded = e.getAttribute('aria-expanded');
+    if (expanded) parts.push(expanded === 'true' ? 'expanded' : 'collapsed');
+    if (stateOf(e, 'disabled')) parts.push('disabled');
+    if (e.required || e.getAttribute('aria-required') === 'true') parts.push('required');
+    return parts.join(' ');
+  };
+  const refs = new Map(), lines = [];
+  let more = 0;
+  const stack = [document.documentElement];
+  while (stack.length) {
+    const e = stack.pop();
+    if (!e || SKIPPED.has(e.localName)) continue;
+    if (e.getAttribute('aria-hidden') === 'true' || e.hasAttribute('inert')) continue;
+    if (e.checkVisibility && !e.checkVisibility()) {
+      // Not rendered, and nothing inside it is; an input a styled label stands for still is.
+      if (!(e.localName === 'input' && /^(checkbox|radio)$/i.test(e.type) && area(e))) continue;
+    }
+    let role = roleOf(e);
+    if (role === 'option' && e.closest('select, datalist')) role = null;
+    if (!USABLE.has(role) && role !== 'heading' &&
+        (e.hasAttribute('onclick') || (e.tabIndex >= 0 && e.hasAttribute('tabindex'))))
+      role = role || 'clickable';
+    const listed = USABLE.has(role) || role === 'clickable';
+    if (role === 'heading' || listed) {
+      const r = area(e);
+      const visible = r && getComputedStyle(e).visibility !== 'hidden' &&
+        (!inView || (r.bottom > 0 && r.right > 0 && r.top < height && r.left < width));
+      if (visible && role === 'heading') {
+        const text = nameOf(e);
+        const level = Math.min(stateOf(e, 'level') || 2, 6);
+        if (text) lines.push('#'.repeat(level) + ' ' + cut(text, 100));
+      } else if (visible) {
+        if (limit !== null && refs.size >= limit) more++;
+        else {
+          const ref = 'e' + (refs.size + 1);
+          refs.set(ref, e);
+          lines.push('@' + ref + ' ' + describe(e, role));
+        }
+      }
+    }
+    if (e.localName === 'select') continue;  // Its options are listed with it.
+    const children = [...e.children];
+    if (e.shadowRoot) children.unshift(...e.shadowRoot.children);
+    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+  }
+  REFS = refs;
+  if (more) lines.push(`… ${more} more; outline(limit=None) lists them all`);
+  return lines.join('\n');
+})""".replace("REFS =", REFS + " =")
+)
+
+
 def query(selector: str, every: bool = False) -> str:
     """A JavaScript expression for the first element `selector` matches, or null; with
     `every`, an array (CSS: a NodeList) of all of them."""

@@ -45,6 +45,7 @@ Every method that takes a selector takes a CSS selector, and these as well:
 page.click("text=Log in")                       # visible text
 page.click('role=button[name="Save draft"]')    # the role and name a screen reader announces
 page.text("xpath=//table//tr[2]/td[1]")         # XPath; a selector that starts with // too
+page.click("@e4")                               # a ref from outline(), below
 ```
 
 | Selector | Matches |
@@ -56,17 +57,58 @@ page.text("xpath=//table//tr[2]/td[1]")         # XPath; a selector that starts 
 | `role=link[name*="price"]` | ...whose name contains "price" |
 | `role=heading[level=2]`, `role=checkbox[checked]`, `[checked=false]` | ...in a state: `level`, `checked`, `disabled`, `expanded`, `selected`, `pressed` |
 | `xpath=//ul/li[2]`, `//ul/li[2]` | What the XPath expression selects, hidden elements included, as with CSS |
+| `@e4` | The element `outline()` named so |
 
 A CSS selector costs exactly what it did before; the other kinds run a small search of their
 own in the page, which walks the elements once. They look in the document itself,
 not into shadow roots. A role selector that does not parse raises `ValueError` before anything
 is sent; a wrong XPath raises `JavaScriptError`. `frame()` takes CSS only.
 
+## An outline for agents
+
+`outline()` lists what a person can use on the page, a line each, with the headings between
+them, in a few hundred characters for an ordinary page. Each element has a ref that works as a
+selector:
+
+```python
+print(page.outline())
+```
+
+```text
+# Sign in
+@e1 textbox "Email" value="me@example.com" required
+@e2 textbox "Password" filled
+@e3 checkbox "Remember me" checked
+@e4 combobox "Country" value="Germany" options="France | Germany | Italy"
+@e5 button "Sign in"
+@e6 link "Forgot your password?"
+```
+
+```python
+page.fill("@e2", "secret")
+page.click("@e5")
+```
+
+Listed are visible links, buttons, fields, selects with their options, checkboxes and radio
+buttons, tabs, menu items, sliders, and elements with an `onclick` or a `tabindex`, open
+shadow roots included; elements inside `aria-hidden="true"` are not. A line holds the role,
+the accessible name, the value and the state: `checked`, `selected`, `expanded` or
+`collapsed`, `pressed`, `disabled`, `required`. A password field says `filled`, never its
+value.
+
+Refs stay valid until the next `outline()` of the same document, or until the page goes to
+another document; a ref of an older one raises `JavaScriptError` at once. They are kept in a
+JavaScript world of leanpage's own, so the page's scripts cannot see them. `limit=200` caps
+the elements listed (`None` lists all; the last line says how many were left out), and
+`viewport=True` lists only what is inside the window. A frame has an outline of its own:
+`page.frame("#checkout").outline()`.
+
 ## Reading
 
 | Method | Returns |
 | --- | --- |
 | `title()` | `document.title` |
+| `outline(limit=200, viewport=False)` | The usable elements, with refs; see [An outline for agents](#an-outline-for-agents) |
 | `url` | The address of the page now (an attribute) |
 | `text(selector="body")` | The text of the first match, or `None` |
 | `texts(selector)` | The text of every match |

@@ -17,7 +17,7 @@ from typing import Any
 from . import compat, human
 from .errors import JavaScriptError, LeanpageError, ProtocolError
 from .human import InputState
-from .locators import is_ref, query
+from .locators import OUTLINE, is_ref, query
 
 _groups = itertools.count(1)
 
@@ -201,6 +201,27 @@ class Actions:
         return value_of(raise_for(await self._isolated(params)))
 
     # Reading.
+
+    async def outline(self, *, limit: int | None = 200, viewport: bool = False) -> str:
+        """A short text list of what a person can use on the page, one element a line, with
+        a ref to act on it and the headings between them for orientation:
+
+            # Sign in
+            @e1 textbox "Email" value="me@example.com" required
+            @e2 textbox "Password"
+            @e3 checkbox "Remember me" checked
+            @e4 button "Sign in"
+
+        Visible links, buttons, fields, selects (with their options), checkboxes, tabs, menu
+        items and elements with click handlers are listed, open shadow roots included; the
+        value of a password field never is. A ref works as a selector in every method:
+        `page.click("@e4")`. Refs stay valid until the next `outline()` of this document or
+        until it is replaced by navigation. `limit` caps the elements listed (None: all);
+        `viewport=True` lists only what is inside the window.
+        """
+        expression = f"{OUTLINE}({json.dumps(limit)}, {json.dumps(bool(viewport))})"
+        params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
+        return value_of(raise_for(await self._isolated(params)))
 
     async def call(
         self, function: str, *args, timeout: float | None = None, user_gesture: bool = False
