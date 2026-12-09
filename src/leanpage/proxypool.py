@@ -21,6 +21,17 @@ _CREDENTIALS = re.compile(r"(?<=//)([^/\s:@]*):[^/\s@]*@")
 _LONGEST_ERROR = 300
 
 
+def _size(count: int) -> str:
+    """Bytes for a table: "512 B", "3.4 kB", "12.1 MB", "1.03 GB"."""
+    if count < 1000:
+        return f"{count} B"
+    for unit, scale in (("kB", 1e3), ("MB", 1e6), ("GB", 1e9)):
+        if count < scale * 1000 or unit == "GB":
+            value = count / scale
+            return f"{value:.3g} {unit}" if value < 100 else f"{value:.0f} {unit}"
+    return f"{count} B"
+
+
 def hide_passwords(text: str, proxies: Iterable[Proxy] = ()) -> str:
     """`text` without the passwords of `proxies` and without any `user:password@` in it."""
     for proxy in proxies:
@@ -44,6 +55,7 @@ class ProxyStats:
     status_403, status_429, status_5xx
                             answers with these status codes
     last_error              the last failure: "ProxyError: ...", "HTTP 429", ...; None so far
+    received                bytes its answers brought (see `Response.transferred`)
     """
 
     proxy: str
@@ -60,6 +72,7 @@ class ProxyStats:
     status_429: int = 0
     status_5xx: int = 0
     last_error: str | None = None
+    received: int = 0
 
 
 class _State:
@@ -69,6 +82,7 @@ class _State:
         "last_error",
         "moving",
         "proxy",
+        "received",
         "requests",
         "rests",
         "resting_until",
@@ -92,6 +106,7 @@ class _State:
         self.rests = 0  # Rests in a row; a success clears it.
         self.resting_until = 0.0
         self.status_403 = self.status_429 = self.status_5xx = 0
+        self.received = 0  # Bytes its answers brought.
         self.last_error: str | None = None
 
 
@@ -216,6 +231,7 @@ class ProxyPool:
                     status_429=state.status_429,
                     status_5xx=state.status_5xx,
                     last_error=state.last_error,
+                    received=state.received,
                 )
                 for state in self._states
             ]
@@ -229,7 +245,7 @@ class ProxyPool:
             f"rest after {self.max_failures} failures in a row, cooldown {self.cooldown:g} s"
         )
         header = ("proxy", "requests", "ok", "failed", "in a row", "403", "429", "5xx")
-        header += ("avg s", "state", "last error")
+        header += ("avg s", "received", "state", "last error")
         rows = [header]
         for entry in entries:
             error = entry.last_error or "-"
@@ -246,13 +262,14 @@ class ProxyPool:
                     str(entry.status_429),
                     str(entry.status_5xx),
                     f"{entry.moving_average_seconds:.3f}" if entry.moving_average_seconds else "-",
+                    _size(entry.received),
                     f"resting {entry.resting:.0f} s" if entry.resting_until else "ready",
                     error,
                 )
             )
         widths = [max(len(row[column]) for row in rows) for column in range(len(header))]
         # Names and words read from the left, numbers from the right.
-        lefts = {0, 9, 10}
+        lefts = {0, 10, 11}
         lines = [summary]
         for row in rows:
             cells = [
@@ -289,12 +306,14 @@ class ProxyPool:
         seconds: float = 0.0,
         status: int | None = None,
         error: BaseException | None = None,
+        received: int = 0,
     ) -> None:
         """Record one page load through `proxy`.
 
-        seconds  how long the answer took; 0 when none came
-        status   the HTTP status of the answer, when one came
-        error    the exception, when none came
+        seconds   how long the answer took; 0 when none came
+        status    the HTTP status of the answer, when one came
+        error     the exception, when none came
+        received  bytes the answer brought
         """
         if succeeded:
             problem = None
@@ -311,6 +330,7 @@ class ProxyPool:
             if state is None:
                 return  # Removed while a request was using it.
             state.requests += 1
+            state.received += received
             if seconds > 0:
                 if state.moving is None:
                     state.moving = seconds

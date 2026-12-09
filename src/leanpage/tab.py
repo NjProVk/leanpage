@@ -208,6 +208,7 @@ class Tab:
         self.answered = False  # Its final, non-redirect response has arrived.
         self.protocol = ""  # What Chrome spoke to the site, once the page is read.
         self.early = False  # `stop_when` matched before the page was done.
+        self._bytes: dict[str, int] = {}  # Network bytes per request of this page load.
         self.committed = False
         self.bodyless = False
         self.failure: Exception | None = None
@@ -254,6 +255,9 @@ class Tab:
         for method, callback in (
             ("Page.lifecycleEvent", self._lifecycle),
             ("Page.frameNavigated", self._navigated),
+            ("Network.responseReceived", self._received),
+            ("Network.dataReceived", self._received),
+            ("Network.loadingFinished", self._received),
             ("Page.javascriptDialogOpening", self._dialog),
             ("Fetch.requestPaused", self._paused),
             ("Fetch.authRequired", self._auth_required),
@@ -262,6 +266,22 @@ class Tab:
             self._removers.append(cdp.on(method, callback, session))
         cdp._reader.add_done_callback(self._wake)
         self._removers.append(lambda: cdp._reader.remove_done_callback(self._wake))
+
+    def _received(self, event: dict) -> None:
+        """Count the network bytes of the page's requests: headers and bodies as they came.
+        Chromium sends these events anyway, as the Network domain is on (see below)."""
+        request = event.get("requestId", "")
+        counted = self._bytes.get(request, 0)
+        if "response" in event:  # responseReceived: the headers so far.
+            self._bytes[request] = max(counted, event["response"].get("encodedDataLength", 0))
+        elif "dataLength" in event:  # dataReceived: one more piece of a body.
+            self._bytes[request] = counted + event.get("encodedDataLength", 0)
+        else:  # loadingFinished: the request's total.
+            self._bytes[request] = event.get("encodedDataLength", 0) or counted
+
+    @property
+    def transferred(self) -> int:
+        return int(sum(self._bytes.values()))
 
     def _patterns(self) -> list[dict]:
         # The network stream (Network.enable) is never subscribed. Only document requests

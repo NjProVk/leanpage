@@ -80,6 +80,9 @@ class Response:
     elapsed      seconds this attempt took, without waiting for a free tab
     attempts     how many attempts were made (1 unless retries happened)
     proxy        `user@host:port` of the proxy that served it, or None; never the password
+    transferred  bytes received from the network for it: headers and bodies as they came,
+                 compressed; in fast and full mode with the page's scripts, styles and data.
+                 Raw and status mode count the headers and the declared body length.
     result       value of the `evaluate` script, if one was given
     data         what an `extract` spec found in the page, if one was given
     captured     responses of the page's own requests that matched `capture`, each a dict
@@ -113,6 +116,7 @@ class Response:
         "screenshot",
         "status_code",
         "text",
+        "transferred",
         "url",
     )
 
@@ -144,6 +148,7 @@ class Response:
         self.screenshot: bytes | None = None
         self.pdf: bytes | None = None
         self.history: list[Response] = []
+        self.transferred = 0
         self._body = body
         self._reason = reason
         self._tree = None

@@ -33,6 +33,10 @@ class RequestTimeout(LeanpageError, TimeoutError):
     """No document arrived within the timeout. Also caught by `except TimeoutError`."""
 
 
+class TrafficLimitExceeded(LeanpageError):
+    """The session has received its `max_bytes`; it starts no more requests."""
+
+
 class JavaScriptError(LeanpageError):
     """A script given to `evaluate` threw, or could not be compiled."""
 

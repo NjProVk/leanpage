@@ -301,6 +301,7 @@ def _fetch(args) -> int:
                         "title": outcome.title,
                         "mode": outcome.mode,
                         "elapsed": round(outcome.elapsed, 3),
+                        "transferred": outcome.transferred,
                         "complete": outcome.complete,
                     }
                     if args.extract:

@@ -39,6 +39,7 @@ from .errors import (
     NavigationError,
     ProxyError,
     RequestTimeout,
+    TrafficLimitExceeded,
 )
 from .extract import compile_spec, extract_html
 from .fingerprint import Fingerprint
@@ -109,6 +110,7 @@ _SESSION_OPTIONS = frozenset(
         "debug_dir",
         "dev_cache",
         "dev_cache_ttl",
+        "max_bytes",
         "base_url",
         "rate_limit",
         "viewport",
@@ -196,6 +198,16 @@ def _persona(privacy, fingerprint, seed, timezone, locale):
         script=profile.init_script(),
     )
     return persona, (profile.width, profile.height)
+
+
+def _estimated(mode: str, headers: dict, tab: Tab) -> int:
+    """Bytes of a raw or status load: the headers as written and, in raw mode, the body's
+    declared length, or the length of what was read."""
+    size = 17 + sum(len(name) + len(value) + 4 for name, value in headers.items())
+    if mode == "raw":
+        declared = headers.get("content-length", "")
+        size += int(declared) if declared.isdigit() else len(tab.body or b"")
+    return size
 
 
 def _site(url: str) -> str:
@@ -337,6 +349,9 @@ class AsyncSession:
     dev_cache        a folder that keeps every GET response, so a site is asked only once
                      while you write a parser; `dev_cache_ttl` seconds limits how old a
                      kept answer may be. For development, not for production.
+    max_bytes        a traffic budget: once the session's responses have brought this many
+                     bytes (see `Response.transferred`), it refuses to start more requests
+                     with `TrafficLimitExceeded`. `stats()` shows what was spent.
     impersonate      accepted for curl_cffi compatibility and ignored: this is a real Chromium.
     """
 
@@ -371,6 +386,7 @@ class AsyncSession:
         debug_dir=None,
         dev_cache=None,
         dev_cache_ttl: float | None = None,
+        max_bytes: int | None = None,
     ):
         self._mode = _mode(mode)
         self._wait_until = _wait_until(wait_until)
@@ -402,6 +418,13 @@ class AsyncSession:
             self._cookie_records = tuple(self._cookie_records) + tuple(saved)
         self._debug_dir = debug_dir or os.environ.get("LEANPAGE_DEBUG_DIR") or None
         self._dev_cache = DevCache(dev_cache, dev_cache_ttl) if dev_cache else None
+        if max_bytes is not None and (
+            isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0
+        ):
+            raise ValueError("max_bytes must be a whole number of bytes, 0 or more")
+        self._max_bytes = max_bytes
+        # Responses and the bytes they brought: in all, per mode and per proxy.
+        self._traffic: dict = {"requests": 0, "received": 0, "modes": Counter(), "proxies": {}}
         self._auto_zone = timezone == "auto"
         # mode="auto": (host, first path segment) -> whether its pages needed rendering.
         self._rendered_hosts: dict[tuple[str, str], bool] = {}
@@ -706,6 +729,11 @@ class AsyncSession:
         revived = False
         while True:
             attempt += 1
+            if self._max_bytes is not None and self._traffic["received"] >= self._max_bytes:
+                raise TrafficLimitExceeded(
+                    f"The session has received {self._traffic['received']} bytes, its "
+                    f"max_bytes is {self._max_bytes}: {plan.url} is not requested"
+                )
             proxy = self._pool._pick(tried) if self._pool else self._proxy
             if self._rate:
                 await self._rate.wait(host)
@@ -735,9 +763,16 @@ class AsyncSession:
                 tried.append(proxy)
                 await asyncio.sleep(policy.pause(attempt))
                 continue
+            self._count(proxy, response)
             if proxy and self._pool:
                 accepted = response.status_code not in _REFUSED
-                self._pool._report(proxy, accepted, response.elapsed, status=response.status_code)
+                self._pool._report(
+                    proxy,
+                    accepted,
+                    response.elapsed,
+                    status=response.status_code,
+                    received=response.transferred,
+                )
             if response.mode in ("fast", "full"):
                 # The client hints this page asked Chrome for, for later mode="http" requests.
                 # Raw and status loads end before the page is in place: Chrome keeps none.
@@ -828,6 +863,9 @@ class AsyncSession:
                 Response(address, code, said, "", 0.0, mode=plan.mode, body=b"", reason=phrase)
                 for address, code, phrase, said in tab.hops
             ]
+            response.transferred = tab.transferred
+            if plan.mode in EARLY:  # Ended at the response, before Chrome counted it.
+                response.transferred = max(tab.transferred, _estimated(plan.mode, headers, tab))
             if plan.method == "GET" and len(self._seen) <= _SEEN_LIMIT:
                 visited = (urldefrag(plan.url)[0], urldefrag(response.url)[0])
                 self._seen.update(hash(address) for address in visited)
@@ -981,6 +1019,40 @@ class AsyncSession:
             for task in workers:
                 task.cancel()
             await asyncio.gather(closer, return_exceptions=True)
+
+    def _count(self, proxy: Proxy | None, response: Response) -> None:
+        traffic = self._traffic
+        traffic["requests"] += 1
+        traffic["received"] += response.transferred
+        traffic["modes"][response.mode] += response.transferred
+        label = proxy.label if proxy else "direct"
+        used = traffic["proxies"].setdefault(label, {"requests": 0, "received": 0})
+        used["requests"] += 1
+        used["received"] += response.transferred
+
+    def stats(self) -> dict:
+        """What this session has spent: responses and the bytes they brought, in all, per
+        mode and per proxy ("direct" without one), and what is left of `max_bytes`.
+
+            {"requests": 12, "received": 1834221, "max_bytes": None, "left": None,
+             "modes": {"fast": 1790034, "http": 44187},
+             "proxies": {"user@10.0.0.1:8080": {"requests": 12, "received": 1834221}}}
+
+        Every attempt that got an answer counts, retries included. Bytes are those received
+        from the network, as `Response.transferred` counts them.
+        """
+        traffic = self._traffic
+        left = None
+        if self._max_bytes is not None:
+            left = max(0, self._max_bytes - traffic["received"])
+        return {
+            "requests": traffic["requests"],
+            "received": traffic["received"],
+            "max_bytes": self._max_bytes,
+            "left": left,
+            "modes": dict(traffic["modes"]),
+            "proxies": {label: dict(used) for label, used in traffic["proxies"].items()},
+        }
 
     async def _load_http(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Response:
         """mode="http": the request Chrome would send, without a tab; see httpmode.py."""
@@ -1411,6 +1483,10 @@ class Session:
 
     def get_cookies(self) -> list[dict]:
         return self._call(self._async.get_cookies())
+
+    def stats(self) -> dict:
+        """What this session has spent: see `AsyncSession.stats`."""
+        return self._async.stats()
 
     def save_state(self, path=None) -> None:
         """Write the cookies to `path` (default: the session's `state` file)."""

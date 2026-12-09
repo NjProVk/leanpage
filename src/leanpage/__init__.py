@@ -54,6 +54,7 @@ _EXPORTS = {
     "ProtocolError": ".errors",
     "ProxyError": ".errors",
     "RequestTimeout": ".errors",
+    "TrafficLimitExceeded": ".errors",
 }
 __all__ = ["__version__", *_EXPORTS]
 

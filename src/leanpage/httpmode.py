@@ -591,6 +591,7 @@ class HttpClients:
         relation = None
         history: list[Response] = []
         hinted = False
+        self._received = 0
         started = time.perf_counter()
         try:
             async with compat.timeout(plan.timeout):
@@ -697,6 +698,7 @@ class HttpClients:
             reason=str(answer.reason or ""),
         )
         response.history = history
+        response.transferred = self._received
         return response
 
     async def _request(self, client, method, url, headers, order, body, timeout):
@@ -712,6 +714,7 @@ class HttpClients:
             http_version=CurlHttpVersion.V1_1 if url.startswith("http:") else None,
             extra_fp={"header_order": order},  # curl drops Connection over HTTP/2 itself.
         )
+        self._received += answer.header_size + answer.download_size  # As they came.
         if url.startswith("https:"):
             if answer.http_version in (1, 2):  # curl's numbers for HTTP/1.0 and 1.1.
                 self._h1.add(_origin(url))
