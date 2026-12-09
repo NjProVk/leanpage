@@ -251,6 +251,25 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
             return _response(code, b"", [("Location", f"/chain/{left - 1}")])
         if path == "/redirect":
             return _response(302, b"", [("Location", "/")])
+        if path == "/robots.txt":
+            rules = b"User-agent: *\nDisallow: /site/private/\n"
+            return _response(200, rules, [("Content-Type", "text/plain")])
+        if path.startswith("/site/"):  # A small site to crawl: a loop, files, a fence.
+            pages = {
+                "/site/": ["/site/a", "/site/b#top", "/site/logo.png", "mailto:a@b.c",
+                           f"{other}/site/c"],
+                "/site/a": ["/site/a/deep", "/site/b"],
+                "/site/b": ["/site/private/secret", "/site/", "/site/quiet"],
+                "/site/a/deep": [],
+                "/site/private/secret": [],
+                "/site/quiet": ["/site/hidden"],
+                "/site/hidden": [],
+            }  # fmt: skip
+            if path in pages:
+                links = "".join(f'<a href="{href}">{href}</a>' for href in pages[path])
+                quiet = '<meta name="robots" content="nofollow">' if path == "/site/quiet" else ""
+                page = f"<html><head><title>{path}</title>{quiet}</head><body>{links}</body>"
+                return _response(200, page.encode(), [html])
         if path == "/guarded":  # A protection that turns away the proxy user "flagged".
             if headers.get("x-proxy-user") == "flagged":
                 page = b"<html><head><title>Just a moment...</title></head><body></body></html>"

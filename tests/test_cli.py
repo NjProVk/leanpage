@@ -133,6 +133,18 @@ def test_fetch_writes_a_json_line_per_address(tmp_path):
     assert "4/4 done, 1 failed" in done.stderr
 
 
+def test_crawl_writes_a_json_line_per_page(tmp_path):
+    with Served() as origin:
+        output = tmp_path / "site.jsonl"
+        args = ("--mode", "raw", "--robots", "--deny", "*/quiet", "-o", str(output))
+        done = cli("crawl", origin.url("/site/"), *args)
+    lines = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    pages = sorted(line["url"].split("/", 3)[3] for line in lines)
+    assert pages == ["site/", "site/a", "site/a/deep", "site/b"]
+    assert all(line["status"] == 200 and line["transferred"] > 0 for line in lines)
+    assert done.returncode == 0 and "4 pages, 0 failed" in done.stderr
+
+
 def test_api_lists_what_a_page_fetches():
     with Served() as origin:
         done = cli("api", origin.url("/spa"), "--wait-for", ".item")

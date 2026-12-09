@@ -66,24 +66,20 @@ def _parser() -> argparse.ArgumentParser:
 
     fetch = commands.add_parser("fetch", help="load many addresses, one JSON line per result")
     fetch.add_argument("source", help="a file with one address per line, or - for stdin")
-    fetch.add_argument("-o", "--output", type=Path, help="JSON Lines file (default: stdout)")
-    fetch.add_argument("-c", "--concurrency", type=int, default=None,
-                       help="loads at the same time (default: the browser's max_pages)")  # fmt: skip
-    fetch.add_argument("--mode", default="auto", choices=MODES,
-                       help="auto (default): raw unless a script must build the page")  # fmt: skip
-    fetch.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"))
-    fetch.add_argument("--proxy-file", type=Path, help="a file with one proxy per line to rotate")
-    fetch.add_argument("-H", "--header", action="append", default=[], metavar="NAME:VALUE")
-    fetch.add_argument("--timeout", type=float, default=30.0, help="seconds per attempt (30)")
-    fetch.add_argument("--retry", "--retries", dest="retry", type=int, default=0)
-    fetch.add_argument("--insecure", action="store_true")
-    fetch.add_argument("--wait-for", metavar="CSS")
-    fetch.add_argument("--stop-when", metavar="CSS")
-    fetch.add_argument("--capture", action="append", metavar="PATTERN",
-                       help="add the page's own responses matching this to each line")  # fmt: skip
-    fetch.add_argument("--text", action="store_true", help="add the page's HTML to each line")
-    fetch.add_argument("--extract", metavar="SPEC",
-                       help="an extraction spec, as JSON or a .json file: adds `data`")  # fmt: skip
+    _many_options(fetch)
+
+    crawl = commands.add_parser("crawl", help="follow a site's links, one JSON line per page")
+    crawl.add_argument("url", help="the address to start from")
+    crawl.add_argument("--max-pages", type=int, default=1000, help="stop after this many (1000)")
+    crawl.add_argument("--max-depth", type=int, default=None, help="links away from the start")
+    crawl.add_argument("--scope", default="host", choices=("host", "domain", "all"),
+                       help="host (default): the start's host; domain: its subdomains too")  # fmt: skip
+    crawl.add_argument("--allow", action="append", metavar="PATTERN",
+                       help="follow only addresses matching this (* wildcards); repeatable")  # fmt: skip
+    crawl.add_argument("--deny", action="append", metavar="PATTERN",
+                       help="never follow addresses matching this; repeatable")  # fmt: skip
+    crawl.add_argument("--robots", action="store_true", help="keep to the site's robots.txt")
+    _many_options(crawl)
 
     serve = commands.add_parser("serve", help="answer an HTTP API: POST /fetch, /batch, /metrics")
     serve.add_argument("--host", default="127.0.0.1", help="address to listen on (127.0.0.1)")
@@ -258,12 +254,38 @@ def _headers(items: list[str]) -> dict:
 
 
 def _fetch(args) -> int:
-    from .proxypool import ProxyPool
-    from .session import Session
-
     lines = sys.stdin if args.source == "-" else Path(args.source).open(encoding="utf-8")
     with lines:
         urls = [line.strip() for line in lines if line.strip() and not line.startswith("#")]
+    return _write_lines(
+        args,
+        lambda session, request: session.stream(urls, concurrency=args.concurrency, **request),
+        len(urls),
+    )
+
+
+def _crawl(args) -> int:
+    def pages(session, request):
+        return session.crawl(
+            args.url,
+            max_pages=args.max_pages,
+            max_depth=args.max_depth,
+            scope=args.scope,
+            allow=args.allow,
+            deny=args.deny,
+            robots=args.robots,
+            concurrency=args.concurrency,
+            **request,
+        )
+
+    return _write_lines(args, pages, None)
+
+
+def _write_lines(args, results, total: int | None) -> int:
+    """Run `results(session, request options)` and write one JSON line per outcome."""
+    from .proxypool import ProxyPool
+    from .session import Session
+
     options: dict = {
         "headers": _headers(args.header),
         "timeout": args.timeout,
@@ -288,7 +310,7 @@ def _fetch(args) -> int:
     failed = done = 0
     try:
         with Session(**options) as session:
-            for url, outcome in session.stream(urls, concurrency=args.concurrency, **request):
+            for url, outcome in results(session, request):
                 done += 1
                 line: dict = {"url": url}
                 if isinstance(outcome, Exception):
@@ -312,11 +334,14 @@ def _fetch(args) -> int:
                         line["text"] = outcome.text
                 out.write(json.dumps(line, ensure_ascii=False) + "\n")
                 out.flush()
-                if done % 25 == 0 or done == len(urls):
-                    print(f"leanpage: {done}/{len(urls)} done, {failed} failed", file=sys.stderr)
+                if done % 25 == 0 or done == total:
+                    of = f"/{total}" if total is not None else ""
+                    print(f"leanpage: {done}{of} done, {failed} failed", file=sys.stderr)
     finally:
         if out is not sys.stdout:
             out.close()
+    if total is None:
+        print(f"leanpage: {done} pages, {failed} failed", file=sys.stderr)
     return EXIT_OK if not failed else EXIT_BAD_ANSWER
 
 
@@ -582,6 +607,29 @@ def _install(args) -> int:
     return EXIT_OK
 
 
+def _many_options(command) -> None:
+    """The options `fetch` and `crawl` share."""
+    command.add_argument("-o", "--output", type=Path, help="JSON Lines file (default: stdout)")
+    command.add_argument("-c", "--concurrency", type=int, default=None,
+                         help="loads at the same time (default: the browser's max_pages)")  # fmt: skip
+    command.add_argument("--mode", default="auto", choices=MODES,
+                         help="auto (default): raw unless a script must build the page")  # fmt: skip
+    command.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"))
+    command.add_argument("--proxy-file", type=Path,
+                         help="a file with one proxy per line to rotate")  # fmt: skip
+    command.add_argument("-H", "--header", action="append", default=[], metavar="NAME:VALUE")
+    command.add_argument("--timeout", type=float, default=30.0, help="seconds per attempt (30)")
+    command.add_argument("--retry", "--retries", dest="retry", type=int, default=0)
+    command.add_argument("--insecure", action="store_true")
+    command.add_argument("--wait-for", metavar="CSS")
+    command.add_argument("--stop-when", metavar="CSS")
+    command.add_argument("--capture", action="append", metavar="PATTERN",
+                         help="add the page's own responses matching this to each line")  # fmt: skip
+    command.add_argument("--text", action="store_true", help="add the page's HTML to each line")
+    command.add_argument("--extract", metavar="SPEC",
+                         help="an extraction spec, as JSON or a .json file: adds `data`")  # fmt: skip
+
+
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -592,6 +640,7 @@ def main(argv: list[str] | None = None) -> int:
         "doctor": _doctor,
         "install": _install,
         "fetch": _fetch,
+        "crawl": _crawl,
         "api": _api,
         "serve": _serve,
         "sweep": _sweep,

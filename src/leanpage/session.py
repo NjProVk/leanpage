@@ -992,6 +992,57 @@ class AsyncSession:
         ):
             yield url, outcome
 
+    async def crawl(
+        self,
+        start: str,
+        *,
+        max_pages: int | None = 1000,
+        max_depth: int | None = None,
+        scope: str = "host",
+        allow=None,
+        deny=None,
+        robots: bool | str = False,
+        concurrency: int | None = None,
+        **options: "Unpack[RequestOptions]",
+    ):
+        """Follow a site's links from `start`; yield `(url, response)` as pages finish.
+
+            async for url, response in session.crawl("https://example.com/", max_pages=500):
+                if not isinstance(response, Exception):
+                    print(url, response.title)
+
+        Every address is loaded once, `concurrency` at a time (default: the browser's
+        `max_pages`), with the session's cookies, proxy and these request options. A failed
+        load yields its exception; links are taken from pages that loaded with a status
+        below 400. Leaving the loop early cancels the loads still running.
+
+        max_pages    stop after this many pages (1000); None: no limit
+        max_depth    how many links away from `start` to go; None: no limit
+        scope        "host": only `start`'s host (default); "domain": its subdomains too;
+                     "all": anywhere
+        allow, deny  which addresses to follow: glob patterns ("*/blog/*"), compiled
+                     regular expressions or functions of the address; files such as images,
+                     archives and PDFs are never followed
+        robots       False (default): robots.txt is not read; True: its rules for "*" are
+                     kept, Crawl-delay too, and links of a page marked nofollow are not
+                     followed; a name: its rules for that user agent
+        """
+        from .crawl import crawl
+
+        async for item in crawl(
+            self,
+            start,
+            max_pages=max_pages,
+            max_depth=max_depth,
+            scope=scope,
+            allow=allow,
+            deny=deny,
+            robots=robots,
+            concurrency=concurrency,
+            options=options,
+        ):
+            yield item
+
     async def map(
         self,
         urls,
@@ -1462,6 +1513,17 @@ class Session:
 
         Leaving the loop early cancels the loads still running.
         """
+        return self._pumped(lambda: self._async.stream(urls, **options))
+
+    def crawl(self, start: str, **options):
+        """Follow a site's links; yield `(url, response)`; see `AsyncSession.crawl`.
+
+        Leaving the loop early cancels the loads still running.
+        """
+        return self._pumped(lambda: self._async.crawl(start, **options))
+
+    def _pumped(self, items):
+        """The items of the async generator `items()` makes, yielded on this thread."""
         if self._closed:
             raise BrowserClosedError("Session is closed; create a new one")
         arrived: queue.Queue = queue.Queue()
@@ -1469,7 +1531,7 @@ class Session:
 
         async def pump() -> None:
             try:
-                async for item in self._async.stream(urls, **options):
+                async for item in items():
                     arrived.put(item)
             except BaseException as exc:  # Handed to the caller's thread to raise there.
                 arrived.put(_Raised(exc))
