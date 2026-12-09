@@ -178,7 +178,9 @@ def configure(**changes) -> None:
     """Process-wide engine settings. They apply to the next Chromium start.
 
     max_pages   tabs loading at the same time in one browser, across its sessions; more
-                requests queue. Default: the CPU count, between 2 and 8.
+                requests queue. Default: the CPU count, between 2 and 8; in a container
+                its CPU quota counts, and a memory limit allows one tab per 250 MB
+                above 300 MB.
                 Environment: LEANPAGE_MAX_PAGES.
     executable  path to Chrome/Chromium/Edge. Default: found automatically.
                 Environment: LEANPAGE_EXECUTABLE.
