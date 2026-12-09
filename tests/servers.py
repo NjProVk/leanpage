@@ -240,6 +240,10 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
         if path == "/headers":
             echo = {"method": method, "headers": headers, "body": body.decode("utf-8", "replace")}
             return _response(200, json.dumps(echo).encode(), [("Content-Type", "application/json")])
+        if path.startswith("/bytes/"):  # /bytes/<n>: n bytes of a repeating binary pattern.
+            size = int(path.split("/")[2])
+            body = (bytes(range(256)) * (size // 256 + 1))[:size]
+            return _response(200, body, [("Content-Type", "application/octet-stream")])
         if path.startswith("/status/"):
             code = int(path.rsplit("/", 1)[1])
             return _response(code, f"<html><body>status {code}</body></html>".encode(), [html])

@@ -7,6 +7,7 @@ from dataclasses import replace
 import pytest
 
 import leanpage
+import leanpage.cdp as cdp_module
 from helpers import Served, run, settle
 from leanpage import TRACKERS, AsyncSession, RequestTimeout, Session
 from leanpage.response import decode
@@ -401,3 +402,18 @@ def test_warm_starts_chromium_before_the_first_request():
         with Session(mode="raw") as session:
             session.warm()
             assert session.get(origin.url("/status/200")).mode == "raw"
+
+
+def test_a_body_larger_than_one_protocol_message_comes_whole(monkeypatch):
+    # Chromium hands a body over in one message unless it is read as a stream; a message
+    # over the connection's limit closed it, and every session's requests failed with it.
+    monkeypatch.setattr(cdp_module, "MAX_MESSAGE", 1024 * 1024)
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            big = await session.get(origin.url("/bytes/3000000"), mode="raw")
+            assert len(big.content) == 3_000_000
+            assert big.content[:512] == bytes(range(256)) * 2
+            assert (await session.get(origin.url("/"))).ok, "the browser is still there"
+
+    run(scenario)

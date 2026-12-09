@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
+from . import cdp as protocol
 from . import compat, human
 from .engine import create
 from .errors import (
@@ -24,7 +25,7 @@ from .persona import Persona
 from .persona import apply as apply_persona
 from .proxy import Proxy
 from .staticcache import KINDS as CACHED
-from .staticcache import keepable
+from .staticcache import LARGEST_KEPT, keepable
 from .waits import SETTLED
 
 LIFECYCLE = {
@@ -549,6 +550,9 @@ class Tab:
         seconds = keepable(status, headers)
         if seconds is None:
             return
+        length = headers.get("content-length", "")
+        if length.isdigit() and int(length) > LARGEST_KEPT:
+            return  # Not kept anyway; and not read, which would cost one huge message.
         reply = await self._send("Fetch.getResponseBody", {"requestId": event["requestId"]})
         if reply.get("base64Encoded"):
             body = base64.b64decode(reply.get("body", ""))
@@ -625,6 +629,25 @@ class Tab:
         matcher = _url_matcher(plan.block_urls)
         return bool(matcher and matcher.fullmatch(url))
 
+    async def _body_of(self, request_id: str) -> bytes:
+        """The body of a paused response, read in parts. In one message, as getResponseBody
+        hands it over, a large one would pass the connection's limit and close it."""
+        reply = await self._send("Fetch.takeResponseBodyAsStream", {"requestId": request_id})
+        handle, parts = reply["stream"], []
+        try:
+            while True:
+                chunk = await self._send(
+                    "IO.read", {"handle": handle, "size": protocol.MAX_MESSAGE // 4}
+                )
+                data = chunk.get("data", "")
+                encoded = chunk.get("base64Encoded")
+                parts.append(base64.b64decode(data) if encoded else data.encode("utf-8"))
+                if chunk.get("eof"):
+                    return b"".join(parts)
+        finally:
+            with contextlib.suppress(LeanpageError, TimeoutError):
+                await self._send("IO.close", {"handle": handle}, timeout=2)
+
     async def _stop_at(self, event: dict, status: int, headers: dict, *, read_body: bool) -> None:
         """End the navigation at this response, before anything is rendered.
 
@@ -635,10 +658,7 @@ class Tab:
         self.stopped = True
         self.body = b""
         if read_body:
-            reply = await self._send("Fetch.getResponseBody", request)
-            body = reply.get("body", "")
-            encoded = reply.get("base64Encoded")
-            self.body = base64.b64decode(body) if encoded else body.encode("utf-8")
+            self.body = await self._body_of(event["requestId"])
         self.status, self.response_headers = status, headers
         self.final_url = event["request"]["url"]
         self.answered = True

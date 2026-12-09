@@ -23,7 +23,7 @@ from dataclasses import dataclass
 
 KINDS = frozenset({"Script", "Stylesheet", "Font", "Image"})
 _LONG = 30 * 86400  # A max-age this long is a promise that the file does not change.
-_LARGEST = 20_000_000  # Larger files are not kept.
+LARGEST_KEPT = 20_000_000  # Larger files are not kept.
 _DROPPED = frozenset(
     {"content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive"}
 )
@@ -88,7 +88,7 @@ class StaticCache:
             return entry
 
     def put(self, key: tuple, headers: dict[str, str], body: bytes, seconds: float) -> None:
-        if len(body) > _LARGEST or len(body) > self.max_bytes:
+        if len(body) > LARGEST_KEPT or len(body) > self.max_bytes:
             return
         kept = [
             {"name": name, "value": value}

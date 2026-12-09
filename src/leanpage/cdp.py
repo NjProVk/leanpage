@@ -17,6 +17,11 @@ from .errors import BrowserClosedError, ProtocolError
 log = logging.getLogger(__name__)
 
 
+# The largest message the connection takes. A larger one closes it, and with it every
+# session's requests: bodies are read in parts (`read_stream`) to stay well below it.
+MAX_MESSAGE = 256 * 1024 * 1024
+
+
 class CDP:
     """One multiplexed WebSocket, bounded command deadlines, flattened target sessions."""
 
@@ -37,7 +42,7 @@ class CDP:
             websocket = await connect(
                 url,
                 proxy=None,
-                max_size=64 * 1024 * 1024,
+                max_size=MAX_MESSAGE,
                 open_timeout=timeout,
                 close_timeout=2,
                 compression=None,
