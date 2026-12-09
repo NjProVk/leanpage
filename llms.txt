@@ -1,0 +1,43 @@
+# leanpage
+
+> Python library that loads web pages through a real Chromium with the API of an HTTP client: `Session().get(url)` returns a response with the rendered HTML, status, headers, and helpers for links, metadata, tables and Markdown. Built for servers: one Chromium per process shared by all sessions, a proxy per session, nothing left behind. Requires Python 3.10+ and a Chrome, Chromium or Edge (`leanpage install` downloads one).
+
+Key facts for writing code with it:
+
+- `pip install leanpage`; extras: `leanpage[parse]` (CSS selectors on responses), `leanpage[http]` (mode="http"), `leanpage[full]` (interactive browser API), `leanpage[scrapy]`, `leanpage[langchain]`, `leanpage[llamaindex]`, `leanpage[otel]`.
+- `Session` (blocking) and `AsyncSession` (asyncio) take the same options and return the same `Response`. Use them as context managers.
+- Modes: `fast` (default: scripts run, read at DOMContentLoaded, no images/fonts/styles), `full` (read at load), `raw` (the bytes the server sent, via Chrome's network stack), `status` (status and headers only), `auto` (raw unless a script must build the page), `http` (Chrome's request without Chrome, needs curl_cffi).
+- Per request: `wait_for` (CSS selector), `evaluate` (JavaScript; result in `response.result`), `screenshot`, `pdf`, `capture` (the page's own API responses), `extract` (a spec of fields), `humanize`.
+- Many pages: `session.stream(urls)`, `session.map(urls)`, `session.crawl(start)`. `max_pages` (default: CPUs, 2 to 8, fewer in a container with limits) bounds tabs across sessions.
+- Interactive pages: `session.open(url)` returns a page with `click`, `fill`, `type`, `press`, `wait_for`, `text`, `frame`.
+- Errors: `RequestTimeout`, `NavigationError`, `ProxyError`, `HTTPError` (from `raise_for_status()`), `JavaScriptError`, all subclasses of `LeanpageError`.
+- Command line: `leanpage get URL`, `leanpage fetch FILE`, `leanpage crawl URL`, `leanpage api URL`, `leanpage serve`, `leanpage doctor`, `leanpage install`.
+
+## Docs
+
+- [README](https://raw.githubusercontent.com/NjProVk/leanpage/main/README.md): overview, install, usage, limits
+- [Sessions](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/sessions.md): session and request options, modes, waiting, cookies, privacy, errors, threads
+- [Pages](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/pages.md): pages you click, type into and keep open; frames; humanized input
+- [Parsing](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/parsing.md): links, metadata, JSON-LD, tables, Markdown, extraction specs
+- [Capture](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/capture.md): JavaScript results, screenshots, PDFs
+- [HTTP mode](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/http-mode.md): Chrome's requests without a tab
+- [Proxies](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/proxies.md): proxy formats, pools, rotation, SOCKS
+- [Command line](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/cli.md): every command and option, exit codes
+- [HTTP API](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/serve.md): `leanpage serve`, its endpoints, Firecrawl-compatible endpoints
+- [Integrations](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/integrations.md): Scrapy download handler, LangChain and LlamaIndex loaders, OpenTelemetry
+- [Recipes](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/recipes.md): Celery, arq, RQ, FastAPI
+- [Migrating](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/migrating.md): from Playwright, Scrapling and Crawl4AI
+
+## Operations
+
+- [On a server](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/server.md): install on Linux, sandbox, memory, Docker, Kubernetes, systemd, monitoring
+- [Scaling](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/scaling.md): several browsers, recycling, memory limits
+- [Reliability](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/reliability.md): retries, crashes, rate limits
+- [Cleanup](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/cleanup.md): how processes and profiles are removed, even after a kill
+
+## Optional
+
+- [Interactive browser API](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/browser-api.md): `Browser`, `AsyncBrowser`, privacy profiles, Turnstile
+- [Speed](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/speed.md): measurements and what makes it fast
+- [Comparison](https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/comparison.md): leanpage against Playwright, Selenium and Crawlee
+- [Changelog](https://raw.githubusercontent.com/NjProVk/leanpage/main/CHANGELOG.md)

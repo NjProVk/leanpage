@@ -279,6 +279,16 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
         if path == "/robots.txt":
             rules = b"User-agent: *\nDisallow: /site/private/\n"
             return _response(200, rules, [("Content-Type", "text/plain")])
+        if path in ("/sitemap.xml", "/sitemap-pages.xml"):  # An index, then a list.
+            base = f"{self.scheme}://127.0.0.1:{self.port}"
+            kind, item, entries = (
+                ("sitemapindex", "sitemap", ["/sitemap-pages.xml"])
+                if path == "/sitemap.xml"
+                else ("urlset", "url", ["/site/hidden", "/site/a?from=sitemap"])
+            )
+            listed = "".join(f"<{item}><loc>{base}{entry}</loc></{item}>" for entry in entries)
+            xml = f'<?xml version="1.0"?><{kind} xmlns="x">{listed}</{kind}>'
+            return _response(200, xml.encode(), [("Content-Type", "application/xml")])
         if path.startswith("/site/"):  # A small site to crawl: a loop, files, a fence.
             pages = {
                 "/site/": ["/site/a", "/site/b#top", "/site/logo.png", "mailto:a@b.c",

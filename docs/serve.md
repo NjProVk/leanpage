@@ -56,7 +56,7 @@ process list. Request bodies can use every request option, `extract` and `captur
 | `session_idle` | `600` | Seconds after which a named session that nobody used is closed. |
 | `max_sessions` | `100` | Named sessions open at the same time. |
 | `warm` | `False` | Start Chromium before accepting requests instead of with the first one. |
-| `max_pages` | `None` | Tabs loading at the same time, as `leanpage.configure(max_pages=...)`. `None` keeps the configured value: `LEANPAGE_MAX_PAGES`, or the CPU count between 2 and 8. |
+| `max_pages` | `None` | Tabs loading at the same time, as `leanpage.configure(max_pages=...)`. `None` keeps the configured value: `LEANPAGE_MAX_PAGES`, or the CPU count between 2 and 8, fewer in a container with a CPU quota or a memory limit. |
 | `ready` | `None` | Called as `ready(host, port)` once requests are accepted. An asyncio or `concurrent.futures` Future gets `(host, port)` as its result instead; an Event is set. |
 | any other | | Session options for every session: `mode`, `timeout`, `retry`, `headers`, `privacy`, `locale`, `rate_limit`, ... See [sessions.md](sessions.md). Invalid ones raise before the port is opened. A `rate_limit` is one budget for the whole server, not one per session. |
 
@@ -72,6 +72,7 @@ the server stops, also between requests.
 | `DELETE /sessions/<name>` | Closes a named session now. |
 | `GET /health` | `{"ok": true, "version": "..."}` |
 | `GET /metrics` | Prometheus text format. See [Metrics](#metrics). |
+| `POST /v2/scrape`, `POST /v2/crawl`, `GET /v2/crawl/<id>`, `POST /v2/map` | Firecrawl's API. See [Firecrawl-compatible endpoints](#firecrawl-compatible-endpoints). |
 
 `GET` endpoints also answer `HEAD`. Connections are kept alive between requests.
 
@@ -213,6 +214,71 @@ in that session end with an error.
 ### GET /health
 
 `{"ok": true, "version": ...}` with the leanpage version. It does not start or check Chromium.
+
+## Firecrawl-compatible endpoints
+
+The server also answers Firecrawl's v2 scrape, crawl and map calls, with Firecrawl's request
+and response bodies. Tools and SDKs written for Firecrawl work with leanpage by pointing their
+API URL at the server; the API key is the server's token, or anything when it has none.
+
+```python
+from firecrawl import Firecrawl
+
+app = Firecrawl(api_key="change-me", api_url="http://127.0.0.1:8000")
+page = app.scrape("https://example.com", formats=["markdown", "links"])
+job = app.crawl("https://example.com/docs/", limit=50)
+links = app.map("https://example.com").links
+```
+
+| Method and path | Answer |
+| --- | --- |
+| `POST /v2/scrape` | `{"success": true, "data": {"markdown": ..., "metadata": {...}}}` |
+| `POST /v2/crawl` | `{"success": true, "id": ..., "url": ...}`: the crawl runs in the background. |
+| `GET /v2/crawl/<id>` | `{"success": true, "status": "scraping", "completed": 3, "total": 4, "data": [...], ...}`; `status` becomes `completed`, `failed` or `cancelled`. |
+| `GET /v2/crawl/<id>/errors` | `{"errors": [{"id", "timestamp", "url", "error"}], "robotsBlocked": []}` |
+| `DELETE /v2/crawl/<id>` | Stops the crawl: `{"success": true, "status": "cancelled"}` |
+| `POST /v2/map` | `{"success": true, "links": [{"url": ...}, ...]}` |
+
+**Scrape** (and a crawl's `scrapeOptions`):
+
+| Field | |
+| --- | --- |
+| `url` | Required. |
+| `formats` | `markdown` (the default), `html`, `rawHtml`, `links`, `screenshot` (also `{"type": "screenshot", "fullPage": true}` and `screenshot@fullPage`). `html` and `rawHtml` are both the document as the browser has it, not cleaned; a screenshot is a `data:image/png;base64,...` address. Other formats, such as `json`, `summary` or `changeTracking`, need Firecrawl's own services and are refused with 400. |
+| `onlyMainContent` | Default `true`: Markdown of the main content only, as `response.markdown(main=True)`. |
+| `waitFor` | Milliseconds to wait once the page is ready, before it is read. |
+| `timeout` | Milliseconds for the page load. |
+| `headers`, `skipTlsVerification` | As in Firecrawl. |
+| `actions` | Refused with 400. |
+| `leanpage` | leanpage's own request options, such as `{"mode": "raw"}` or `{"wait_for": ".price"}`. |
+
+Other fields (`location`, `proxy`, `maxAge`, `blockAds`, `includeTags`, ...) are accepted and
+ignored. `metadata` holds `title`, `description`, `language`, `robots`, Open Graph properties
+(`ogTitle`, `ogImage`, ...), Twitter properties (`twitter:card`), `sourceURL`, `url` (after
+redirects), `statusCode` and `contentType`. A page that answered 404 is a document with
+`statusCode` 404, as in Firecrawl. Pages load in the server's mode (`--mode`) with its proxy
+and session options, in a new session per call.
+
+**Crawl:** `url`, `limit` (default 1000, at most 10000), `maxDiscoveryDepth`, `includePaths`
+and `excludePaths` (regular expressions on the path, or on the whole address with
+`regexOnFullURL`), `crawlEntireDomain` (default `false`: only addresses under the start
+address are followed, as Firecrawl does), `allowSubdomains`, `allowExternalLinks`,
+`ignoreRobotsTxt` (robots.txt is kept by default, as Firecrawl does), `maxConcurrency` and
+`scrapeOptions`. `prompt` and `webhook` are refused; `sitemap`, `delay` and
+`ignoreQueryParameters` are ignored. At most 10 crawls run at once. The pages are kept in
+memory until an hour after the crawl ended; `next` is always `null`, as every page comes in
+one answer.
+
+**Map:** loads the address in raw mode and lists the links of that page and of the site's
+`sitemap.xml` (and the sitemaps it lists), on the same host and, with `includeSubdomains`
+(the default), its subdomains. `search` puts the addresses that contain it first; `limit`
+(default 5000), `sitemap` (`include`, `skip`, `only`), `ignoreQueryParameters` (default
+`true`) and `timeout` work as in Firecrawl. Titles are known only for the address itself.
+
+Errors of these endpoints have Firecrawl's shape, `{"success": false, "error": "...", "code":
+"..."}`: 400 for what leanpage does not support or a wrong field, 404 for an unknown crawl, 408
+when the page did not arrive in time, 429 when 10 crawls are running, 502 when it could not be
+loaded. A token, a malformed body and an unknown path are answered as for the other endpoints.
 
 ## Sessions
 

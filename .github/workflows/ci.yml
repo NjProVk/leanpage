@@ -8,34 +8,81 @@ on:
       - "**.md"
       - "docs/**"
       - "LICENSE"
+      - "llms.txt"
+      - "mkdocs.yml"
+      - "deploy/**"
       - ".github/workflows/compare.yml"
+      - ".github/workflows/detection.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/browsers.yml"
+      - ".github/workflows/image.yml"
+      - ".github/workflows/release.yml"
   pull_request:
     paths-ignore:
       - "**.md"
       - "docs/**"
       - "LICENSE"
+      - "llms.txt"
+      - "mkdocs.yml"
+      - "deploy/**"
       - ".github/workflows/compare.yml"
+      - ".github/workflows/detection.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/workflows/browsers.yml"
+      - ".github/workflows/image.yml"
+      - ".github/workflows/release.yml"
 
 jobs:
   test:
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # New platforms report without failing the run until they have passed a few times.
+    continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
+      # Every supported Python once at least; Linux x64 with the oldest, newest and most used.
+      # Windows 3.13 is what development runs on, so CI takes the two before it there.
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.10", "3.11", "3.13"]
+        include:
+          - { os: ubuntu-latest, python: "3.10" }
+          # Also the integrations, whose tests are skipped where their tools are missing.
+          - { os: ubuntu-latest, python: "3.13", integrations: true }
+          - { os: ubuntu-latest, python: "3.14" }
+          - { os: windows-latest, python: "3.11" }
+          - { os: windows-latest, python: "3.12" }
+          - { os: macos-latest, python: "3.13", experimental: true }
+          # Runs on Chrome for Testing for Linux ARM64, which `leanpage install` puts in place.
+          - { os: ubuntu-24.04-arm, python: "3.13", experimental: true, install: true }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - name: Install
         run: python -m pip install -e ".[dev]"
+      - name: Install the integrations' tools
+        if: matrix.integrations
+        run: python -m pip install -e ".[dev,scrapy,langchain,llamaindex,otel]" opentelemetry-sdk firecrawl-py
       - name: Lint
         run: |
           ruff check .
           ruff format --check .
+      - name: Install Chrome for Testing
+        if: matrix.install
+        run: |
+          leanpage install
+          # The libraries it needs: as root, for the browser just installed; else by name.
+          browsers="$HOME/.cache/leanpage/browsers"
+          if ! sudo env "LEANPAGE_BROWSERS_PATH=$browsers" "$(command -v leanpage)" install --with-deps; then
+            sudo apt-get install -y --no-install-recommends libnss3 libgbm1 libasound2t64 \
+              libatk-bridge2.0-0t64 libcups2t64 libxkbcommon0 libxcomposite1 libxdamage1 libxrandr2
+          fi
+          # Ubuntu 24.04 keeps programs without an AppArmor profile out of user namespaces,
+          # which Chrome's sandbox needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       # GitHub's runners ship Chrome. `doctor` fails the job early, with the reason,
       # if it cannot be started.
       - name: Check the browser
@@ -45,6 +92,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - name: Build

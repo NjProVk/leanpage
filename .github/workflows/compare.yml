@@ -1,7 +1,8 @@
 name: Compare
 
-# leanpage against Playwright, Selenium and Crawlee on a clean runner: Actions, "Compare",
-# "Run workflow". The table appears in the run's summary.
+# leanpage against Playwright, Selenium, Crawlee, Scrapling and Crawl4AI on a clean runner:
+# Actions, "Compare", "Run workflow"; and for every published release. The table appears in
+# the run's summary and as the artifact "compare".
 on:
   workflow_dispatch:
     inputs:
@@ -11,20 +12,47 @@ on:
       concurrency:
         description: loads at once
         default: "8"
+  release:
+    types: [published]
+  # The Release workflow calls this one: a release it creates with GITHUB_TOKEN starts no
+  # other workflow by itself.
+  workflow_call:
+    inputs:
+      pages:
+        type: string
+        default: "40"
+      concurrency:
+        type: string
+        default: "8"
+
+permissions:
+  contents: read
 
 jobs:
   compare:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+      # All in one resolver run, so that every tool gets versions that work together. Should
+      # Scrapling and Crawl4AI not fit, the others are installed without them, and the
+      # table lists those two as not installed.
       - name: Install leanpage and the others
-        run: python -m pip install -e ".[http]" psutil playwright selenium "crawlee[playwright,beautifulsoup]"
+        run: |
+          base=(-e ".[http]" psutil playwright selenium "crawlee[playwright,beautifulsoup]")
+          if ! python -m pip install "${base[@]}" "scrapling[fetchers]" crawl4ai; then
+            python -m pip install "${base[@]}"
+          fi
       - name: Compare
         run: >
-          python benchmarks/compare.py --pages ${{ inputs.pages }}
-          --concurrency ${{ inputs.concurrency }} --output results.md
+          python benchmarks/compare.py --pages "${{ inputs.pages || '40' }}"
+          --concurrency "${{ inputs.concurrency || '8' }}" --output results.md
       - name: Summary
         run: cat results.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: compare
+          path: results.md

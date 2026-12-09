@@ -3,6 +3,10 @@
 Chrome for Testing is the regular Chrome, packaged by Google for automation: one archive
 per version and platform, without auto-updates. leanpage keeps them in its own folder and
 prefers the newest one there to a browser installed on the system.
+
+`shell=True` installs chrome-headless-shell instead: Chrome's old headless mode as a program
+of its own, smaller and lighter, but headless only, and sites can tell it from
+Chrome by its fingerprint.
 """
 
 import datetime
@@ -25,10 +29,12 @@ log = logging.getLogger(__name__)
 
 _INDEX = "https://googlechromelabs.github.io/chrome-for-testing/"
 CHANNELS = ("stable", "beta", "dev", "canary")
+CHROME, SHELL = "chrome", "chrome-headless-shell"  # The kinds of download leanpage uses.
 
-# Where the executable is inside each platform's archive.
+# Where Chrome's executable is inside each platform's archive.
 _EXECUTABLES = {
     "linux64": "chrome-linux64/chrome",
+    "linux-arm64": "chrome-linux-arm64/chrome",
     "win64": "chrome-win64/chrome.exe",
     "win32": "chrome-win32/chrome.exe",
     "mac-x64": (
@@ -44,12 +50,21 @@ def platform_key() -> str | None:
     """Chrome for Testing's name for this machine, or None where it has no build."""
     machine = platform.machine().lower()
     if sys.platform.startswith("linux"):
-        return "linux64" if machine in {"x86_64", "amd64"} else None  # No Linux ARM builds.
+        if machine in {"x86_64", "amd64"}:
+            return "linux64"
+        return "linux-arm64" if machine in {"aarch64", "arm64"} else None  # Since Chrome 153.
     if sys.platform == "win32":
         return "win32" if machine in {"x86", "i386", "i686"} else "win64"
     if sys.platform == "darwin":
         return "mac-arm64" if machine == "arm64" else "mac-x64"
     return None
+
+
+def executable_path(kind: str, key: str) -> str:
+    """Where the executable is inside an archive of this kind for this platform."""
+    if kind == SHELL:
+        return f"{SHELL}-{key}/{SHELL}" + (".exe" if key.startswith("win") else "")
+    return _EXECUTABLES[key]
 
 
 def browsers_dir() -> Path:
@@ -71,18 +86,23 @@ def _version(text: str) -> tuple[int, ...]:
 
 
 def installed() -> list[tuple[str, Path]]:
-    """(version, executable) of every Chrome installed here for this machine, newest first."""
+    """(version, executable) of every Chrome installed here for this machine, newest first.
+
+    Headless shells count too; at the same version Chrome comes first.
+    """
     key = platform_key()
     root = browsers_dir()
     if key is None or not root.is_dir():
         return []
     found = []
     for folder in root.iterdir():
-        match = re.fullmatch(rf"chrome-([\d.]+)-{re.escape(key)}", folder.name)
-        executable = folder / _EXECUTABLES[key]
-        if match and executable.is_file():
-            found.append((match.group(1), executable))
-    return sorted(found, key=lambda item: _version(item[0]), reverse=True)
+        for kind in (CHROME, SHELL):
+            match = re.fullmatch(rf"{kind}-([\d.]+)-{re.escape(key)}", folder.name)
+            executable = folder / executable_path(kind, key)
+            if match and executable.is_file():
+                found.append((match.group(1), kind == CHROME, executable))
+    found.sort(key=lambda item: (_version(item[0]), item[1]), reverse=True)
+    return [(version, executable) for version, _, executable in found]
 
 
 def _fetch_json(url: str) -> dict:
@@ -90,8 +110,8 @@ def _fetch_json(url: str) -> dict:
         return json.load(answer)
 
 
-def resolve(version: str = "stable") -> tuple[str, str]:
-    """(version, download URL) of Chrome for this machine.
+def resolve(version: str = "stable", *, shell: bool = False) -> tuple[str, str]:
+    """(version, download URL) of Chrome for this machine; with `shell`, of its headless shell.
 
     `version` is a channel ("stable", "beta", "dev", "canary"), a major version ("129")
     or an exact one ("129.0.6668.58").
@@ -118,10 +138,11 @@ def resolve(version: str = "stable") -> tuple[str, str]:
             raise LeanpageError(f"Chrome for Testing has no version {wanted}")
     else:
         raise ValueError('version must be a channel ("stable"), a major ("129") or exact')
-    downloads = entry.get("downloads", {}).get("chrome", [])
+    kind = SHELL if shell else CHROME
+    downloads = entry.get("downloads", {}).get(kind, [])
     url = next((item["url"] for item in downloads if item["platform"] == key), None)
     if url is None:
-        raise LeanpageError(f"Chrome {entry['version']} has no build for {key}")
+        raise LeanpageError(f"Chrome for Testing has no {kind} {entry['version']} for {key}")
     return entry["version"], url
 
 
@@ -151,23 +172,45 @@ def _unpack(archive: Path, target: Path) -> None:
                 path.chmod(mode)  # zipfile drops the executable bits.
 
 
-def install(version: str = "stable", *, force: bool = False, say=print) -> Path:
-    """Download Chrome for this machine unless it is here already; returns the executable."""
-    exact, url = resolve(version)
+def _settle(staging: Path, inner: str) -> None:
+    """Give the archive's one top folder the name leanpage expects (`inner`'s first part).
+
+    Older Linux ARM archives, for one, unpack into the folder the x64 ones use.
+    """
+    expected = staging / inner.split("/", 1)[0]
+    folders = [path for path in staging.iterdir() if path.is_dir()]
+    if not expected.exists() and len(folders) == 1:
+        folders[0].rename(expected)
+
+
+def install(
+    version: str = "stable", *, force: bool = False, shell: bool = False, say=print
+) -> Path:
+    """Download Chrome for this machine unless it is here already; returns the executable.
+
+    `shell=True` downloads chrome-headless-shell instead (see the module's description).
+    """
+    exact, url = resolve(version, shell=shell)
     key = platform_key()
+    kind = SHELL if shell else CHROME
+    name = "Chrome headless shell" if shell else "Chrome"
     root = browsers_dir()
-    folder = root / f"chrome-{exact}-{key}"
-    executable = folder / _EXECUTABLES[key]
+    folder = root / f"{kind}-{exact}-{key}"
+    inner = executable_path(kind, key)
+    executable = folder / inner
     if executable.is_file() and not force:
-        say(f"Chrome {exact} is already installed: {executable}")
+        say(f"{name} {exact} is already installed: {executable}")
         return executable
     root.mkdir(parents=True, exist_ok=True)
-    say(f"Downloading Chrome {exact} for {key} from {url}")
+    say(f"Downloading {name} {exact} for {key} from {url}")
     with tempfile.TemporaryDirectory(prefix=".leanpage-install-", dir=root) as scratch:
         archive = Path(scratch) / "chrome.zip"
         _download(url, archive, say)
         staging = Path(scratch) / "unpacked"
         _unpack(archive, staging)
+        _settle(staging, inner)
+        if not (staging / inner).is_file():
+            raise LeanpageError(f"The archive from {url} has no {inner}")
         if folder.exists():
             shutil.rmtree(folder)
         staging.rename(folder)  # Whole or not at all: a half-unpacked folder never counts.

@@ -56,7 +56,7 @@ When something is wrong, `problems` says what, with Chromium's own last words at
 
 | Variable | Meaning |
 | --- | --- |
-| `LEANPAGE_MAX_PAGES` | Tabs at once, loading or waiting. Default: the CPU count, between 2 and 8. |
+| `LEANPAGE_MAX_PAGES` | Tabs at once, loading or waiting. Default: the CPU count, between 2 and 8; in a container, its CPU quota and memory limit count (see [Memory](#memory)). |
 | `LEANPAGE_TAB_TTL` | Seconds an emptied tab waits for its session's next request. Default 3. `0` gives every request a new tab. |
 | `LEANPAGE_TEMP_DIR` | Where the temporary profile is created. A directory of its own makes leftovers obvious. |
 | `LEANPAGE_EXECUTABLE` | Path to the browser, if it is not found automatically. |
@@ -94,6 +94,12 @@ So the working set is roughly `300 MB + max_pages x page size`. With `max_pages=
 pages, 1.5 to 2 GB is a comfortable budget. Lower `max_pages` before anything else when memory
 is tight; it trades throughput for memory one to one. Waiting tabs count toward `max_pages`
 and are closed after `tab_ttl` seconds, so they never raise that ceiling.
+
+The default `max_pages` follows from this. Inside a container `os.cpu_count()` is the host's
+count, so leanpage reads the container's cgroup (v2 or v1): its CPU quota counts as the CPU
+count, and a memory limit caps the tabs at `(limit - 300 MB) / 250 MB`, at least one. A pod
+limited to one CPU and 1 GiB gets two tabs, one with 512 MiB. `LEANPAGE_MAX_PAGES` or
+`configure(max_pages=...)` still decide when set.
 
 Each session also keeps an in-memory HTTP cache, as an incognito window does. Chromium bounds
 its size, and closing the session drops it.
@@ -133,7 +139,16 @@ ENTRYPOINT ["python", "worker.py"]
   the next request. If it kills Python, the container ends.
 
 The CI workflow builds this image and loads a page in it. It has no production deployment
-behind it; treat it as a starting point.
+behind it; treat it as a starting point. The image builds for `linux/amd64` and `linux/arm64`;
+each release publishes both as `ghcr.io/njprovk/leanpage:<version>`.
+
+## Kubernetes
+
+[deploy/kubernetes.yaml](../deploy/kubernetes.yaml) runs `leanpage serve` from that image: a
+Deployment with the token from a Secret, probes on `/health`, a non-root user, and a Service.
+With limits of one CPU and 1 GiB, leanpage sizes itself to two tabs (see [Memory](#memory)).
+A pod that is killed for its memory is restarted by Kubernetes; inside it, a renderer that the
+kernel kills only fails its own page load.
 
 ## systemd
 

@@ -1,6 +1,10 @@
-# leanpage with Debian's Chromium. Build:  docker build -t leanpage .
+# leanpage with Debian's Chromium, for linux/amd64 and linux/arm64.
+# Build:   docker build -t leanpage .
+# Both:    docker buildx build --platform linux/amd64,linux/arm64 -t leanpage .
 # Check:   docker run --rm leanpage doctor
 # Use:     docker run --rm leanpage get https://example.com
+# Release images: ghcr.io/njprovk/leanpage:<version> (the Image workflow, on version tags).
+# Nothing here depends on the architecture: Debian builds Python and Chromium for both.
 FROM python:3.12-slim-bookworm
 
 # Chromium brings its own libraries; the fonts are what pages expect to find.

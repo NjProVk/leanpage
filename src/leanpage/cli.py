@@ -118,6 +118,10 @@ def _parser() -> argparse.ArgumentParser:
     install.add_argument("--with-deps", action="store_true",
                          help="Linux: also install the system libraries Chrome needs (root)")  # fmt: skip
     install.add_argument("--list", action="store_true", help="only list what is installed")
+    install.add_argument("--shell", action="store_true",
+                         help="install chrome-headless-shell instead: smaller and lighter, "
+                              "headless only, and its fingerprint differs from "
+                              "Chrome's, so sites can tell it apart")  # fmt: skip
 
     doctor = commands.add_parser("doctor", help="check that this machine can render pages")
     doctor.add_argument("--no-launch", action="store_true", help="do not start Chromium")
@@ -601,7 +605,7 @@ def _install(args) -> int:
         if not installed():
             print(f"Nothing installed in {browsers_dir()}")
         return EXIT_OK
-    executable = install(args.version, force=args.force)
+    executable = install(args.version, force=args.force, shell=args.shell)
     missing = missing_libraries(executable)
     if missing and args.with_deps:
         install_system_packages(executable)  # As root it installs; otherwise it says how.

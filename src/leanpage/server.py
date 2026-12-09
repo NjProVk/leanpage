@@ -10,6 +10,8 @@ POST   /batch             many page loads, answered as JSON Lines in the order t
 DELETE /sessions/<name>   close a named session now
 GET    /health            {"ok": true, "version": ...}
 GET    /metrics           Prometheus text format, see `leanpage.metrics`
+POST   /v2/scrape, /v2/crawl, /v2/map; GET, DELETE /v2/crawl/<id>
+                          Firecrawl's API, for its SDKs and tools: see `leanpage.firecrawl`
 
 Standard library only: asyncio streams and json. It listens on 127.0.0.1 unless told
 otherwise; with a token every request needs `Authorization: Bearer <token>`.
@@ -231,6 +233,8 @@ def _endpoint(path: str) -> str:
     """The metrics label of a path: a few fixed names, whatever clients send."""
     if path in {"/fetch", "/batch", "/health", "/metrics"}:
         return path[1:]
+    if path in {"/v2/scrape", "/v2/map", "/v2/crawl"} or path.startswith("/v2/crawl/"):
+        return path.split("/")[2]  # Firecrawl's: scrape, map, crawl.
     return "sessions" if path.startswith("/sessions/") else "other"
 
 
@@ -414,7 +418,11 @@ class _Server:
             "/batch": (("POST",), self._batch),
             "/health": (("GET", "HEAD"), self._health),
             "/metrics": (("GET", "HEAD"), self._metrics),
+            "/v2/scrape": (("POST",), self._firecrawl),
+            "/v2/map": (("POST",), self._firecrawl),
+            "/v2/crawl": (("POST",), self._firecrawl),
         }
+        self._crawls = None  # Firecrawl's crawl jobs, made with the first one.
         self.connections = 0
         self.in_flight = 0
         self._closing = False
@@ -466,6 +474,8 @@ class _Server:
             self._later(entry.session.close())
         while self._pending:
             await asyncio.gather(*tuple(self._pending), return_exceptions=True)
+        if self._crawls is not None:
+            await self._crawls.close()
         await self._keeper.close()
         with contextlib.suppress(Exception):
             async with compat.timeout(2):
@@ -602,7 +612,7 @@ class _Server:
             handler = self._route(request)
             self.in_flight += 1
             try:
-                if endpoint in {"fetch", "batch"}:
+                if endpoint in {"fetch", "batch", "scrape", "map"}:
                     status = await self._watched(handler, request, reader, writer)
                 else:
                     status = await handler(request, writer)
@@ -666,8 +676,12 @@ class _Server:
             allowed, handler = ("DELETE",), self._drop
         elif request.path in self._routes:
             allowed, handler = self._routes[request.path]
+        elif request.path.startswith("/v2/crawl/"):
+            allowed, handler = ("GET", "DELETE"), self._firecrawl
         else:
-            raise _Refusal(404, "No such endpoint; there are /fetch, /batch, /health, /metrics")
+            raise _Refusal(
+                404, "No such endpoint; there are /fetch, /batch, /health, /metrics and /v2/..."
+            )
         if request.method not in allowed:
             raise _Refusal(
                 405, f"Use {' or '.join(allowed)} here", headers=[("Allow", ", ".join(allowed))]
@@ -784,6 +798,44 @@ class _Server:
                 proxy=proxy,
             )
             return 200
+
+    async def _firecrawl(self, request: _Request, writer) -> int:
+        """Firecrawl's calls; its error shape for what goes wrong here. See leanpage.firecrawl."""
+        from . import firecrawl
+
+        if self._crawls is None:
+            self._crawls = firecrawl.Crawls(self._hide)
+        try:
+            if request.path == "/v2/scrape":
+                async with self._session(None, None) as session:
+                    answer = await firecrawl.scrape(session, _object(request.body))
+            elif request.path == "/v2/map":
+                async with self._session(None, None) as session:
+                    answer = await firecrawl.map_site(session, _object(request.body))
+            elif request.path == "/v2/crawl":
+                body = _object(request.body)
+                base = "http://" + request.headers.get("host", "127.0.0.1")
+                answer = self._crawls.start(body, lambda: self._new(None), base)
+            else:
+                job, _, what = request.path[len("/v2/crawl/") :].partition("/")
+                job = unquote(job)
+                if request.method == "DELETE" and not what:
+                    answer = self._crawls.cancel(job)
+                elif request.method == "GET" and what in ("", "errors"):
+                    answer = self._crawls.errors(job) if what else self._crawls.status(job)
+                else:
+                    raise firecrawl.Failure(404, "No such endpoint", "NOT_FOUND")
+        except firecrawl.Failure as failure:
+            failure.args = (self._hide(str(failure)),)
+            answer, status = failure.body(), failure.status
+            outcome = firecrawl.OUTCOMES.get(failure.code)  # None: no page was loaded.
+            if status == 500:
+                log.error("A page load failed: %s", failure)
+        else:
+            status, outcome = 200, "ok"
+        if request.path in ("/v2/scrape", "/v2/map") and outcome:
+            server_counters.page(outcome)
+        return await _send(writer, request, status, _dumps(answer), _JSON)
 
     async def _stream(
         self, request, writer, session, urls, options, *, method, with_text, concurrency, proxy
