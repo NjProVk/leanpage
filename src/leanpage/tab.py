@@ -174,6 +174,9 @@ class Tab:
     from what the tab already has.
     """
 
+    # Whether Chromium blocks URL patterns itself (Network.setBlockedURLs).
+    native_blocking = True
+
     def __init__(self, cdp, context: str, proxy: Proxy | None, owner=None):
         self.cdp = cdp
         self.context = context
@@ -312,8 +315,12 @@ class Tab:
                 {"urlPattern": "*", "resourceType": kind, "requestStage": "Request"}
                 for kind in sorted(plan.blocked)
             ]
+            # Chromium blocks the others itself (Network.setBlockedURLs, see `prepare`); its
+            # patterns know only *, so those with ? still stop here.
             patterns += [
-                {"urlPattern": pattern, "requestStage": "Request"} for pattern in plan.block_urls
+                {"urlPattern": pattern, "requestStage": "Request"}
+                for pattern in plan.block_urls
+                if "?" in pattern or not Tab.native_blocking
             ]
             # Only the responses asked for stop on their way, and only for as long as it takes
             # to read their body: nothing else is buffered.
@@ -366,6 +373,10 @@ class Tab:
             ),
             "bare": bool(plan.screenshot or plan.pdf),
             "persona": persona,
+            # Dropped by Chromium before they are sent: no pause, no round trip each.
+            "blocked": tuple(pattern for pattern in plan.block_urls if "?" not in pattern)
+            if plan.mode not in EARLY and Tab.native_blocking
+            else (),
         }
         calls = []
         for name, value in wanted.items():
@@ -389,9 +400,20 @@ class Tab:
                 calls.append(self._send("Emulation.setScrollbarsHidden", {"hidden": value}))
             elif name == "persona":
                 calls.append(self._persona(value or Persona()))
+            elif name == "blocked" and Tab.native_blocking:
+                calls.append(self._send("Network.setBlockedURLs", {"urls": list(value)}))
         if calls:
             self._applied = {}  # Unknown until every call has succeeded.
-            await asyncio.gather(*calls)
+            try:
+                await asyncio.gather(*calls)
+            except ProtocolError as error:
+                # The protocol calls Network.setBlockedURLs deprecated; a Chromium that has
+                # dropped it gets every blocked address through Fetch, as before.
+                if error.method != "Network.setBlockedURLs" or not Tab.native_blocking:
+                    raise
+                Tab.native_blocking = False
+                await self.prepare(plan, identity)
+                return
         self._applied = wanted
 
     async def _persona(self, persona: Persona) -> None:

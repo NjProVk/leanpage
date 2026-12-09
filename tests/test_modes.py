@@ -10,6 +10,7 @@ import leanpage
 import leanpage.cdp as cdp_module
 from helpers import Served, run, settle
 from leanpage import TRACKERS, AsyncSession, RequestTimeout, Session
+from leanpage.errors import ProtocolError
 from leanpage.response import decode
 from leanpage.tab import Tab, _url_matcher
 from servers import PIXEL, AuthProxy
@@ -415,5 +416,50 @@ def test_a_body_larger_than_one_protocol_message_comes_whole(monkeypatch):
             assert len(big.content) == 3_000_000
             assert big.content[:512] == bytes(range(256)) * 2
             assert (await session.get(origin.url("/"))).ok, "the browser is still there"
+
+    run(scenario)
+
+
+def test_blocked_addresses_never_stop_on_their_way(monkeypatch):
+    # Chromium drops them itself, so no blocked request costs a pause and a round trip.
+    paused = []
+    original = Tab._paused
+
+    async def spy(self, event):
+        paused.append(event["request"]["url"])
+        await original(self, event)
+
+    monkeypatch.setattr(Tab, "_paused", spy)
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            page = await session.get(origin.url("/styled"), block_urls=["*/tracker.js"])
+            assert 'id="scripted"' in page.text
+            page = await session.get(origin.url("/styled"), block_urls=(), wait_until="load")
+            assert "/tracker.js" in origin.paths(), "the next request on the tab blocks nothing"
+        assert not [url for url in paused if url.endswith("/tracker.js")]
+
+    run(scenario)
+
+
+def test_without_native_blocking_fetch_blocks_the_addresses(monkeypatch):
+    # A Chromium that has dropped the deprecated Network.setBlockedURLs.
+    original = Tab._send
+
+    async def send(self, method, params=None, timeout=None):
+        if method == "Network.setBlockedURLs":
+            raise ProtocolError(method, {"message": "'Network.setBlockedURLs' wasn't found"})
+        return await original(self, method, params, timeout)
+
+    monkeypatch.setattr(Tab, "_send", send)
+    monkeypatch.setattr(Tab, "native_blocking", True)
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            page = await session.get(origin.url("/styled"), block_urls=["*/tracker.js"])
+            assert 'id="scripted"' in page.text
+            await asyncio.sleep(0.3)
+            assert "/tracker.js" not in origin.paths()
+        assert Tab.native_blocking is False
 
     run(scenario)
