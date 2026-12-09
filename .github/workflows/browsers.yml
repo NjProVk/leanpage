@@ -1,0 +1,50 @@
+name: Browsers
+
+# The core tests against other Chrome builds than the runner's own: Chrome for Testing a
+# few versions back, the Beta channel, and the headless shell (`leanpage install --shell`).
+# Weekly, and from Actions, "Browsers", "Run workflow".
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+jobs:
+  browser:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Chrome stable - 2", back: 2 }
+          - { name: "Chrome stable - 5", back: 5 }
+          - { name: "Chrome Beta", version: beta }
+          - { name: "Headless shell", version: stable, shell: "--shell" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e ".[dev]"
+      - name: Install the browser
+        run: |
+          version="${{ matrix.version }}"
+          if [ -n "${{ matrix.back }}" ]; then
+            stable=$(python -c "from leanpage.install import resolve; print(resolve('stable')[0].split('.')[0])")
+            version=$((stable - ${{ matrix.back }}))
+          fi
+          leanpage install "$version" ${{ matrix.shell }}
+          # Ubuntu 24.04 keeps programs without an AppArmor profile out of user namespaces,
+          # which Chrome's sandbox needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      # Sessions use the newest browser `leanpage install` put in place; doctor shows which.
+      - name: Check the browser
+        run: leanpage doctor
+      - name: Test
+        run: >
+          pytest tests/test_modes.py tests/test_session.py tests/test_waiting.py
+          tests/test_capture.py tests/test_pages.py tests/test_persona.py tests/test_humanize.py

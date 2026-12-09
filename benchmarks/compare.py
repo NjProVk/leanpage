@@ -1,6 +1,8 @@
-"""leanpage against Playwright, Selenium and Crawlee: the same page, the same Chrome.
+"""leanpage against Playwright, Selenium, Crawlee, Scrapling and Crawl4AI: the same page,
+the same Chrome.
 
     pip install -e . playwright selenium "crawlee[playwright,beautifulsoup]" psutil curl_cffi
+    pip install "scrapling[fetchers]" crawl4ai      # optional: two more tools
     python benchmarks/compare.py --pages 40 --concurrency 8 --output results.md
 
 Every tool loads the same local page: a stylesheet, four images, a script, a slow
@@ -12,14 +14,17 @@ loopback. Each one is measured three ways:
     at once       `pages` loads, `concurrency` at a time: pages per second
     memory        the most the tool's processes held during "at once" (PSS on Linux, else USS)
 
-Browser tools run the Chrome that is installed (Playwright and Crawlee with channel="chrome"),
-so the browsers are the same and only the tools differ. Each tool reads the page at
-DOMContentLoaded, as leanpage's fast mode does; Selenium with the "eager" page load strategy.
-A tool that is not installed is listed as such.
+Browser tools run the Chrome that is installed (Playwright, Crawlee and Crawl4AI with
+channel="chrome", Scrapling with real_chrome=True), so the browsers are the same and only the
+tools differ. Each tool reads the page at DOMContentLoaded, as leanpage's fast mode does;
+Selenium with the "eager" page load strategy. Scrapling's browser waits for `load` whatever it
+is told, and Crawl4AI also turns every page into Markdown: that is how they work. A tool that
+is not installed is listed as such.
 """
 
 import argparse
 import asyncio
+import contextlib
 import os
 import statistics
 import subprocess
@@ -230,6 +235,84 @@ async def crawlee_tool(url: str, pages: int, concurrency: int, kind: str) -> dic
     return {"start": start, "one": [sequential / pages], "many": many, "memory": peak.most}
 
 
+async def scrapling_tool(url: str, pages: int, concurrency: int, kind: str) -> dict:
+    gate = asyncio.Semaphore(concurrency)
+    started = time.perf_counter()
+    if kind == "browser":
+        from scrapling.fetchers import AsyncStealthySession
+
+        session = AsyncStealthySession(
+            headless=True, real_chrome=True, disable_resources=True, max_pages=concurrency
+        )
+    else:
+        from scrapling.fetchers import AsyncFetcher
+
+        session = contextlib.nullcontext(AsyncFetcher)
+    async with session as fetcher:
+        load = fetcher.fetch if kind == "browser" else fetcher.get
+
+        async def one(address: str) -> None:
+            async with gate:
+                page = await load(address)
+            if page.status >= 400:
+                raise RuntimeError(f"HTTP {page.status}")
+
+        await one(url + "?start")
+        start = time.perf_counter() - started
+        times = []
+        for index in range(pages):
+            began = time.perf_counter()
+            await one(f"{url}?one={index}")
+            times.append(time.perf_counter() - began)
+        with Peak() as peak:
+            began = time.perf_counter()
+            await asyncio.gather(*(one(f"{url}?many={index}") for index in range(pages)))
+            many = time.perf_counter() - began
+    return {"start": start, "one": times, "many": many, "memory": peak.most}
+
+
+async def crawl4ai_tool(url: str, pages: int, concurrency: int) -> dict:
+    from crawl4ai import (
+        AsyncWebCrawler,
+        BrowserConfig,
+        CacheMode,
+        CrawlerRunConfig,
+        SemaphoreDispatcher,
+    )
+
+    browser = BrowserConfig(
+        browser_type="chromium", channel="chrome", chrome_channel="chrome", verbose=False
+    )
+    run = CrawlerRunConfig(
+        cache_mode=CacheMode.BYPASS, wait_until="domcontentloaded", verbose=False
+    )
+
+    def check(result) -> None:
+        if not result.success:
+            raise RuntimeError(f"{result.url}: {result.error_message}")
+
+    started = time.perf_counter()
+    async with AsyncWebCrawler(config=browser) as crawler:
+        check(await crawler.arun(url + "?start", config=run))
+        start = time.perf_counter() - started
+        one = []
+        for index in range(pages):
+            began = time.perf_counter()
+            check(await crawler.arun(f"{url}?one={index}", config=run))
+            one.append(time.perf_counter() - began)
+        with Peak() as peak:
+            began = time.perf_counter()
+            results = await crawler.arun_many(
+                [f"{url}?many={index}" for index in range(pages)],
+                config=run,
+                dispatcher=SemaphoreDispatcher(semaphore_count=concurrency),
+            )
+            many = time.perf_counter() - began
+        for result in results:
+            check(result)
+    return {"start": start, "one": one, "many": many, "memory": peak.most}
+
+
 TOOLS = {
     "leanpage, fast mode": lambda u, n, c: leanpage_tool(u, n, c, "fast"),
     "leanpage, raw mode": lambda u, n, c: leanpage_tool(u, n, c, "raw"),
@@ -239,6 +322,9 @@ TOOLS = {
     "Selenium": lambda u, n, c: asyncio.to_thread(selenium_tool, u, n, c),
     "Crawlee, PlaywrightCrawler": lambda u, n, c: crawlee_tool(u, n, c, "playwright"),
     "Crawlee, BeautifulSoupCrawler": lambda u, n, c: crawlee_tool(u, n, c, "http"),
+    "Scrapling, StealthySession": lambda u, n, c: scrapling_tool(u, n, c, "browser"),
+    "Scrapling, AsyncFetcher": lambda u, n, c: scrapling_tool(u, n, c, "http"),
+    "Crawl4AI": crawl4ai_tool,
 }
 
 
@@ -278,7 +364,15 @@ def versions() -> str:
     from importlib import metadata
 
     found = []
-    for name in ("leanpage", "playwright", "selenium", "crawlee", "curl_cffi"):
+    for name in (
+        "leanpage",
+        "playwright",
+        "selenium",
+        "crawlee",
+        "scrapling",
+        "crawl4ai",
+        "curl_cffi",
+    ):
         try:
             found.append(f"{name} {metadata.version(name)}")
         except metadata.PackageNotFoundError:

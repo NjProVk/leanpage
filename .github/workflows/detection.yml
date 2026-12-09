@@ -1,0 +1,42 @@
+name: Detection
+
+# How public bot-detection pages judge leanpage, with its defaults, privacy=True and
+# humanize=True: Actions, "Detection", "Run workflow". The table appears in the run's
+# summary; screenshots and each page's findings are in the artifact "detection".
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: only pages whose name contains this (empty for all)
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  detection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install
+        run: python -m pip install -e .
+      - name: Check the browser
+        run: leanpage doctor
+      - name: Visit the test pages
+        env:
+          ONLY: ${{ inputs.only }}
+        run: python benchmarks/detection.py --output detection ${ONLY:+--only "$ONLY"}
+      - name: Summary
+        if: always()
+        run: cat detection/results.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: detection
+          path: detection/

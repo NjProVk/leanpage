@@ -14,6 +14,9 @@ on:
       - ".github/workflows/compare.yml"
       - ".github/workflows/detection.yml"
       - ".github/workflows/docs.yml"
+      - ".github/workflows/browsers.yml"
+      - ".github/workflows/image.yml"
+      - ".github/workflows/release.yml"
   pull_request:
     paths-ignore:
       - "**.md"
@@ -25,6 +28,9 @@ on:
       - ".github/workflows/compare.yml"
       - ".github/workflows/detection.yml"
       - ".github/workflows/docs.yml"
+      - ".github/workflows/browsers.yml"
+      - ".github/workflows/image.yml"
+      - ".github/workflows/release.yml"
 
 jobs:
   test:
