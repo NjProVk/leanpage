@@ -247,3 +247,76 @@ later. In `extract_html`, `:scope` is not supported.
 Both read text the same way; addresses agree for ordinary URLs. The browser's URL parser
 handles rare forms (backslashes, unusual characters in a host) that Python resolves
 differently.
+
+### A pydantic model as the spec
+
+A model whose fields carry their selectors is a spec as well, and the result is an instance
+of it, validated and converted by pydantic:
+
+```python
+from pydantic import BaseModel
+from leanpage.extract import selector
+
+class Review(BaseModel):
+    author: str = selector(".name")
+    stars: int = selector("@data-stars")          # the scope element's own attribute
+
+class Product(BaseModel):
+    title: str = selector("h1")
+    price: float = selector(".price")             # "1.20" becomes 1.2
+    images: list[str] = selector("img.gallery@src")
+    reviews: list[Review] = selector(".review")
+    sku: str | None = selector(".sku", default=None)
+
+response = session.get(url, extract=Product)
+response.data                                   # Product(title=..., price=1.2, ...)
+response.data.reviews[0].stars
+```
+
+`selector(rule, **options)` is pydantic's `Field(json_schema_extra={"selector": rule},
+**options)`; a field declared that way by hand works too. The rule is a string as in a spec.
+The type says the rest: a `list[...]` reads every match, a model (or a list of models) reads
+its fields inside each match, `X | None` is X. Every field needs a selector, else
+`ValueError` names it. A value the type does not take, such as `None` for a `str` field
+because nothing matched, raises pydantic's `ValidationError`; give such fields a default.
+`compile_spec(Product)` and `extract_html(html, Product, url)` take models too, and
+`typed(Product, data)` makes an instance of what `compile_spec` found. pydantic is not a
+dependency of leanpage: it is needed only where models are used.
+
+### A spec written by a language model
+
+`suggest_spec` asks a language model once for a spec, given the page and what you want from
+it, and checks the answer on the page. Any model works: you pass a function that takes the
+prompt and returns the answer's text, so no SDK is a dependency.
+
+```python
+from leanpage.extract import suggest_spec
+
+def ask(prompt: str) -> str:
+    return client.messages.create(
+        model=..., max_tokens=2000, messages=[{"role": "user", "content": prompt}]
+    ).content[0].text
+
+response = session.get("https://shop.example/product/42")
+found = suggest_spec(response, {"title": "the product name", "price": "its price"}, ask)
+found.spec       # {"title": "h1.product-name", "price": ".price .amount"}
+found.data       # {"title": "Pear", "price": "1.20"}: what it found here
+found.empty      # fields that found nothing, [] when found.ok
+```
+
+Then use `found.spec` with `extract=` for every page of that kind, without asking again.
+
+| Argument | Meaning |
+| --- | --- |
+| `page` | A response, a `Document`, or an HTML string (with `url=` for its links) |
+| `fields` | What is wanted: a description (`"the title and all prices"`), a list of names, or a dict of names to descriptions |
+| `ask` | `ask(prompt) -> str` |
+| `retries=0` | How many more times to ask when the answer is not a valid spec or some field finds nothing; the model is told what was wrong. The spec that found most is returned |
+| `max_chars=12000` | The size of the page's outline in the prompt |
+
+The prompt has the rules of a spec, the fields, and the page's `skeleton()`: its elements
+with the attributes selectors use (`id`, `class`, `itemprop`, `data-*`, `href`), texts cut to
+80 characters, scripts and styles left out, and of a run of similar siblings, such as
+product cards or table rows, only the first two. The answer may wrap its JSON in prose or a
+code fence. Checking needs selectolax (`leanpage[parse]`). `ValueError` means that no answer
+held a valid spec.

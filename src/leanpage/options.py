@@ -29,7 +29,7 @@ class RequestOptions(TypedDict, total=False):
     wait_for: str
     stop_when: str
     evaluate: str
-    extract: Mapping[str, Any]
+    extract: Mapping[str, Any] | type  # A spec, or a pydantic model with selector() fields.
     capture: str | Sequence[str]
     screenshot: bool | Literal["viewport", "full"]
     pdf: bool

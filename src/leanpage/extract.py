@@ -11,6 +11,7 @@ A spec describes what to pick from a page, as a dict of field name -> rule:
 to HTML in Python. On the same document both give the same result.
 """
 
+import dataclasses
 import functools
 import json
 import math
@@ -20,7 +21,19 @@ from html.entities import html5 as _ENTITIES
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
-__all__ = ["compile_spec", "extract_html", "json_ld", "links", "markdown", "meta", "tables"]
+__all__ = [
+    "compile_spec",
+    "extract_html",
+    "json_ld",
+    "links",
+    "markdown",
+    "meta",
+    "selector",
+    "skeleton",
+    "suggest_spec",
+    "tables",
+    "typed",
+]
 
 
 # --- Tokens --------------------------------------------------------------------------------------
@@ -1447,6 +1460,8 @@ def _rule(rule: Any, where: str) -> list:
 
 def _compile(spec: dict) -> list:
     """The spec checked and put in one canonical form: [kind, css, attribute or fields]."""
+    if _is_model(spec):
+        spec = model_spec(spec)
     if not isinstance(spec, dict):
         raise ValueError(f"a spec is a dict of field name -> rule, not {type(spec).__name__}")
     return ["obj", *_scope_rule(spec, "spec", top=True)]
@@ -1501,8 +1516,9 @@ def compile_spec(spec: dict) -> str:
     """A JavaScript expression that applies `spec` to the page it runs in.
 
     Evaluate it in the page's main world with `returnByValue` (as `evaluate=` does); its
-    value is the extracted data. Raises ValueError for a malformed spec. An invalid CSS
-    selector throws in the page, with the message 'Invalid CSS selector: ...'.
+    value is the extracted data, a dict (`typed()` makes a model's instance of it). Raises
+    ValueError for a malformed spec. An invalid CSS selector throws in the page, with the
+    message 'Invalid CSS selector: ...'.
     """
     return _SCRIPT.replace("__RULE__", json.dumps(_compile(spec)))
 
@@ -1567,7 +1583,7 @@ def extract_html(html: str, spec: dict, base_url: str) -> Any:
 
     `base_url` is the page's address, for `@href` and `@src`. Needs selectolax:
     `pip install "leanpage[parse]"`. Raises ValueError for a malformed spec or an invalid
-    CSS selector.
+    CSS selector. For a pydantic model, the result is an instance of it.
     """
     rule = _compile(spec)
     try:
@@ -1577,4 +1593,288 @@ def extract_html(html: str, spec: dict, base_url: str) -> Any:
     tree = LexborHTMLParser(html)
     found = tree.css_first("base[href]")
     href = None if found is None else found.attributes.get("href") or ""
-    return _Picker(tree, _base_of(base_url, href), SelectolaxError).run(tree, rule)
+    return typed(spec, _Picker(tree, _base_of(base_url, href), SelectolaxError).run(tree, rule))
+
+
+# --- Specs as pydantic models ------------------------------------------------------------------
+#
+# pydantic is never imported here unless `selector()` is called: a model is recognised by its
+# attributes, and its own class does the validation.
+
+
+def selector(css: str, **field_options) -> Any:
+    """A pydantic field read from the page by `css`, a rule as in a spec ("h1", "a@href"):
+
+        class Product(BaseModel):
+            title: str = selector("h1")
+            price: float = selector(".price")
+            tags: list[str] = selector(".tag")
+            reviews: list[Review] = selector(".review")     # a model: read inside each match
+            sku: str | None = selector(".sku", default=None)
+
+    A list type reads every match, a model type a scope. Other options go to `Field()`.
+    Needs pydantic.
+    """
+    try:
+        from pydantic import Field
+    except ImportError as exc:
+        raise ImportError("selector() makes pydantic fields: pip install pydantic") from exc
+    return Field(json_schema_extra={"selector": css}, **field_options)
+
+
+def _is_model(spec: Any) -> bool:
+    return (
+        isinstance(spec, type) and hasattr(spec, "model_fields") and hasattr(spec, "model_validate")
+    )
+
+
+def _unwrapped(annotation: Any) -> Any:
+    """`X | None` and `Optional[X]` as X."""
+    import types
+    import typing
+
+    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+        inner = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
+        if len(inner) == 1:
+            return inner[0]
+    return annotation
+
+
+def model_spec(model: type) -> dict:
+    """The spec a pydantic model describes; ValueError for a field without a selector."""
+    import typing
+
+    spec: dict = {}
+    for name, field in model.model_fields.items():
+        extra = field.json_schema_extra if isinstance(field.json_schema_extra, dict) else {}
+        css = extra.get("selector")
+        if not isinstance(css, str):
+            raise ValueError(
+                f"{model.__name__}.{name} has no selector: declare it as "
+                f'{name}: ... = selector("css"), or Field(json_schema_extra={{"selector": ...}})'
+            )
+        annotation = _unwrapped(field.annotation)
+        every = typing.get_origin(annotation) in (list, tuple, set, frozenset)
+        if every:
+            arguments = typing.get_args(annotation)
+            annotation = _unwrapped(arguments[0]) if arguments else str
+        if _is_model(annotation):
+            rule: Any = {"_": css, **model_spec(annotation)}
+        else:
+            rule = css
+        spec[field.alias or name] = [rule] if every else rule
+    return spec
+
+
+def typed(spec: Any, data: Any) -> Any:
+    """What a spec found, as an instance when the spec is a pydantic model (which validates
+    it, and raises its ValidationError for a value it does not take); else `data` itself."""
+    return spec.model_validate(data) if _is_model(spec) else data
+
+
+# --- Specs written by a language model ---------------------------------------------------------
+
+_KEPT_ATTRIBUTES = ("id", "class", "itemprop", "itemtype", "role", "name", "type", "href", "src")
+_KEPT_ALSO = ("alt", "title", "aria-label", "content", "datetime", "rel", "for")
+
+
+def skeleton(html: str, max_chars: int = 12_000) -> str:
+    """The page's structure in few characters, for a language model to write selectors for:
+    the body's elements with the attributes selectors use (id, class, itemprop, data-*,
+    href, ...), texts shortened, scripts and styles left out, and runs of similar siblings
+    (product cards, rows) shown by their first two."""
+    tree = _Tree(html)
+    lines: list[str] = []
+    size = 0
+    full = False
+
+    def tag_of(node: _Node) -> str:
+        found = _attributes(node.source) if node.source else {}
+        parts = [node.tag]
+        data = 0
+        for name, value in found.items():
+            if name in _KEPT_ATTRIBUTES or name in _KEPT_ALSO:
+                pass
+            elif name.startswith("data-") and data < 3:
+                data += 1
+            else:
+                continue
+            value = " ".join(value.split())
+            if len(value) > 60:
+                value = value[:57] + "..."
+            parts.append(f'{name}="{value}"')
+        return "<" + " ".join(parts) + ">"
+
+    def text_of(node: _Node) -> str:
+        parts: list[str] = []
+        _plain_text(node, parts)
+        text = " ".join("".join(parts).split())
+        return text if len(text) <= 80 else text[:77] + "..."
+
+    def add(line: str, depth: int) -> bool:
+        nonlocal size, full
+        line = " " * min(depth, 12) + line
+        if size + len(line) + 1 > max_chars - 45:
+            full = True
+            return False
+        lines.append(line)
+        size += len(line) + 1
+        return True
+
+    def signature(node: _Node) -> tuple:
+        return node.tag, node.get("class") or ""
+
+    def render(node: _Node, depth: int) -> None:
+        if full:
+            return
+        elements = [child for child in node.children if child.__class__ is not str]
+        texts = "".join(child for child in node.children if child.__class__ is str).strip()
+        if not elements:
+            text = text_of(node)
+            void = node.tag in _VOID
+            add(tag_of(node) + ("" if void else f"{text}</{node.tag}>"), depth)
+            return
+        if not add(tag_of(node), depth):
+            return
+        if texts:
+            add(" ".join(texts.split())[:80], depth + 1)
+        index = 0
+        while index < len(elements) and not full:
+            child = elements[index]
+            run = index + 1
+            while run < len(elements) and signature(elements[run]) == signature(child):
+                run += 1
+            for shown in elements[index : min(run, index + 2)]:
+                render(shown, depth + 1)
+            if run - index > 2:
+                tag, css = signature(child)
+                kind = f'<{tag} class="{css}">' if css else f"<{tag}>"
+                add(f"<!-- {run - index - 2} more {kind} like these -->", depth + 1)
+            index = run
+        add(f"</{node.tag}>", depth)
+
+    root = tree.body or tree.root
+    for child in root.children:
+        if child.__class__ is not str:
+            render(child, 0)
+    if full:
+        lines.append("<!-- the rest of the page is left out -->")
+    return "\n".join(lines)
+
+
+_SPEC_RULES = """A spec is a JSON object of field name -> rule. Rules:
+- "css": the text of the first element the CSS selector matches
+- "css@attr": an attribute of the first match ("a@href", "img@src" give absolute addresses)
+- ["css"] or ["css@attr"]: a list, one value per match
+- {"_": "css", "field": rule, ...}: one object, its fields read inside the first match
+- [{"_": "css", "field": rule, ...}]: a list of such objects, one per match
+Inside an object, selectors look inside its "_" element; "" or "@attr" means that element.
+Use selectors that fit the page below: ids, stable class names, itemprop and data-
+attributes rather than positions such as :nth-child."""
+
+
+@dataclasses.dataclass
+class SpecSuggestion:
+    """What `suggest_spec` came back with."""
+
+    spec: dict  # The spec, checked: it compiles.
+    data: Any  # What it found on the page.
+    empty: list[str]  # Fields that found nothing: None, "" or an empty list.
+    answer: str  # The model's last answer, as it was.
+
+    @property
+    def ok(self) -> bool:
+        return not self.empty
+
+
+def _wanted(fields) -> tuple[str, list[str]]:
+    """(the fields as the prompt says them, the names asked for)."""
+    if isinstance(fields, str):
+        return fields, []
+    if isinstance(fields, dict):
+        names = [str(name) for name in fields]
+        return "\n".join(f"- {name}: {about}" for name, about in fields.items()), names
+    names = [str(name) for name in fields]
+    return "\n".join(f"- {name}" for name in names), names
+
+
+def _answer_spec(answer: str) -> dict:
+    start, end = answer.find("{"), answer.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("the answer holds no JSON object")
+    try:
+        spec = json.loads(answer[start : end + 1])
+    except ValueError as exc:
+        raise ValueError(f"the answer is not valid JSON: {exc}") from None
+    _compile(spec)  # A malformed spec raises ValueError, naming the field.
+    return spec
+
+
+def _nothing(value: Any) -> bool:
+    if value is None or value == "" or value == []:
+        return True
+    if isinstance(value, dict):
+        return all(_nothing(item) for item in value.values())
+    return False
+
+
+def suggest_spec(
+    page,
+    fields,
+    ask,
+    *,
+    url: str | None = None,
+    retries: int = 0,
+    max_chars: int = 12_000,
+) -> SpecSuggestion:
+    """Ask a language model once for an `extract=` spec, and check it against the page.
+
+        def ask(prompt: str) -> str:           # any model, any SDK
+            return client.messages.create(...).content[0].text
+
+        found = suggest_spec(response, {"title": "the product name", "price": "its price"}, ask)
+        found.spec, found.data, found.empty     # the spec, what it found, fields that found nothing
+
+    `page` is a response, a `Document` or an HTML string (then `url` resolves its links).
+    `fields` says what is wanted: a description, a list of names, or names with
+    descriptions. The prompt holds the page's `skeleton()` of up to `max_chars` characters.
+    The answer's JSON is checked to be a spec and run on the page (with selectolax,
+    `leanpage[parse]`). With `retries`, a spec that is not valid or finds nothing for some
+    field goes back to the model with what was wrong, up to that many more times; the best
+    spec is returned. Raises ValueError when no answer held a valid spec.
+    """
+    html = page if isinstance(page, str) else page.text
+    base = url if url is not None else ("" if isinstance(page, str) else page.url)
+    described, names = _wanted(fields)
+    prompt = (
+        "Write a leanpage extraction spec for this page.\n\n"
+        f"{_SPEC_RULES}\n\nFields wanted:\n{described}\n\n"
+        f"The page ({base or 'no address'}), simplified: scripts, styles and most attributes "
+        f"left out, long texts shortened:\n\n{skeleton(html, max_chars)}\n\n"
+        "Answer with the JSON spec only."
+    )
+    best: SpecSuggestion | None = None
+    problem = ""
+    for _attempt in range(retries + 1):
+        answer = ask(prompt if not problem else f"{prompt}\n\n{problem}")
+        if not isinstance(answer, str):
+            raise TypeError("ask() must return the model's answer as a string")
+        try:
+            spec = _answer_spec(answer)
+            data = extract_html(html, spec, base)
+        except ValueError as error:
+            problem = f"Your last answer could not be used: {error}. Answer with a valid spec."
+            continue
+        empty = [name for name in (names or list(spec)) if _nothing(data.get(name))]
+        found = SpecSuggestion(spec, data, empty, answer)
+        if best is None or len(found.empty) < len(best.empty):
+            best = found
+        if found.ok:
+            break
+        problem = (
+            f"Your last spec was {json.dumps(spec)}. These fields found nothing on the page: "
+            f"{', '.join(empty)}. Answer with a corrected spec."
+        )
+    if best is None:
+        raise ValueError(f"No valid spec in the model's answers: {problem}")
+    return best

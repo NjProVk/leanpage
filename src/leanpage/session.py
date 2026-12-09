@@ -43,7 +43,7 @@ from .errors import (
     RequestTimeout,
     TrafficLimitExceeded,
 )
-from .extract import compile_spec, extract_html
+from .extract import compile_spec, extract_html, typed
 from .fingerprint import Fingerprint
 from .httpmode import HttpClients
 from .keep import DevCache, keep_evidence, load_state, save_state
@@ -976,7 +976,8 @@ class AsyncSession:
                 )
                 response.result = result
                 if plan.extract is not None:
-                    response.data = await tab.evaluate(compile_spec(plan.extract))
+                    found = await tab.evaluate(compile_spec(plan.extract))
+                    response.data = typed(plan.extract, found)
                 if plan.capture:
                     response.captured = await tab.captures_read()
                 if plan.screenshot:
