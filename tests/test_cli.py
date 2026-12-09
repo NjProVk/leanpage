@@ -161,3 +161,28 @@ def test_api_lists_what_a_page_fetches():
     assert "--mode raw" in done.stdout, "it says how to read the API directly"
     records = json.loads(found.stdout)
     assert {record["url"].rsplit("/", 1)[-1] for record in records} >= {"items?page=1", "meta"}
+
+
+def test_sitemap_prints_a_sites_addresses():
+    with Served() as origin:
+        done = cli("sitemap", origin.url("/site/"), "--no-links")
+        limited = cli("sitemap", origin.url("/site/"), "--limit", "2")
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    assert lines[0] == origin.url("/site/") and len(lines) == 6
+    assert "6 addresses" in done.stderr
+    assert len(limited.stdout.splitlines()) == 2
+
+
+def test_a_crawl_with_a_checkpoint_goes_on_after_a_stop(tmp_path):
+    with Served() as origin:
+        output, state = tmp_path / "site.jsonl", tmp_path / "crawl.state"
+        args = ("--mode", "raw", "-c", "1", "--checkpoint", str(state), "-o", str(output))
+        first = cli("crawl", origin.url("/site/"), "--max-pages", "3", *args)
+        assert first.returncode == 0, first.stderr
+        rest = cli("crawl", origin.url("/site/"), "--sitemaps", *args)
+    lines = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    pages = [line["url"].split("/", 3)[3] for line in lines]
+    assert len(pages) == len(set(pages)) == 9, "the second run appended the rest"
+    assert "site/orphan?x=1&y=2" in pages, "sitemaps read when the crawl went on"
+    assert rest.returncode == 0 and "6 pages, 0 failed" in rest.stderr

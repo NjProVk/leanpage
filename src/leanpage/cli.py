@@ -82,7 +82,31 @@ def _parser() -> argparse.ArgumentParser:
     crawl.add_argument("--deny", action="append", metavar="PATTERN",
                        help="never follow addresses matching this; repeatable")  # fmt: skip
     crawl.add_argument("--robots", action="store_true", help="keep to the site's robots.txt")
+    crawl.add_argument("--sitemaps", action="store_true",
+                       help="also start from the pages the site's sitemaps list")  # fmt: skip
+    crawl.add_argument("--checkpoint", type=Path, metavar="FILE",
+                       help="keep the queue in FILE; run again with it to go on after a stop "
+                            "(the output file is then appended to)")  # fmt: skip
     _many_options(crawl)
+
+    sitemap = commands.add_parser(
+        "sitemap", help="list a site's addresses from its sitemaps and links, without rendering"
+    )
+    sitemap.add_argument("url", help="the site's start address")
+    sitemap.add_argument("--limit", type=int, default=10_000, help="at most this many (10000)")
+    sitemap.add_argument("--scope", default="host", choices=("host", "domain", "all"))
+    sitemap.add_argument("--allow", action="append", metavar="PATTERN",
+                         help="list only addresses matching this (* wildcards); repeatable")  # fmt: skip
+    sitemap.add_argument("--deny", action="append", metavar="PATTERN",
+                         help="leave out addresses matching this; repeatable")  # fmt: skip
+    sitemap.add_argument("--no-links", action="store_true",
+                         help="only what the sitemaps list, not the start page's links")  # fmt: skip
+    sitemap.add_argument("-o", "--output", type=Path, help="write the addresses here")
+    sitemap.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"))
+    sitemap.add_argument("--proxy-file", type=Path, help="a file with one proxy per line")
+    sitemap.add_argument("-H", "--header", action="append", default=[], metavar="NAME:VALUE")
+    sitemap.add_argument("--timeout", type=float, default=30.0, help="seconds per file (30)")
+    sitemap.add_argument("--insecure", action="store_true")
 
     serve = commands.add_parser("serve", help="answer an HTTP API: POST /fetch, /batch, /metrics")
     serve.add_argument("--host", default="127.0.0.1", help="address to listen on (127.0.0.1)")
@@ -280,10 +304,40 @@ def _crawl(args) -> int:
             deny=args.deny,
             robots=args.robots,
             concurrency=args.concurrency,
+            sitemaps=args.sitemaps,
+            checkpoint=args.checkpoint,
             **request,
         )
 
     return _write_lines(args, pages, None)
+
+
+def _sitemap(args) -> int:
+    from .proxypool import ProxyPool
+    from .session import Session
+
+    options: dict = {"headers": _headers(args.header), "verify": not args.insecure}
+    if args.proxy_file:
+        options["proxy"] = ProxyPool.from_file(args.proxy_file)
+    elif args.proxy:
+        options["proxy"] = args.proxy
+    with Session(**options) as session:
+        found = session.site_urls(
+            args.url,
+            limit=args.limit,
+            scope=args.scope,
+            allow=args.allow,
+            deny=args.deny,
+            links=not args.no_links,
+            timeout=args.timeout,
+        )
+    text = "".join(url + "\n" for url in found)
+    if args.output:
+        args.output.write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    print(f"leanpage: {len(found)} addresses", file=sys.stderr)
+    return EXIT_OK if found else EXIT_BAD_ANSWER
 
 
 def _write_lines(args, results, total: int | None) -> int:
@@ -313,7 +367,10 @@ def _write_lines(args, results, total: int | None) -> int:
         request["capture"] = args.capture
     if args.extract:
         request["extract"] = _spec(args.extract)
-    out = args.output.open("w", encoding="utf-8") if args.output else sys.stdout
+    going_on = getattr(args, "checkpoint", None) is not None  # A crawl adds to its output.
+    out = (
+        args.output.open("a" if going_on else "w", encoding="utf-8") if args.output else sys.stdout
+    )
     failed = done = 0
     try:
         with Session(**options) as session:
@@ -650,6 +707,7 @@ def main(argv: list[str] | None = None) -> int:
         "install": _install,
         "fetch": _fetch,
         "crawl": _crawl,
+        "sitemap": _sitemap,
         "api": _api,
         "serve": _serve,
         "sweep": _sweep,

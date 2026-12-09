@@ -1107,6 +1107,8 @@ class AsyncSession:
         deny=None,
         robots: bool | str = False,
         concurrency: int | None = None,
+        sitemaps: bool = False,
+        checkpoint=None,
         **options: "Unpack[RequestOptions]",
     ):
         """Follow a site's links from `start`; yield `(url, response)` as pages finish.
@@ -1130,6 +1132,9 @@ class AsyncSession:
         robots       False (default): robots.txt is not read; True: its rules for "*" are
                      kept, Crawl-delay too, and links of a page marked nofollow are not
                      followed; a name: its rules for that user agent
+        sitemaps     True: also start from every page the site's sitemaps list
+        checkpoint   a file that keeps the queue: a crawl that was stopped goes on from
+                     where it stopped when it is started again with the same file
         """
         from .crawl import crawl
 
@@ -1143,9 +1148,34 @@ class AsyncSession:
             deny=deny,
             robots=robots,
             concurrency=concurrency,
+            sitemaps=sitemaps,
+            checkpoint=checkpoint,
             options=options,
         ):
             yield item
+
+    async def site_urls(
+        self,
+        start: str,
+        *,
+        limit: int | None = 10_000,
+        scope: str = "host",
+        allow=None,
+        deny=None,
+        links: bool = True,
+        timeout: float | None = None,
+    ) -> list[str]:
+        """A site's addresses without rendering anything: those its sitemaps list (found
+        through robots.txt or at /sitemap.xml; indexes and gzip files included), then the
+        start page and its links that the sitemaps lack (`links=False`: not those). Within
+        `scope`, `allow` and `deny`, as for `crawl()`; at most `limit` (None: all)."""
+        from .sitemaps import site_urls
+
+        options = {} if timeout is None else {"timeout": timeout}
+        return await site_urls(
+            self, start, limit=limit, scope=scope, allow=allow, deny=deny, links=links,
+            options=options,
+        )  # fmt: skip
 
     async def map(
         self,
@@ -1647,6 +1677,10 @@ class Session:
         Leaving the loop early cancels the loads still running.
         """
         return self._pumped(lambda: self._async.crawl(start, **options))
+
+    def site_urls(self, start: str, **options) -> list[str]:
+        """A site's addresses from its sitemaps and links; see `AsyncSession.site_urls`."""
+        return self._call(self._async.site_urls(start, **options))
 
     def _pumped(self, items):
         """The items of the async generator `items()` makes, yielded on this thread."""

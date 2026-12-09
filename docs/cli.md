@@ -155,10 +155,41 @@ leanpage crawl https://example.com/ --scope domain --deny "*/login*" --robots --
 | `--scope` | `host` (default): the start's host; `domain`: its subdomains too; `all`: anywhere. |
 | `--allow PATTERN`, `--deny PATTERN` | Follow only, or never, addresses matching these `*` patterns. Repeatable. |
 | `--robots` | Keep to the site's robots.txt, its Crawl-delay and `nofollow` pages. Off by default. |
+| `--sitemaps` | Also start from every page the site's sitemaps list. |
+| `--checkpoint FILE` | Keep the queue in FILE. Run the same command again after a stop to go on where it stopped; the output file is then appended to, not replaced. |
 
 Every option of `fetch` works too: `--mode` (default `auto`), `--concurrency`, proxies,
 `--extract`, `--capture`, `--text`, `--stop-when`, `--humanize`. The last line on stderr counts the pages and
 the failures. See [sessions.md](sessions.md#crawling-a-site).
+
+```bash
+leanpage crawl https://example.com/ --sitemaps --checkpoint crawl.state -o site.jsonl
+# ... stopped with Ctrl+C, killed, or the machine restarted; then the same again:
+leanpage crawl https://example.com/ --sitemaps --checkpoint crawl.state -o site.jsonl
+```
+
+## `leanpage sitemap URL`
+
+Prints a site's addresses, one per line, without rendering: those its sitemaps list, then the
+start page and its links that the sitemaps lack. See
+[sessions.md](sessions.md#a-sites-addresses).
+
+```bash
+leanpage sitemap https://example.com/ > urls.txt
+leanpage sitemap https://example.com/ --no-links --allow "*/blog/*" --limit 500
+leanpage sitemap https://example.com/ | leanpage fetch - -o pages.jsonl
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--limit N` | At most this many. Default 10000. |
+| `--scope`, `--allow`, `--deny` | As for `crawl`. |
+| `--no-links` | Only what the sitemaps list. |
+| `-o FILE` | Write the list to a file instead of stdout. |
+| `--proxy`, `--proxy-file`, `-H`, `--timeout`, `--insecure` | As for `get`. |
+
+The last line on stderr counts the addresses. The exit code is 0 when there was at least one,
+1 when there was none.
 
 ## `leanpage api URL`
 
