@@ -1,9 +1,20 @@
 name: CI
 
+# Not for changes to the documentation alone: text cannot break a test.
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/workflows/compare.yml"
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".github/workflows/compare.yml"
 
 jobs:
   test:
