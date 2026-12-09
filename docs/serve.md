@@ -56,7 +56,7 @@ process list. Request bodies can use every request option, `extract` and `captur
 | `session_idle` | `600` | Seconds after which a named session that nobody used is closed. |
 | `max_sessions` | `100` | Named sessions open at the same time. |
 | `warm` | `False` | Start Chromium before accepting requests instead of with the first one. |
-| `max_pages` | `None` | Tabs loading at the same time, as `leanpage.configure(max_pages=...)`. `None` keeps the configured value: `LEANPAGE_MAX_PAGES`, or the CPU count between 2 and 8. |
+| `max_pages` | `None` | Tabs loading at the same time, as `leanpage.configure(max_pages=...)`. `None` keeps the configured value: `LEANPAGE_MAX_PAGES`, or the CPU count between 2 and 8, fewer in a container with a CPU quota or a memory limit. |
 | `ready` | `None` | Called as `ready(host, port)` once requests are accepted. An asyncio or `concurrent.futures` Future gets `(host, port)` as its result instead; an Event is set. |
 | any other | | Session options for every session: `mode`, `timeout`, `retry`, `headers`, `privacy`, `locale`, `rate_limit`, ... See [sessions.md](sessions.md). Invalid ones raise before the port is opened. A `rate_limit` is one budget for the whole server, not one per session. |
 

@@ -541,7 +541,7 @@ leanpage.configure(max_pages=4, temp_dir="/var/tmp/leanpage")
 
 | Setting | Environment | Meaning |
 | --- | --- | --- |
-| `max_pages` | `LEANPAGE_MAX_PAGES` | Tabs at once, loading or waiting. Default: the CPU count, between 2 and 8. |
+| `max_pages` | `LEANPAGE_MAX_PAGES` | Tabs at once, loading or waiting. Default: the CPU count, between 2 and 8; in a container, its CPU quota and memory limit count (see [server.md](server.md#memory)). |
 | `tab_ttl` | `LEANPAGE_TAB_TTL` | Seconds an emptied tab waits for its session's next request. Default 3. `0` gives every request a new tab. |
 | `executable` | `LEANPAGE_EXECUTABLE` | Path to the browser. Default: found automatically. |
 | `temp_dir` | `LEANPAGE_TEMP_DIR` | Parent directory of the temporary profile. Default: the system one. |

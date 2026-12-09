@@ -133,7 +133,9 @@ def _env_amount(name: str) -> float | None:
 
 
 def _default_pages() -> int:
-    return _env_count("LEANPAGE_MAX_PAGES") or max(2, min(8, os.cpu_count() or 2))
+    from .limits import default_pages  # A container's CPU quota and memory limit count.
+
+    return _env_count("LEANPAGE_MAX_PAGES") or default_pages()
 
 
 def _default_recycle_wait() -> float:
