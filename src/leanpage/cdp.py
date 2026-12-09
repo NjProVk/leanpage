@@ -8,13 +8,17 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from typing import Any
 
-from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
-
 from . import compat
 from .errors import BrowserClosedError, ProtocolError
 
 log = logging.getLogger(__name__)
+
+
+def _closed(error: BaseException) -> bool:
+    """Whether the error is the connection closing under a send."""
+    from websockets.exceptions import ConnectionClosed  # Loaded by now: a connection exists.
+
+    return isinstance(error, ConnectionClosed)
 
 
 # The largest message the connection takes. A larger one closes it, and with it every
@@ -38,6 +42,10 @@ class CDP:
 
     @classmethod
     async def open(cls, url: str, timeout: float) -> "CDP":
+        # Imported here, when a browser starts: websockets and what it pulls in take
+        # longer to import than the rest of leanpage together.
+        from websockets.asyncio.client import connect
+
         try:
             websocket = await connect(
                 url,
@@ -90,7 +98,9 @@ class CDP:
             if "error" in reply:
                 raise ProtocolError(method, reply["error"])
             return reply.get("result", {})
-        except ConnectionClosed as exc:
+        except Exception as exc:
+            if not _closed(exc):
+                raise
             # send() can race the reader noticing a manually closed browser.
             self._closed = True
             raise BrowserClosedError("Chromium connection is closed") from exc

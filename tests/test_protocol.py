@@ -2,7 +2,11 @@
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 
+from helpers import child_path
 from leanpage import cdp as cdp_module
 
 
@@ -50,3 +54,18 @@ def test_unwanted_events_are_not_parsed(monkeypatch):
         await connection.close()
 
     asyncio.run(scenario())
+
+
+def test_importing_leaves_heavy_modules_until_they_are_used():
+    # websockets alone took about 120 ms to import, with urllib.request, http.client and
+    # email behind it; a session needs it only when its browser starts.
+    code = (
+        "import sys, leanpage; leanpage.Session; leanpage.AsyncSession; "
+        "print(sorted(m for m in ('websockets', 'urllib.request', 'http.client', 'email') "
+        "if m in sys.modules))"
+    )
+    env = os.environ | {"PYTHONPATH": child_path()}
+    done = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, env=env, check=True
+    )
+    assert done.stdout.strip() == "[]", done.stdout

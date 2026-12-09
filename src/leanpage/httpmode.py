@@ -22,7 +22,6 @@ import logging
 import re
 import time
 import warnings
-from http.cookiejar import http2time
 from urllib.parse import urljoin, urlsplit
 
 from . import compat
@@ -380,6 +379,8 @@ def _set_cookie(header: str, url: str) -> dict | None:
             with contextlib.suppress(ValueError):
                 max_age = int(data)
         elif key == "expires":
+            from http.cookiejar import http2time  # It imports urllib.request.
+
             stamp = http2time(data)
             if stamp is not None:
                 expires = float(stamp)

@@ -13,7 +13,6 @@ from dataclasses import dataclass, field, replace
 from . import compat
 from .chromium import Chromium
 from .errors import BrowserClosedError, LeanpageError
-from .install import outdated
 
 log = logging.getLogger("leanpage")
 
@@ -383,6 +382,8 @@ class Engine:
             log.warning("Keeping the headless User-Agent: %r", exc)
             return None
         global _old_notice
+        from .install import outdated  # It imports urllib.request, slow to import.
+
         warning = outdated(identity.get("userAgent", ""))
         if warning and not _old_notice:
             _old_notice = True
