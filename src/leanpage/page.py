@@ -19,6 +19,7 @@ from .document import Document
 from .emulation import apply_identity
 from .errors import BrowserClosedError, LeanpageError, NavigationError, ProtocolError
 from .fingerprint import Fingerprint
+from .human import InputState, glide, jump
 from .proxy import Proxy
 from .turnstile import ChallengeStatus, Turnstile
 from .waits import SETTLED, Navigation, NetworkIdle
@@ -48,10 +49,14 @@ class AsyncPage(Actions):
         turnstile_timeout: float = 30.0,
         file_filter=None,
         dialogs="accept",
+        humanize: bool = False,
     ):
         if file_filter is not None and not callable(file_filter):
             raise TypeError("file_filter must be a function that takes a file:// address")
         self._cdp = cdp
+        # Input as a person gives it (see human.py); each input method can say otherwise.
+        self.humanize = bool(humanize)
+        self.input_state = InputState()  # Where the mouse is, what is held: frames share it.
         self.target_id = target
         self.session_id = session
         self.timeout = timeout
@@ -78,6 +83,10 @@ class AsyncPage(Actions):
         self._turnstile = Turnstile(self, turnstile_timeout) if auto_turnstile else None
         self._close_task: asyncio.Task | None = None
         self._wait_events: set[asyncio.Event] = set()
+
+    @property
+    def _top(self) -> "AsyncPage":
+        return self
 
     @property
     def challenge_status(self) -> ChallengeStatus:
@@ -499,19 +508,31 @@ class AsyncPage(Actions):
         timeout: float | None = None,
         idle_time: float = 0.5,
         max_inflight: int = 0,
+        humanize: bool | None = None,
     ) -> None:
         """Click the first matching element with the mouse, once it is visible.
 
         With `wait_navigation=True` it also waits for the page the click leads to.
         """
+        options = {"button": button, "count": count, "timeout": timeout, "humanize": humanize}
         if not wait_navigation:
-            await super().click(selector, button=button, count=count, timeout=timeout)
+            await super().click(selector, **options)
             return
         async with self.expect_navigation(
             wait_until=wait_until, timeout=timeout, idle_time=idle_time, max_inflight=max_inflight
         ):
             async with compat.timeout(self.timeout if timeout is None else timeout):
-                await super().click(selector, button=button, count=count, timeout=timeout)
+                await super().click(selector, **options)
+
+    async def mouse_move(self, x: float, y: float, *, humanize: bool | None = None) -> None:
+        """Move the mouse to a point of the page's window, in CSS pixels from its top-left
+        corner. With a button down (`mouse_down()`) this drags."""
+        x, y = round(x), round(y)
+        state = self.input_state
+        if not self._human(humanize):
+            await jump(self._input, state, x, y)
+            return
+        await glide(self._input, state, x, y, 40, await self._view())
 
     async def frame(
         self,
@@ -634,6 +655,10 @@ class AsyncFrame(Actions):
         self.parent = parent
         self._session = session
         self._world: tuple[int, int] | None = None  # (document generation, context id)
+
+    @property
+    def _top(self) -> AsyncPage:
+        return self.page
 
     @property
     def timeout(self) -> float:

@@ -125,7 +125,16 @@ _SESSION_OPTIONS = frozenset(
         "impersonate",
     }
 )
-_RENDER_ONLY = ("wait_for", "stop_when", "evaluate", "screenshot", "pdf", "viewport", "capture")
+_RENDER_ONLY = (
+    "wait_for",
+    "stop_when",
+    "evaluate",
+    "screenshot",
+    "pdf",
+    "viewport",
+    "capture",
+    "humanize",
+)
 # What Storage.setCookies accepts of a cookie record, such as one from `get_cookies()`.
 _COOKIE_FIELDS = frozenset(
     {
@@ -411,8 +420,11 @@ class AsyncSession:
         detect_blocks: bool = False,
         static_cache=None,
         dns=None,
+        humanize: bool = False,
     ):
         self._mode = _mode(mode)
+        # A person's input on open() pages, and a look around each page get() renders.
+        self._humanize = bool(humanize)
         self._wait_until = _wait_until(wait_until)
         self._blocked = _blocked(block_resources)
         self._block_urls = _urls(block_urls)
@@ -622,6 +634,7 @@ class AsyncSession:
             compile_spec(extract)  # A wrong spec fails here, before anything is sent.
         screenshot = options.pop("screenshot", False)
         pdf = bool(options.pop("pdf", False))
+        humanize = options.pop("humanize", None)
         if options:
             raise TypeError(f"Unknown request option(s): {', '.join(sorted(options))}")
 
@@ -645,6 +658,7 @@ class AsyncSession:
                 "pdf": pdf,
                 "viewport": viewport,
                 "capture": capture,
+                "humanize": humanize,
             }
             unusable = [name for name in _RENDER_ONLY if asked[name]]
             if mode == "status" and extract is not None and not unusable:
@@ -735,6 +749,10 @@ class AsyncSession:
             fetch_from=fetch_from,
             stop_when=stop_when,
             static_cache=self._static,
+            # Raw, status and http modes have no page to move over: there it does nothing.
+            humanize=mode not in EARLY
+            and mode != "http"
+            and bool(self._humanize if humanize is None else humanize),
         )
 
     async def request(
@@ -912,6 +930,10 @@ class AsyncSession:
                     await tab.wait()
                     if tab.early:
                         await tab.stop()  # What was asked for is there: the rest can go.
+                    if plan.humanize and not tab.bodyless:
+                        # A look around before reading, within this request's time; a
+                        # second is kept for reading the page.
+                        await tab.browse(budget.when() - 1.0)
             except TimeoutError:
                 if tab is None or not tab.committed:
                     message = f"No document from {plan.url} within {plan.timeout:g} s"
@@ -1240,6 +1262,7 @@ class AsyncSession:
         url: str | None = None,
         *,
         block_resources=("Image", "Media", "Font"),
+        humanize: bool | None = None,
         **goto,
     ):
         """A live page in this session's browser, to click, type, fill and read.
@@ -1249,7 +1272,8 @@ class AsyncSession:
         takes one of the browser's `max_pages` slots. Use it as a context manager, or call
         `close()`. With `url`, it is loaded first; `wait_until` and `timeout` apply to that.
         `block_resources` are never downloaded (images, media and fonts by default; pass
-        `()` for everything, as for faithful screenshots).
+        `()` for everything, as for faithful screenshots). `humanize` gives its input a
+        person's paths and timing; by default the session's setting.
 
         The page has `goto`, `click`, `type`, `press`, `fill`, `select`, `check`, `upload`,
         `hover`, `text`, `texts`, `attribute`, `title`, `evaluate`, `frame` and more: see
@@ -1309,6 +1333,7 @@ class AsyncSession:
                     on_close=release,
                     block_resources=blocked,
                     proxy=proxy,
+                    humanize=self._humanize if humanize is None else humanize,
                 )
                 await page._initialize(None)
                 await self._dress(page, identity, persona)

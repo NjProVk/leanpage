@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0
+
+### Added
+
+- `humanize=True`, for a session, an `AsyncBrowser`, one page or one call: input with a
+  person's paths and timing. The mouse travels to an element along a slightly bent path,
+  slow at both ends, and stops on a spot around its middle; buttons and keys stay down for a
+  moment; typing has an uneven rhythm and clicks into the field first; elements are scrolled
+  to with the wheel. Off by default, and without it input is as quick as before. See
+  docs/pages.md.
+- `get(url, humanize=True)` looks around a rendered page with the mouse and the wheel for one
+  to three seconds before reading it; nothing is clicked or typed. Also
+  `leanpage get --humanize`, and for `fetch` and `crawl`. See docs/sessions.md.
+- `key_down()` and `key_up()` hold a key until it is let go: a held modifier goes with the
+  clicks and keys that follow, and a held key pressed again repeats. `mouse_down()`,
+  `mouse_up()` and `mouse_move()` do the same for mouse buttons, for drags.
+
+### Changed
+
+- `type()` presses Shift for capitals and symbols, as a keyboard does. Before, they arrived
+  with the Shift flag set but without the Shift key.
+- A mouse button that is down reports a pressure of 0.5, as a mouse does, instead of 0, and
+  the mouse goes to whole pixels.
+
 ## 0.5.2
 
 ### Fixed

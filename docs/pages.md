@@ -58,7 +58,9 @@ has its buttons in the wrong places.
 
 Clicks, typing and hovering are real input events. The mouse goes to the middle of the
 element, after scrolling it into view, so the page's own handlers run and see `isTrusted`
-events, as with a person at the keyboard.
+events, as with a person at the keyboard. Capitals and symbols are typed with Shift down, as on
+a US keyboard, and a mouse button that is down reports the pressure a mouse does. For a
+person's paths and timing as well, see [Like a person](#like-a-person-humanize).
 
 | Method | Does |
 | --- | --- |
@@ -72,6 +74,9 @@ events, as with a person at the keyboard.
 | `upload(selector, *paths)` | Chooses files for an `<input type=file>` |
 | `focus(selector)` | Gives it the focus |
 | `scroll(selector)` / `scroll(dy=600)` | Scrolls an element into view, or the document by some pixels |
+| `key_down(key)`, `key_up(key)` | Presses one key and keeps it down until `key_up()`. See [Holding keys and buttons](#holding-keys-and-buttons) |
+| `mouse_down(selector=None, button="left")`, `mouse_up(selector=None)` | Presses a mouse button on an element, or where the mouse is, and keeps it down until `mouse_up()` |
+| `mouse_move(x, y)` | Moves the mouse to a point of the window, in CSS pixels from its top-left corner (pages only) |
 | `wait_for(selector, visible=False, hidden=False)` | Waits until an element exists, is visible, or is gone |
 
 Every method that looks for an element waits for it up to the page's timeout; `timeout=`
@@ -80,6 +85,66 @@ changes that for one call. A missing element raises `TimeoutError`; a wrong one,
 
 The middle button in Chromium starts its scroll-by-mouse mode, which takes the following
 mouse movements for itself; use it only when that is what you want.
+
+## Holding keys and buttons
+
+`key_down()` and `mouse_down()` press and leave it at that; `key_up()` and `mouse_up()` let go,
+whenever you call them:
+
+```python
+page.key_down("Shift")
+page.click("#row-1")
+page.click("#row-5")            # Shift+clicks: the modifier goes with what follows
+page.key_up("Shift")
+
+page.key_down("ArrowDown")
+page.key_down("ArrowDown")      # a key that is down again repeats, as a held key does
+page.key_up("ArrowDown")
+
+page.mouse_down("#slider .handle")
+page.mouse_move(640, 300)       # with the button down: a drag
+page.mouse_up()                 # or mouse_up("#drop-zone"), dragging there first
+```
+
+Keys have the names `press()` takes, one at a time: `"Shift"`, `"Control"`, `"Alt"`, `"Meta"`,
+`"a"`, `"Enter"`, `"ArrowDown"`. The mouse methods take `button="left"`, `"right"` or
+`"middle"`. Without a selector they act where the mouse is, so the mouse must have been on the
+page before. Dragging works for sliders and canvases, which follow the mouse, and for HTML drag
+and drop (`draggable` elements), which gets its `dragstart`, `dragover` and `drop`.
+
+## Like a person: `humanize`
+
+```python
+with Session(humanize=True) as session:
+    with session.open("https://example.com/login") as page:
+        page.type("#email", "me@example.com")     # clicked into, then typed with a rhythm
+        page.click("button[type=submit]")         # the mouse travels there first
+```
+
+`humanize` is set for a session, for one page (`session.open(url, humanize=True)`, or
+`page.humanize = True` at any time), for every page of `AsyncBrowser(humanize=True)`, or for one
+call: `page.click("#go", humanize=False)`. With it:
+
+- The mouse travels to an element along a slightly bent path, slow at both ends and quick in
+  between, a move per frame, and on long ways it sometimes goes a little past and comes back.
+  It stops on a spot around the middle of the element, a different one each time, and stays
+  where it is when it is on the element already.
+- A button stays down for 50 to 130 ms, after a short pause to aim. Keys stay down for 30 to
+  200 ms, and the pauses between them vary around 0.12 s, longer after a word; `delay=` sets
+  that average.
+- `type()` gives the field the focus with a click, unless it has it already, and types at the
+  end of what it holds.
+- Elements are scrolled to with the wheel, a few notches of 100 pixels at a time, until they
+  are well inside the window; `scroll(dy=...)` turns the wheel too. When the wheel cannot bring
+  an element into view (it is in a box that scrolls on its own, off to a side, or in a frame),
+  it is scrolled into view directly.
+
+It takes time: a click about half a second, typing about five characters a second, scrolling
+far down a long page a few seconds. Without it nothing changes and input is as quick as before.
+`fill()` and `select()` set their values directly either way, as autofill does.
+
+`humanize` changes how input looks to the page. Whether a site's bot protection lets a visit
+through also depends on the address, the browser and much else.
 
 ## Dialogs
 

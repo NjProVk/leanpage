@@ -43,6 +43,9 @@ def _parser() -> argparse.ArgumentParser:
     get.add_argument("--wait-for", metavar="CSS", help="wait until this selector appears")
     get.add_argument("--stop-when", metavar="CSS",
                      help="read the page as soon as this selector matches; stop the rest")  # fmt: skip
+    get.add_argument("--humanize", action="store_true",
+                     help="look around the page with the mouse and wheel, as a person does, "
+                          "before reading it")  # fmt: skip
     get.add_argument("--retry", "--retries", dest="retry", type=int, default=0,
                      help="extra attempts on failure (0)")  # fmt: skip
     get.add_argument("--insecure", action="store_true", help="accept invalid TLS certificates")
@@ -181,6 +184,8 @@ def _get(args) -> int:
     request: dict = {"wait_for": args.wait_for, "evaluate": args.evaluate, "pdf": bool(args.pdf)}
     if args.stop_when:
         request["stop_when"] = args.stop_when
+    if args.humanize:
+        request["humanize"] = True
     if args.capture:
         request["capture"] = args.capture
     if args.extract:
@@ -302,6 +307,8 @@ def _write_lines(args, results, total: int | None) -> int:
         request["wait_for"] = args.wait_for
     if args.stop_when:
         request["stop_when"] = args.stop_when
+    if args.humanize:
+        request["humanize"] = True
     if args.capture:
         request["capture"] = args.capture
     if args.extract:
@@ -623,6 +630,8 @@ def _many_options(command) -> None:
     command.add_argument("--insecure", action="store_true")
     command.add_argument("--wait-for", metavar="CSS")
     command.add_argument("--stop-when", metavar="CSS")
+    command.add_argument("--humanize", action="store_true",
+                         help="look around each page with the mouse and wheel first; renders every page")  # fmt: skip
     command.add_argument("--capture", action="append", metavar="PATTERN",
                          help="add the page's own responses matching this to each line")  # fmt: skip
     command.add_argument("--text", action="store_true", help="add the page's HTML to each line")

@@ -78,6 +78,7 @@ Session(
     detect_blocks=False,
     static_cache=None,
     dns=None,
+    humanize=False,
 )
 ```
 
@@ -110,6 +111,7 @@ Session(
 | `detect_blocks` | Experimental, off by default. `True`: answers are checked for a bot protection's or rate limit's page; `response.blocked` names it. See [Blocks](#blocks-experimental). |
 | `static_cache` | `True`, or a `StaticCache` several sessions share: scripts, styles, fonts and images that never change are served from memory. See [A static cache](#a-static-cache). |
 | `dns` | DNS servers to look names up with instead of the system's: `"1.1.1.1"`, a list, or DNS over HTTPS, `"https://.../dns-query"`. See [proxies.md](proxies.md#dns-servers-of-your-own). |
+| `humanize` | `True`: pages from `open()` get a person's mouse paths and typing (see [pages.md](pages.md#like-a-person-humanize)), and every page `get()` renders is looked around with the mouse and the wheel before it is read. See [Looking around first](#looking-around-first). |
 | `impersonate` | Accepted and ignored, so that `curl_cffi` code runs unchanged. This is a real Chromium. |
 
 ## Requests
@@ -135,11 +137,12 @@ response = session.request("GET", url, ...)
 | `evaluate`, `screenshot`, `pdf` | See [capture.md](capture.md). |
 | `capture` | URL patterns (`*` wildcards) of the page's own requests whose responses to keep in `response.captured`. See [The page's own API calls](#the-pages-own-api-calls). |
 | `extract` | A spec of the fields to pick from the page; the result is `response.data`. See [parsing.md](parsing.md). |
+| `humanize` | Look around the page with the mouse and the wheel before reading it, or not, whatever the session says. See [Looking around first](#looking-around-first). |
 
 A `post` is a real browser navigation with that method and body, and `json=` is written as a
 page's script writes it with `JSON.stringify`. The URL must be `http` or `https`. `wait_for`,
-`stop_when`, `evaluate`, `screenshot`, `pdf`, `viewport` and `capture` need a rendered page; in
-raw, status and http mode they raise `ValueError` before anything is sent.
+`stop_when`, `evaluate`, `screenshot`, `pdf`, `viewport`, `capture` and `humanize` need a
+rendered page; in raw, status and http mode they raise `ValueError` before anything is sent.
 
 Every request option has a type hint: editors that understand `Unpack[RequestOptions]` complete
 the names and check the values.
@@ -346,6 +349,24 @@ results = session.get("https://search.example/?q=chrome", stop_when=".result")
 ```
 
 Raw mode waits for nothing but the response body, status mode for nothing but the headers.
+
+## Looking around first
+
+```python
+response = session.get("https://shop.example/item/1", humanize=True)
+```
+
+With `humanize=True`, for the session or for one request, a page that `get()` renders is not
+read the moment it is ready. The mouse first comes in and moves to two or three places on the
+page along a hand's paths, with pauses, and the wheel turns a notch or a few. Nothing is
+clicked and nothing is typed. Some bot protections record the mouse and the wheel on the pages
+they guard; a visit without any is one of the signs they weigh. When the visit leads to another
+document, as a challenge page that reloads does, that document is read once it is ready.
+
+It costs one to three seconds a page, inside the request's `timeout`: a second is kept for
+reading the page, and the visit is cut short to fit. In raw, status and http mode there is no
+page: `humanize` from the session does nothing there, and asked for one request it raises
+`ValueError`. With `mode="auto"` a request with `humanize=True` is rendered.
 
 ## Timeouts
 

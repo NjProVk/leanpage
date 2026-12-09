@@ -44,3 +44,4 @@ class RequestOptions(TypedDict, total=False):
     retries: int | Retry
     impersonate: str
     fetch_from: str
+    humanize: bool

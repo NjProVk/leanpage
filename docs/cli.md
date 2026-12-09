@@ -77,6 +77,7 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | `--no-redirects` | Return a redirect as it is instead of following it. |
 | `--wait-for CSS` | Wait until this selector appears. |
 | `--stop-when CSS` | Read the page as soon as this selector matches and stop the rest of its loading. |
+| `--humanize` | Look around the page with the mouse and the wheel, as a person does, before reading it. See [sessions.md](sessions.md#looking-around-first). |
 | `--timeout SECONDS` | Per attempt. Default 30. |
 | `--retry N`, `--retries N` | Extra attempts on failure. Default 0. |
 | `--proxy PROXY` | One proxy. Default: `$LEANPAGE_PROXY`. |
@@ -93,8 +94,8 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | `--capture PATTERN` | Print the page's own responses whose URL matches (`*` wildcards) as JSON instead of the HTML. Repeatable. |
 | `--extract SPEC` | Print what an extraction spec found, as JSON. The spec is JSON or a `.json` file; see [parsing.md](parsing.md). |
 
-`--eval`, `--screenshot`, `--pdf`, `--viewport`, `--capture`, `--wait-for` and `--stop-when` need a
-rendered page: with `--mode raw`, `status` or `http` they end with exit code 2 before anything
+`--eval`, `--screenshot`, `--pdf`, `--viewport`, `--capture`, `--wait-for`, `--stop-when` and
+`--humanize` need a rendered page: with `--mode raw`, `status` or `http` they end with exit code 2 before anything
 is loaded.
 
 A line on stderr reports what happened:
@@ -132,7 +133,8 @@ cat urls.txt | leanpage fetch - --proxy-file proxies.txt --retries 2
 ```
 
 The default mode is `auto`. `--text` adds the HTML, `--capture PATTERN` the page's own API
-responses, `--extract SPEC` the fields a spec picks (as `data`). Progress goes to standard error. The exit code is 0 when every address loaded, 1
+responses, `--extract SPEC` the fields a spec picks (as `data`), `--humanize` renders every page
+and looks around it first. Progress goes to standard error. The exit code is 0 when every address loaded, 1
 otherwise.
 
 ## `leanpage crawl URL`
@@ -155,7 +157,7 @@ leanpage crawl https://example.com/ --scope domain --deny "*/login*" --robots --
 | `--robots` | Keep to the site's robots.txt, its Crawl-delay and `nofollow` pages. Off by default. |
 
 Every option of `fetch` works too: `--mode` (default `auto`), `--concurrency`, proxies,
-`--extract`, `--capture`, `--text`, `--stop-when`. The last line on stderr counts the pages and
+`--extract`, `--capture`, `--text`, `--stop-when`, `--humanize`. The last line on stderr counts the pages and
 the failures. See [sessions.md](sessions.md#crawling-a-site).
 
 ## `leanpage api URL`

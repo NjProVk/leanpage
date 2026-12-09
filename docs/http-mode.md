@@ -27,7 +27,7 @@ The browser and http mode share one cookie jar: cookies a page set are sent by h
 cookies an http-mode answer sets are in the browser for the next rendered page. Retries,
 proxy pools, rate limits, `extract=`, `debug_dir` and `dev_cache` work as in the other modes.
 Options that need a rendered page (`wait_for`, `stop_when`, `evaluate`, `capture`,
-`screenshot`, `pdf`, `viewport`) are refused.
+`screenshot`, `pdf`, `viewport`, `humanize`) are refused.
 
 ## What is the same as in Chrome
 

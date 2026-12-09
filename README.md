@@ -354,7 +354,12 @@ page.dialogs = "dismiss"                        # default "accept"; or a functio
 
 | Reading | Input |
 | --- | --- |
-| `title()`, `url`, `text(sel)`, `texts(sel)`, `count(sel)`, `attribute(sel, name)`, `value(sel)`, `content()`, `evaluate(js)`, `screenshot()` | `click(sel, button=, count=)`, `type(sel, text, delay=)`, `press(sel, "Control+a")`, `fill`, `select`, `check`, `uncheck`, `upload`, `hover`, `focus`, `scroll`, `wait_for(sel, visible=, hidden=)` |
+| `title()`, `url`, `text(sel)`, `texts(sel)`, `count(sel)`, `attribute(sel, name)`, `value(sel)`, `content()`, `evaluate(js)`, `screenshot()` | `click(sel, button=, count=)`, `type(sel, text, delay=)`, `press(sel, "Control+a")`, `fill`, `select`, `check`, `uncheck`, `upload`, `hover`, `focus`, `scroll`, `key_down`, `key_up`, `mouse_down`, `mouse_up`, `mouse_move`, `wait_for(sel, visible=, hidden=)` |
+
+With `humanize=True`, for the session, one page or one call, input takes a person's paths and
+time: the mouse travels to an element along a slightly bent path and stops somewhere around its
+middle, buttons and keys stay down for a moment, typing has a rhythm, and pages scroll with the
+wheel. `key_down()` and `mouse_down()` hold a key or a button until `key_up()` and `mouse_up()`.
 
 All of it is in [docs/pages.md](https://github.com/NjProVk/leanpage/blob/main/docs/pages.md).
 
@@ -379,7 +384,12 @@ Session(privacy=True)                                   # a generated profile
 Session(privacy=True, seed=42)                          # the same profile every time
 Session(timezone="auto", proxy=pool)                    # each proxy's own timezone
 Session(timezone="Europe/Berlin", locale="de-DE")       # just these two
+Session(humanize=True)                                  # mouse and wheel move on each page first
 ```
+
+With `humanize=True` every page `get()` renders is looked around with the mouse and the wheel,
+one to three seconds, before it is read; nothing is clicked or typed. Some bot protections
+record that movement on the pages they guard.
 
 `timezone="auto"` asks, once per proxy and through that proxy, a public service which
 timezone the proxy's address is in. Timezone, language, CPU count and screen are native
@@ -540,7 +550,7 @@ here):
 
 ```json
 {
-  "leanpage": "0.5.2",
+  "leanpage": "0.6.0",
   "browser": "/home/app/.cache/leanpage/browsers/chrome-158.0.8127.107-linux64/chrome-linux64/chrome",
   "sandbox": "on",
   "shared_memory": "ok",

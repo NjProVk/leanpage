@@ -97,6 +97,13 @@ def test_get_prints_html_and_saves_captures(tmp_path):
         assert done.returncode == 0 and "via anna@" in done.stderr
 
 
+def test_get_humanize_looks_around_before_printing():
+    with Served() as origin:
+        done = cli("get", origin.url("/watch"), "--humanize")
+    assert done.returncode == 0, done.stderr
+    assert '"pointermove"' in done.stdout and '"wheel"' in done.stdout
+
+
 def test_exit_codes_tell_what_happened():
     with Served() as origin:
         missing = cli("get", origin.url("/status/404"))

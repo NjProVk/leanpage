@@ -82,6 +82,9 @@ with Browser(headless=True) as browser:
 - Typing, keys, selects, checkboxes, file uploads, hovering, dialogs and frames (also from
   other sites, in processes of their own): see [pages.md](pages.md). Pages from
   `session.open()` have the same methods.
+- `Browser(humanize=True)` gives every page a person's mouse paths, clicks and typing, and
+  keys and buttons can be held with `key_down()` and `mouse_down()`: see
+  [pages.md](pages.md#like-a-person-humanize).
 
 Images, media and fonts are blocked by default. For faithful screenshots pass
 `block_resources=()`.

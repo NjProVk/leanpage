@@ -358,6 +358,31 @@ document.querySelector('#file').addEventListener('change', e => {{
 <iframe id="other" name="other" src="{other}/inner?other" width="420" height="220"></iframe>
 </body></html>"""
             return _response(200, page.encode(), [html])
+        if path == "/watch":  # Records every trusted input event, as a site's sensor would.
+            page = b"""<!doctype html><html><head><title>Watch</title></head>
+<body style="margin:0">
+<button id="target" style="position:absolute;left:300px;top:200px;width:121px;height:41px"
+  >Go</button>
+<input id="field" style="position:absolute;left:300px;top:300px">
+<button id="far" style="position:absolute;left:300px;top:2400px"
+  onclick="this.textContent = 'far clicked'">far</button>
+<pre id="seen"></pre><div style="height:4000px"></div>
+<script>
+window.seen = [];
+const counts = {};
+for (const type of ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mouseup',
+                    'click', 'keydown', 'keyup', 'wheel']) {
+  addEventListener(type, e => {
+    if (!e.isTrusted) return;
+    seen.push({type, t: e.timeStamp, x: e.clientX, y: e.clientY, buttons: e.buttons,
+               pressure: e.pressure ?? null, key: e.key ?? null, shift: e.shiftKey,
+               repeat: e.repeat ?? null, dy: e.deltaY ?? null, target: e.target.id || ''});
+    counts[type] = (counts[type] || 0) + 1;
+    document.querySelector('#seen').textContent = JSON.stringify(counts);
+  }, true);
+}
+</script></body></html>"""
+            return _response(200, page, [html])
         if path == "/inner":
             page = b"""<!doctype html><html><head><title>Inner</title></head>
 <body style="margin:0"><input id="field"><button id="press"

@@ -59,6 +59,7 @@ class AsyncBrowser:
         file_filter=None,
         dialogs="accept",
         dns=None,
+        humanize: bool = False,
     ):
         if timeout <= 0 or concurrency < 1:
             raise ValueError("timeout and concurrency must be positive")
@@ -76,6 +77,8 @@ class AsyncBrowser:
             Fingerprint.generate(seed, protection=protection) if privacy else None
         )
         self.proxy = Proxy.parse(proxy) if proxy else None
+        # Pages give input with a person's paths and timing; each page can change it.
+        self.humanize = bool(humanize)
         # DNS servers instead of the system's: "1.1.1.1", a list, or "https://.../dns-query".
         self.resolver = Resolver(dns) if dns else None
         self._relay: Relay | None = None  # Only in a pool: the pool's processes are shared.
@@ -358,6 +361,7 @@ class AsyncBrowser:
             turnstile_timeout=self.turnstile_timeout,
             file_filter=self.file_filter,
             dialogs=self.dialogs,
+            humanize=self.humanize,
         )
         try:
             await page._initialize(self.fingerprint, self.init_scripts, identity)

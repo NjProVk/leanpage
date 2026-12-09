@@ -89,6 +89,18 @@ class _Blocking:
     def scroll(self, selector=None, **kwargs):
         return self._run(self._target.scroll(selector, **kwargs))
 
+    def key_down(self, key):
+        return self._run(self._target.key_down(key))
+
+    def key_up(self, key):
+        return self._run(self._target.key_up(key))
+
+    def mouse_down(self, selector=None, **kwargs):
+        return self._run(self._target.mouse_down(selector, **kwargs))
+
+    def mouse_up(self, selector=None, **kwargs):
+        return self._run(self._target.mouse_up(selector, **kwargs))
+
     def frame(self, selector=None, **kwargs):
         return Frame(self._owner, self._run(self._target.frame(selector, **kwargs)))
 
@@ -120,6 +132,17 @@ class Page(_Blocking):
     @property
     def url(self):
         return self._page.url
+
+    @property
+    def humanize(self):
+        return self._page.humanize
+
+    @humanize.setter
+    def humanize(self, value):
+        self._page.humanize = bool(value)
+
+    def mouse_move(self, x, y, **kwargs):
+        return self._run(self._page.mouse_move(x, y, **kwargs))
 
     @property
     def dialogs(self):

@@ -3,7 +3,8 @@
 A page and a frame differ only in where their scripts run and where their input goes; both
 are `Actions`. Clicks, typing and hovering are real input events sent to the page, at the
 place where the element is on screen, so they behave like a person's: the page's own
-handlers run, and a covered or off-screen element is scrolled to first.
+handlers run, and a covered or off-screen element is scrolled to first. With `humanize`
+they also take a person's time and paths (see human.py).
 """
 
 import asyncio
@@ -13,8 +14,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import compat
+from . import compat, human
 from .errors import JavaScriptError, LeanpageError
+from .human import InputState
 
 _groups = itertools.count(1)
 
@@ -75,6 +77,23 @@ def _key(name: str) -> tuple[str, str, int, str] | None:
     return name, code, key_code, name
 
 
+def _needs_shift(char: str) -> bool:
+    """Whether a US keyboard types this character with Shift down."""
+    return bool(char) and _key(char) is not None and (char in _SHIFTED or char.isupper())
+
+
+def _inside(point: tuple[float, float], quad: list[float]) -> bool:
+    """Whether a point lies on a box given by its four corners."""
+    x, y = point
+    corners = list(zip(quad[0::2], quad[1::2], strict=True))
+    sides = set()
+    for (ax, ay), (bx, by) in zip(corners, corners[1:] + corners[:1], strict=True):
+        cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+        if cross:
+            sides.add(cross > 0)
+    return len(sides) <= 1
+
+
 def _script(template: str, **values) -> str:
     """Put JSON values into a script template; user data is never rewritten afterwards."""
     pattern = r"\b(?:" + "|".join(map(re.escape, values)) + r")\b"
@@ -86,8 +105,9 @@ class Actions:
 
     A subclass provides `timeout`, `evaluate()`, `_object()` (an element's remote object in
     its JavaScript world), `_send()` (a protocol command where its document lives),
-    `_input()` (an input event for the whole page) and `_offset()` (where its document's
-    top-left corner is on the page).
+    `_input()` (a command for the whole page: input goes there), `_offset()` (where its
+    document's top-left corner is on the page) and `_top` (the page, which keeps
+    `humanize` and the `input_state` its frames share).
     """
 
     timeout: float
@@ -195,29 +215,136 @@ class Actions:
 
     # Input.
 
-    async def _point(self, selector: str, group: str) -> tuple[float, float]:
-        """Where to click the first matching element, on the page, after scrolling to it."""
+    @property
+    def _top(self) -> Any:
+        """The page this document belongs to: the page itself, or the page of a frame."""
+        raise NotImplementedError
+
+    @property
+    def _state(self) -> InputState:
+        return self._top.input_state
+
+    def _human(self, humanize: bool | None) -> bool:
+        return bool(self._top.humanize if humanize is None else humanize)
+
+    async def _view(self) -> tuple[float, float]:
+        """The size of the page's window, in CSS pixels."""
+        view = (await self._input("Page.getLayoutMetrics", {}))["cssVisualViewport"]
+        return view["clientWidth"], view["clientHeight"]
+
+    async def _found(self, selector: str, group: str) -> str:
         found = await self._object(f"document.querySelector({json.dumps(selector)})", group)
         if found is None:
             raise LeanpageError(f"No element matches {selector!r}")
-        await self._send("DOM.scrollIntoViewIfNeeded", {"objectId": found})
-        await self._settled()
+        return found
+
+    async def _quad(self, found: str) -> list[float] | None:
+        """The element's box on the page, as four corners, or None when it has no area."""
         quads = (await self._send("DOM.getContentQuads", {"objectId": found}))["quads"]
         for quad in quads:
             xs, ys = quad[0::2], quad[1::2]
             if max(xs) - min(xs) >= 1 and max(ys) - min(ys) >= 1:
                 left, top = await self._offset()
-                return left + sum(xs) / 4, top + sum(ys) / 4
-        raise LeanpageError(f"The element {selector!r} has no area to click")
+                return [value + (top if index % 2 else left) for index, value in enumerate(quad)]
+        return None
+
+    async def _point(
+        self, selector: str, group: str, like_a_person: bool = False
+    ) -> tuple[int, int, list[float]]:
+        """Where the mouse goes on the first matching element, after scrolling to it, and
+        the element's box. The middle; with humanize, somewhere around the middle of the
+        part that shows, after turning the wheel to it."""
+        found = await self._found(selector, group)
+        if like_a_person and self._top is self:
+            await self._wheel_into_view(found)
+        else:
+            await self._send("DOM.scrollIntoViewIfNeeded", {"objectId": found})
+        await self._settled()
+        quad = await self._quad(found)
+        if quad is None:
+            raise LeanpageError(f"The element {selector!r} has no area to click")
+        xs, ys = quad[0::2], quad[1::2]
+        if not like_a_person:
+            return round(sum(xs) / 4), round(sum(ys) / 4), quad
+        width, height = await self._view()
+        if min(xs) < 0 or min(ys) < 0 or max(xs) > width or max(ys) > height:
+            left, top = max(min(xs), 0), max(min(ys), 0)
+            right, bottom = max(min(max(xs), width), left + 1), max(min(max(ys), height), top + 1)
+            quad = [left, top, right, top, right, bottom, left, bottom]
+        x, y = human.spot(quad, self._state.random)
+        return x, y, quad
+
+    async def _mouse_in(self, width: float, height: float) -> None:
+        """Make sure the mouse is over the page's window, as it is when a person scrolls."""
+        state = self._state
+        x, y = state.position or (-1, -1)
+        if 0 <= x < width and 0 <= y < height:
+            return
+        x, y = human.entry((width, height), (width / 2, height / 2), state.random)
+        if state.position is None:
+            await human.jump(self._input, state, x, y)  # Where the mouse is first seen.
+        else:
+            await human.glide(self._input, state, x, y, 200, (width, height))
+
+    async def _still(self, found: str) -> None:
+        """Wait until a scroll has come to rest: the element stops moving."""
+        last = None
+        for _ in range(20):
+            await asyncio.sleep(0.05)
+            quad = await self._quad(found)
+            if quad == last:
+                return
+            last = quad
+
+    async def _wheel_into_view(self, found: str) -> None:
+        """Turn the wheel until the element is in the window, as a person scrolls to it.
+        When the wheel does not bring it (it is off to a side, or in a box that scrolls on
+        its own), it is scrolled into view directly, as without humanize."""
+        state = self._state
+        width, height = await self._view()
+        await self._mouse_in(width, height)
+        before = None
+        for _ in range(4):
+            quad = await self._quad(found)
+            if quad is None:
+                break
+            xs, ys = quad[0::2], quad[1::2]
+            top, bottom = min(ys), max(ys)
+            if min(xs) < 0 or max(xs) > width:
+                break
+            if (top >= 0 and bottom <= height) or (top < 0 and bottom > height):
+                return  # In view, or taller than the window and filling it.
+            if (top, bottom) == before:
+                break  # The wheel does not move it.
+            before = (top, bottom)
+            goal = height * state.random.uniform(0.3, 0.6)
+            await human.turn_wheel(self._input, state, (top + bottom) / 2 - goal)
+            await self._still(found)
+        await self._send("DOM.scrollIntoViewIfNeeded", {"objectId": found})
+
+    async def _reach(self, selector: str, like_a_person: bool) -> None:
+        """Bring the mouse onto the first matching element: straight to its middle, or
+        along a hand's path to some point of it. A person's mouse that is on the element
+        already stays where it is."""
+        group = f"leanpage-{next(_groups)}"
+        try:
+            x, y, quad = await self._point(selector, group, like_a_person)
+        finally:
+            await self._release(group)
+        state = self._state
+        if not like_a_person:
+            await human.jump(self._input, state, x, y)
+            return
+        if state.position is not None and _inside(state.position, quad):
+            return
+        width = max(quad[0::2]) - min(quad[0::2])
+        await human.glide(self._input, state, x, y, width, await self._view())
 
     async def _release(self, group: str) -> None:
         try:
             await self._send("Runtime.releaseObjectGroup", {"objectGroup": group}, timeout=2)
         except (LeanpageError, TimeoutError):
             pass  # The document went away, and its objects with it.
-
-    async def _mouse(self, kind: str, x: float, y: float, **extra) -> None:
-        await self._input("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **extra})
 
     async def click(
         self,
@@ -226,37 +353,115 @@ class Actions:
         button: str = "left",
         count: int = 1,
         timeout: float | None = None,
+        humanize: bool | None = None,
     ) -> None:
         """Click the first matching element with the mouse, once it is visible.
 
-        `button` is "left", "right" or "middle"; `count=2` is a double click.
+        `button` is "left", "right" or "middle"; `count=2` is a double click. With
+        `humanize` (by default the page's setting) the mouse travels to the element and
+        the button stays down for a moment, as a person's does.
         """
-        if button not in {"left", "right", "middle"}:
+        if button not in human.BUTTONS:
             raise ValueError('button must be "left", "right" or "middle"')
         await self.wait_for(selector, visible=True, timeout=timeout)
-        group = f"leanpage-{next(_groups)}"
-        try:
-            x, y = await self._point(selector, group)
-        finally:
-            await self._release(group)
-        await self._mouse("mouseMoved", x, y)
+        like_a_person = self._human(humanize)
+        await self._reach(selector, like_a_person)
+        state = self._state
         for click in range(1, count + 1):
-            for kind in ("mousePressed", "mouseReleased"):
-                await self._mouse(kind, x, y, button=button, clickCount=click)
+            if like_a_person:
+                await asyncio.sleep(state.random.uniform(0.05, 0.16))
+            await human.press(self._input, state, button, click)
+            if like_a_person:
+                await asyncio.sleep(state.random.uniform(0.05, 0.13))
+            await human.release(self._input, state, button, click)
 
-    async def hover(self, selector: str, *, timeout: float | None = None) -> None:
+    async def hover(
+        self, selector: str, *, timeout: float | None = None, humanize: bool | None = None
+    ) -> None:
         """Move the mouse over the first matching element."""
         await self.wait_for(selector, visible=True, timeout=timeout)
-        group = f"leanpage-{next(_groups)}"
-        try:
-            x, y = await self._point(selector, group)
-        finally:
-            await self._release(group)
-        await self._mouse("mouseMoved", x, y)
+        await self._reach(selector, self._human(humanize))
+
+    async def mouse_down(
+        self,
+        selector: str | None = None,
+        *,
+        button: str = "left",
+        timeout: float | None = None,
+        humanize: bool | None = None,
+    ) -> None:
+        """Press a mouse button and keep it down until `mouse_up()`: on the first matching
+        element, which the mouse goes to first, or where the mouse is."""
+        if button not in human.BUTTONS:
+            raise ValueError('button must be "left", "right" or "middle"')
+        like_a_person = self._human(humanize)
+        if selector is not None:
+            await self.wait_for(selector, visible=True, timeout=timeout)
+            await self._reach(selector, like_a_person)
+        elif self._state.position is None:
+            raise LeanpageError("The mouse is not on the page yet: give a selector or move it")
+        if like_a_person:
+            await asyncio.sleep(self._state.random.uniform(0.05, 0.16))
+        await human.press(self._input, self._state, button)
+
+    async def mouse_up(
+        self,
+        selector: str | None = None,
+        *,
+        button: str = "left",
+        timeout: float | None = None,
+        humanize: bool | None = None,
+    ) -> None:
+        """Let a mouse button go: over the first matching element, which the mouse goes to
+        with the button still down (a drag), or where the mouse is."""
+        if button not in human.BUTTONS:
+            raise ValueError('button must be "left", "right" or "middle"')
+        like_a_person = self._human(humanize)
+        if selector is not None:
+            await self.wait_for(selector, visible=True, timeout=timeout)
+            await self._reach(selector, like_a_person)
+        elif self._state.position is None:
+            raise LeanpageError("The mouse is not on the page yet: give a selector or move it")
+        if like_a_person:
+            await asyncio.sleep(self._state.random.uniform(0.04, 0.12))
+        await human.release(self._input, self._state, button)
 
     async def focus(self, selector: str, *, timeout: float | None = None) -> None:
         await self.wait_for(selector, timeout=timeout)
         await self.evaluate(_script("document.querySelector(SELECTOR).focus()", SELECTOR=selector))
+
+    async def _click_into(self, selector: str, timeout: float | None) -> None:
+        """Give an element the focus as a person does, with a click, unless it has it; the
+        caret then goes to the end of what the field holds."""
+        await self.wait_for(selector, timeout=timeout)
+        focused, visible = await self.evaluate(
+            _script(
+                """(() => {
+          const e = document.querySelector(SELECTOR);
+          const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+          return [document.activeElement === e,
+                  r.width > 0 && r.height > 0 && s.visibility !== 'hidden'];
+        })()""",
+                SELECTOR=selector,
+            )
+        )
+        if focused:
+            return
+        if not visible:
+            await self.focus(selector, timeout=timeout)
+            return
+        await self.click(selector, timeout=timeout, humanize=True)
+        await self.evaluate(
+            _script(
+                """(() => {
+          const e = document.querySelector(SELECTOR);
+          if ((e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement)
+              && typeof e.selectionStart === 'number' && e.value)
+            e.setSelectionRange(e.value.length, e.value.length);
+        })()""",
+                SELECTOR=selector,
+            )
+        )
 
     async def fill(self, selector: str, value: str, *, timeout: float | None = None) -> None:
         """Set the value of an input or textarea at once, as autofill does.
@@ -282,7 +487,9 @@ class Actions:
             )
         )
 
-    async def _key_event(self, kind: str, key: tuple, modifiers: int, text: bool) -> None:
+    async def _key_event(
+        self, kind: str, key: tuple, modifiers: int, text: bool, repeat: bool = False
+    ) -> None:
         name, code, key_code, typed = key
         params = {
             "type": kind,
@@ -293,13 +500,22 @@ class Actions:
         }
         if text and typed and not modifiers & 0b0111:  # Alt, Control, Meta: a shortcut.
             params |= {"text": typed, "unmodifiedText": typed}
+        if repeat:
+            params["autoRepeat"] = True
         await self._input("Input.dispatchKeyEvent", params)
 
-    async def press(self, selector: str | None, key: str, *, timeout: float | None = None) -> None:
+    async def press(
+        self,
+        selector: str | None,
+        key: str,
+        *,
+        timeout: float | None = None,
+        humanize: bool | None = None,
+    ) -> None:
         """Press a key or a combination on an element, or on whatever has the focus.
 
         Keys are named as in the browser: "Enter", "Tab", "Escape", "ArrowDown", "a",
-        "Control+a", "Shift+Tab".
+        "Control+a", "Shift+Tab". With `humanize` each key stays down for a moment.
         """
         if selector is not None:
             await self.focus(selector, timeout=timeout)
@@ -309,15 +525,60 @@ class Actions:
         last = _key(names[-1])
         if unknown or last is None:
             raise ValueError(f"Unknown key {key!r}")
-        modifiers = 0
+        like_a_person = self._human(humanize)
+        state = self._state
+        modifiers = state.modifiers
+        pressed = []
         for name in held:
+            if modifiers & _MODIFIERS[name]:
+                continue  # Held already, with key_down().
             modifiers |= _MODIFIERS[name]
+            pressed.append(name)
             await self._key_event("rawKeyDown", _NAMED_KEYS[name], modifiers, False)
+            if like_a_person:
+                await asyncio.sleep(state.random.uniform(0.04, 0.1))
         await self._key_event("keyDown" if last[3] else "rawKeyDown", last, modifiers, True)
+        if like_a_person:
+            await asyncio.sleep(human.key_hold(state.random))
         await self._key_event("keyUp", last, modifiers, False)
-        for name in reversed(held):
+        for name in reversed(pressed):
+            if like_a_person:
+                await asyncio.sleep(state.random.uniform(0.02, 0.08))
             modifiers &= ~_MODIFIERS[name]
             await self._key_event("keyUp", _NAMED_KEYS[name], modifiers, False)
+
+    async def key_down(self, key: str) -> None:
+        """Press one key and keep it down until `key_up()`: "Shift", "Control", "a", "Enter".
+
+        While a modifier is down, the clicks and keys that follow carry it (Shift and a
+        click is a Shift+click). Pressing a key that is down again repeats it, as a key
+        that is held does.
+        """
+        name = _ALIASES.get(key, key)
+        found = _key(name)
+        if found is None:
+            raise ValueError(f"Unknown key {key!r}: key_down() takes one key")
+        state = self._state
+        repeat = name in state.keys
+        state.keys.add(name)
+        if name in _MODIFIERS:
+            state.modifiers |= _MODIFIERS[name]
+            await self._key_event("rawKeyDown", found, state.modifiers, False, repeat)
+        else:
+            kind = "keyDown" if found[3] else "rawKeyDown"
+            await self._key_event(kind, found, state.modifiers, True, repeat)
+
+    async def key_up(self, key: str) -> None:
+        """Let go of a key that `key_down()` pressed."""
+        name = _ALIASES.get(key, key)
+        found = _key(name)
+        if found is None:
+            raise ValueError(f"Unknown key {key!r}: key_up() takes one key")
+        state = self._state
+        state.keys.discard(name)
+        if name in _MODIFIERS:
+            state.modifiers &= ~_MODIFIERS[name]
+        await self._key_event("keyUp", found, state.modifiers, False)
 
     async def type(
         self,
@@ -326,24 +587,51 @@ class Actions:
         *,
         delay: float = 0,
         timeout: float | None = None,
+        humanize: bool | None = None,
     ) -> None:
         """Type text key by key into an element, or into whatever has the focus.
 
-        Each character is a key press; `delay` seconds pass between them. Characters no US
-        keyboard has (Cyrillic, emoji) arrive as typed text without key events.
+        Each character is a key press, with Shift down for capitals and symbols as on a US
+        keyboard; `delay` seconds pass between them. Characters no US keyboard has
+        (Cyrillic, emoji) arrive as typed text without key events. With `humanize` the
+        element gets the focus by a click, keys stay down for a moment, and the pauses
+        vary around `delay` (around 0.12 s when it is 0).
         """
+        like_a_person = self._human(humanize)
         if selector is not None:
-            await self.focus(selector, timeout=timeout)
+            if like_a_person:
+                await self._click_into(selector, timeout)
+            else:
+                await self.focus(selector, timeout=timeout)
+        state = self._state
+        rng = state.random
+        shift = _NAMED_KEYS["Shift"]
+        shifted = False  # Shift is down for this text (and not held with key_down()).
         for index, char in enumerate(text):
-            if index and delay:
+            if index and like_a_person:
+                await asyncio.sleep(human.key_gap(rng, delay or None, text[index - 1]))
+            elif index and delay:
                 await asyncio.sleep(delay)
             key = _key("Enter" if char == "\n" else char)
             if key is None:
                 await self._input("Input.insertText", {"text": char})
                 continue
-            shift = 8 if char in _SHIFTED or char.isupper() else 0
-            await self._key_event("keyDown", key, shift, True)
-            await self._key_event("keyUp", key, shift, False)
+            if _needs_shift(char) and not shifted and not state.modifiers & 8:
+                await self._key_event("rawKeyDown", shift, state.modifiers | 8, False)
+                shifted = True
+                if like_a_person:
+                    await asyncio.sleep(rng.uniform(0.03, 0.09))
+            modifiers = state.modifiers | (8 if _needs_shift(char) else 0)
+            await self._key_event("keyDown", key, modifiers, True)
+            if like_a_person:
+                await asyncio.sleep(human.key_hold(rng))
+            await self._key_event("keyUp", key, modifiers, False)
+            following = text[index + 1] if index + 1 < len(text) else ""
+            if shifted and not _needs_shift(following):
+                if like_a_person:
+                    await asyncio.sleep(rng.uniform(0.02, 0.06))
+                await self._key_event("keyUp", shift, state.modifiers, False)
+                shifted = False
 
     async def select(
         self,
@@ -443,16 +731,35 @@ class Actions:
         finally:
             await self._release(group)
 
-    async def scroll(self, selector: str | None = None, *, dx: float = 0, dy: float = 0) -> None:
-        """Scroll an element into view, or scroll the document by `dx`/`dy` pixels."""
+    async def scroll(
+        self,
+        selector: str | None = None,
+        *,
+        dx: float = 0,
+        dy: float = 0,
+        humanize: bool | None = None,
+    ) -> None:
+        """Scroll an element into view, or the document by `dx`/`dy` pixels. With
+        `humanize` the wheel turns where the mouse is, in notches of 100 pixels."""
+        like_a_person = self._human(humanize)
         if selector is not None:
             group = f"leanpage-{next(_groups)}"
             try:
-                await self._point(selector, group)
+                await self._point(selector, group, like_a_person)
             finally:
                 await self._release(group)
             return
-        await self.evaluate(f"window.scrollBy({float(dx)}, {float(dy)})")
+        if not like_a_person:
+            await self.evaluate(f"window.scrollBy({float(dx)}, {float(dy)})")
+            return
+        await self._mouse_in(*await self._view())
+        if dy:
+            await human.turn_wheel(self._input, self._state, dy)
+        if dx:
+            await human.turn_wheel(self._input, self._state, dx, sideways=True)
+        # The page gets a wheel turn with its next frame, and scrolls smoothly after that:
+        # a moment for it to come to rest, as a person's next move waits for it too.
+        await asyncio.sleep(self._state.random.uniform(0.2, 0.35))
 
 
 def raise_for(reply: dict) -> dict:

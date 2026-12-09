@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import compat
+from . import compat, human
 from .engine import create
 from .errors import (
     BrowserClosedError,
@@ -160,6 +160,7 @@ class Plan:
     fetch_from: str | None = None  # mode="http": sent as a fetch() from this page.
     stop_when: str | None = None  # Read the page once this selector matches; stop the rest.
     static_cache: Any = None  # A StaticCache that serves and keeps scripts, styles, fonts.
+    humanize: bool = False  # Look around the page with the mouse and wheel before reading.
 
 
 class Tab:
@@ -187,6 +188,8 @@ class Tab:
         self._applied: dict = {}  # Settings in force on this target.
         self._script: str | None = None  # The id of the persona's script on this target.
         self._removers: list = []
+        # Where the mouse is on this tab: it stays there from one request to the next.
+        self.input_state = human.InputState()
         self._begin(None)
 
     def _begin(self, plan: Plan | None) -> None:
@@ -754,6 +757,19 @@ class Tab:
             if reply.get("result", {}).get("value") is True:
                 return
             await asyncio.sleep(0.05)
+
+    async def browse(self, until: float) -> None:
+        """Look around the page with the mouse and the wheel, as a person does before
+        reading it (humanize=True), until `until` on the event loop's clock at the latest.
+        Nothing is clicked or typed. When that leads to another document, that one is
+        read, once it is as the plan wants it."""
+        commits = len(self.commits)
+        with contextlib.suppress(ProtocolError):
+            view = (await self._send("Page.getLayoutMetrics"))["cssVisualViewport"]
+            size = (view["clientWidth"], view["clientHeight"])
+            await human.visit(self._send, self.input_state, size, until)
+        if len(self.commits) > commits and not self.early:
+            await self._done()
 
     async def stop(self) -> None:
         with contextlib.suppress(LeanpageError, TimeoutError):
