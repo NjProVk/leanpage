@@ -8,8 +8,8 @@ python -m leanpage <command> [options]      # the same, without the script on PA
 ## `leanpage install`
 
 Downloads Chrome for this machine: Google's "Chrome for Testing" builds, the regular Chrome
-packaged for automation, for Linux x64, Windows and macOS. Linux on ARM has none; install
-Chromium from the system's packages there.
+packaged for automation, for Linux (x64, and ARM64 from Chrome 153 on), Windows and macOS.
+Elsewhere, such as 32-bit ARM, install Chromium from the system's packages.
 
 ```bash
 leanpage install                  # current stable Chrome
@@ -19,6 +19,7 @@ leanpage install beta             # or dev, canary
 leanpage install --with-deps      # Linux: also the system libraries it needs (see below)
 leanpage install --list           # what is installed
 leanpage install --force          # download again
+leanpage install --shell          # chrome-headless-shell instead of Chrome (see below)
 ```
 
 Browsers go to `~/.cache/leanpage/browsers` on Linux, `%LOCALAPPDATA%\leanpage\browsers` on
@@ -33,6 +34,15 @@ command that installs them (Debian and Ubuntu), or runs it when it already runs 
 
 Chrome for Testing names itself only "Chromium" to pages; sessions report Chrome's own
 brand list for the same version, as for headless Chrome.
+
+`--shell` installs `chrome-headless-shell` instead: Chrome's old headless mode as a program of
+its own. Its download is smaller and it is a lighter program, but it only runs headless
+(`headless=False` shows no window), and its fingerprint differs from Chrome's: it lacks parts
+of the browser that pages can look for, so sites that check can tell it from a regular Chrome.
+Use it for sites that do not check, where start-up time and size matter. It is kept next to
+Chrome, in `chrome-headless-shell-<version>-<platform>`; sessions use the newest browser there
+of either kind, Chrome when both have the same version. Delete the shell's folder, or set
+`LEANPAGE_EXECUTABLE`, to go back.
 
 ## `leanpage doctor`
 

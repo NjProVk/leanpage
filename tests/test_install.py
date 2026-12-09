@@ -2,24 +2,28 @@
 
 import datetime
 import sys
+import zipfile
 
 import pytest
 
+import leanpage.cli as cli
 import leanpage.install as install
 from helpers import run
 from leanpage import AsyncSession, Response
 from leanpage.chromium import find_browser
 from leanpage.engine import as_chrome
 
+KEYS = ("linux64", "linux-arm64", "win64", "win32", "mac-x64", "mac-arm64")
 LISTING = {
     "channels": {
         "Stable": {
             "version": "158.0.8127.107",
             "downloads": {
-                "chrome": [
-                    {"platform": key, "url": f"https://example.invalid/{key}.zip"}
-                    for key in ("linux64", "win64", "win32", "mac-x64", "mac-arm64")
+                kind: [
+                    {"platform": key, "url": f"https://example.invalid/{kind}-{key}.zip"}
+                    for key in KEYS
                 ]
+                for kind in ("chrome", "chromedriver", "chrome-headless-shell")
             },
         }
     }
@@ -29,9 +33,84 @@ LISTING = {
 def test_channels_resolve_to_this_machines_download(monkeypatch):
     monkeypatch.setattr(install, "_fetch_json", lambda url: LISTING)
     monkeypatch.setattr(install, "platform_key", lambda: "linux64")
-    assert install.resolve("stable") == ("158.0.8127.107", "https://example.invalid/linux64.zip")
+    assert install.resolve("stable") == (
+        "158.0.8127.107",
+        "https://example.invalid/chrome-linux64.zip",
+    )
+    assert install.resolve("stable", shell=True) == (
+        "158.0.8127.107",
+        "https://example.invalid/chrome-headless-shell-linux64.zip",
+    )
     with pytest.raises(ValueError):
         install.resolve("newest")
+
+
+@pytest.mark.parametrize(
+    "system, machine, key",
+    [
+        ("linux", "x86_64", "linux64"),
+        ("linux", "aarch64", "linux-arm64"),
+        ("linux", "arm64", "linux-arm64"),
+        ("linux", "armv7l", None),  # 32-bit ARM: no builds.
+        ("win32", "AMD64", "win64"),
+        ("win32", "x86", "win32"),
+        ("darwin", "arm64", "mac-arm64"),
+        ("darwin", "x86_64", "mac-x64"),
+    ],
+)
+def test_platform_keys(monkeypatch, system, machine, key):
+    monkeypatch.setattr(install.sys, "platform", system)
+    monkeypatch.setattr(install.platform, "machine", lambda: machine)
+    assert install.platform_key() == key
+
+
+def test_linux_arm_resolves_to_its_own_build(monkeypatch):
+    monkeypatch.setattr(install, "_fetch_json", lambda url: LISTING)
+    monkeypatch.setattr(install, "platform_key", lambda: "linux-arm64")
+    assert install.resolve("stable")[1] == "https://example.invalid/chrome-linux-arm64.zip"
+    assert install.executable_path("chrome", "linux-arm64") == "chrome-linux-arm64/chrome"
+    assert (
+        install.executable_path("chrome-headless-shell", "win64")
+        == "chrome-headless-shell-win64/chrome-headless-shell.exe"
+    )
+
+
+def _archive(path, member: str) -> None:
+    with zipfile.ZipFile(path, "w") as bundle:
+        bundle.writestr(member, b"#!/bin/sh")
+
+
+@pytest.mark.parametrize(
+    "shell, member, folder",
+    [
+        (False, "chrome-linux-arm64/chrome", "chrome-158.0.8127.107-linux-arm64"),
+        # Older ARM archives name their folder as the x64 ones do: it is renamed.
+        (False, "chrome-linux64/chrome", "chrome-158.0.8127.107-linux-arm64"),
+        (
+            True,
+            "chrome-headless-shell-linux-arm64/chrome-headless-shell",
+            "chrome-headless-shell-158.0.8127.107-linux-arm64",
+        ),
+    ],
+)
+def test_install_unpacks_where_sessions_look(monkeypatch, tmp_path, shell, member, folder):
+    monkeypatch.setenv("LEANPAGE_BROWSERS_PATH", str(tmp_path))
+    monkeypatch.setattr(install, "_fetch_json", lambda url: LISTING)
+    monkeypatch.setattr(install, "platform_key", lambda: "linux-arm64")
+    fetched = []
+
+    def download(url, target, say):
+        fetched.append(url)
+        _archive(target, member)
+
+    monkeypatch.setattr(install, "_download", download)
+    executable = install.install("stable", shell=shell, say=lambda text: None)
+    kind = "chrome-headless-shell" if shell else "chrome"
+    assert fetched == [f"https://example.invalid/{kind}-linux-arm64.zip"]
+    assert executable == tmp_path / folder / install.executable_path(kind, "linux-arm64")
+    assert executable.is_file()
+    assert install.installed() == [("158.0.8127.107", executable)]
+    assert not [path for path in tmp_path.iterdir() if path.name.startswith(".")]
 
 
 def test_installed_browsers_come_before_the_systems(monkeypatch, tmp_path):
@@ -48,6 +127,39 @@ def test_installed_browsers_come_before_the_systems(monkeypatch, tmp_path):
     found = install.installed()
     assert [version for version, _ in found] == ["158.0.8127.107", "129.0.6668.58"]
     assert find_browser() == str(found[0][1])
+
+    # A headless shell counts too: the newest wins, and Chrome at the same version.
+    for version in ("158.0.8127.107", "160.0.8195.19"):
+        shell = install.executable_path("chrome-headless-shell", key)
+        executable = tmp_path / f"chrome-headless-shell-{version}-{key}" / shell
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"")
+    found = install.installed()
+    assert [version for version, _ in found] == [
+        "160.0.8195.19",
+        "158.0.8127.107",
+        "158.0.8127.107",
+        "129.0.6668.58",
+    ]
+    assert "headless-shell" in found[0][1].name and "headless-shell" not in found[1][1].name
+
+
+def test_the_install_command_passes_its_choices(monkeypatch, tmp_path, capsys):
+    asked = []
+
+    def fake(version, *, force=False, shell=False, say=print):
+        asked.append((version, force, shell))
+        return tmp_path / "chrome"
+
+    monkeypatch.setattr(install, "install", fake)
+    monkeypatch.setattr(cli, "missing_libraries", lambda executable: [])
+    for argv in (["install"], ["install", "beta", "--shell", "--force"]):
+        args = cli._parser().parse_args(argv)
+        assert cli._install(args) == cli.EXIT_OK
+    assert asked == [("stable", False, False), ("beta", True, True)]
+    with pytest.raises(SystemExit):
+        cli.main(["install", "--help"])
+    assert "fingerprint differs" in " ".join(capsys.readouterr().out.split())
 
 
 def test_outdated_browsers_are_named():
