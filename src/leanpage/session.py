@@ -135,6 +135,7 @@ _RENDER_ONLY = (
     "viewport",
     "capture",
     "humanize",
+    "shadow_dom",
 )
 # What Storage.setCookies accepts of a cookie record, such as one from `get_cookies()`.
 _COOKIE_FIELDS = frozenset(
@@ -422,12 +423,14 @@ class AsyncSession:
         static_cache=None,
         dns=None,
         humanize: bool = False,
+        shadow_dom: bool = False,
     ):
         self._mode = _mode(mode)
         # A person's input on open() pages, and a look around each page get() renders.
         self._humanize = bool(humanize)
         # With `seed`, each page and tab moves the mouse the same way on every run.
         self._seed = seed
+        self._shadow_dom = bool(shadow_dom)  # Pages read with their open shadow roots.
         self._seeds = itertools.count()
         self._wait_until = _wait_until(wait_until)
         self._blocked = _blocked(block_resources)
@@ -643,6 +646,7 @@ class AsyncSession:
         screenshot = options.pop("screenshot", False)
         pdf = bool(options.pop("pdf", False))
         humanize = options.pop("humanize", None)
+        shadow_dom = options.pop("shadow_dom", None)
         if options:
             raise TypeError(f"Unknown request option(s): {', '.join(sorted(options))}")
 
@@ -667,6 +671,7 @@ class AsyncSession:
                 "viewport": viewport,
                 "capture": capture,
                 "humanize": humanize,
+                "shadow_dom": shadow_dom,
             }
             unusable = [name for name in _RENDER_ONLY if asked[name]]
             if mode == "status" and extract is not None and not unusable:
@@ -758,6 +763,7 @@ class AsyncSession:
             stop_when=stop_when,
             static_cache=self._static,
             # Raw, status and http modes have no page to move over: there it does nothing.
+            shadow_dom=bool(self._shadow_dom if shadow_dom is None else shadow_dom),
             humanize=mode not in EARLY
             and mode != "http"
             and bool(self._humanize if humanize is None else humanize),

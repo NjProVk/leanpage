@@ -463,3 +463,19 @@ def test_without_native_blocking_fetch_blocks_the_addresses(monkeypatch):
         assert Tab.native_blocking is False
 
     run(scenario)
+
+
+def test_shadow_roots_come_flattened_into_the_page():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            plain = await session.get(origin.url("/shadow"))
+            assert "Shadow price 42" not in plain.text, "outerHTML leaves shadow roots out"
+            flat = await session.get(origin.url("/shadow"), shadow_dom=True)
+        text = flat.text
+        assert '<h2 id="inside"><span slot="title">Light title</span></h2>' in text
+        assert '<div class="price">Shadow price 42</div><b>light body</b>' in text
+        assert "<inner-part><i>nested</i></inner-part>" in text
+        assert 'lang="en"' in text and "<template" not in text
+        assert flat.title == "Cards"
+
+    run(scenario)

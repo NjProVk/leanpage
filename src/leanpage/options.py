@@ -45,3 +45,4 @@ class RequestOptions(TypedDict, total=False):
     impersonate: str
     fetch_from: str
     humanize: bool
+    shadow_dom: bool

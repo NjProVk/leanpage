@@ -89,6 +89,38 @@ _BODYLESS = {"net::ERR_ABORTED", "net::ERR_HTTP_RESPONSE_CODE_FAILURE"}
 
 # Chromium wraps JSON and plain text in <pre>, and XML in a viewer that keeps the source.
 _SNAPSHOT = """(() => {
+  // With shadow_dom: open shadow roots in their hosts' place, slots filled as rendered.
+  const flat = d => {
+    const roots = [];
+    const find = root => {
+      for (const element of root.querySelectorAll('*'))
+        if (element.shadowRoot) { roots.push(element.shadowRoot); find(element.shadowRoot); }
+    };
+    find(d);
+    if (!roots.length || !d.documentElement.getHTML) return d.documentElement.outerHTML;
+    const markup = d.documentElement.getHTML({shadowRoots: roots});
+    const copy = new DOMParser().parseFromString('<html>' + markup + '</html>', 'text/html');
+    for (const attribute of d.documentElement.attributes)
+      copy.documentElement.setAttribute(attribute.name, attribute.value);
+    const open = root => {
+      for (const template of root.querySelectorAll('template[shadowrootmode]')) {
+        const host = template.parentNode;
+        if (!host) continue;
+        open(template.content);
+        const light = [...host.childNodes].filter(node => node !== template);
+        for (const slot of template.content.querySelectorAll('slot')) {
+          const name = slot.getAttribute('name');
+          const taken = light.filter(node => name
+            ? node.nodeType === 1 && node.getAttribute('slot') === name
+            : !(node.nodeType === 1 && node.hasAttribute('slot')));
+          slot.replaceWith(...(taken.length ? taken : slot.childNodes));
+        }
+        host.replaceChildren(...template.content.childNodes);
+      }
+    };
+    open(copy);
+    return copy.documentElement.outerHTML;
+  };
   const d = document, type = d.contentType || '';
   const xml = d.getElementById('webkit-xml-viewer-source-xml');
   let text;
@@ -96,7 +128,7 @@ _SNAPSHOT = """(() => {
   else if (!/html|xml/.test(type))
     text = (d.querySelector('pre') || d.body || d.documentElement || {}).textContent || '';
   else text = (d.doctype ? new XMLSerializer().serializeToString(d.doctype) + '\\n' : '')
-    + (d.documentElement ? d.documentElement.outerHTML : '');
+    + (d.documentElement ? (SHADOW ? flat(d) : d.documentElement.outerHTML) : '');
   const entry = performance.getEntriesByType('navigation')[0];
   return {url: location.href, text, protocol: (entry && entry.nextHopProtocol) || ''};
 })()"""
@@ -188,6 +220,7 @@ class Plan:
     stop_when: str | None = None  # Read the page once this selector matches; stop the rest.
     static_cache: Any = None  # A StaticCache that serves and keeps scripts, styles, fonts.
     humanize: bool = False  # Look around the page with the mouse and wheel before reading.
+    shadow_dom: bool = False  # Open shadow roots go into the HTML, in their hosts' place.
 
 
 class Tab:
@@ -873,7 +906,12 @@ class Tab:
             try:
                 reply = await self._send(
                     "Runtime.evaluate",
-                    {"expression": _SNAPSHOT, "returnByValue": True},
+                    {
+                        "expression": _SNAPSHOT.replace(
+                            "SHADOW", "true" if self.plan.shadow_dom else "false"
+                        ),
+                        "returnByValue": True,
+                    },
                     timeout=15,
                 )
             except ProtocolError:

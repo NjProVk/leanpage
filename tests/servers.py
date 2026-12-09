@@ -393,6 +393,24 @@ for (const type of ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mou
 }
 </script></body></html>"""
             return _response(200, page, [html])
+        if path == "/shadow":  # Web components: content in open shadow roots, with slots.
+            page = b"""<!doctype html><html lang="en"><head><title>Cards</title></head><body>
+<my-card><span slot="title">Light title</span><b>light body</b></my-card>
+<script>
+customElements.define('my-card', class extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({mode: 'open'}).innerHTML = '<h2 id="inside"><slot name="title">'
+      + 'Fallback</slot></h2><div class="price">' + 'Shadow price ' + (40 + 2) + '</div>'
+      + '<slot></slot>'
+      + '<inner-part></inner-part>';
+  }
+});
+customElements.define('inner-part', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({mode: 'open'}).innerHTML = '<i>nested</i>'; }
+});
+</script></body></html>"""
+            return _response(200, page, [html])
         if path == "/watch-frame":  # A short page around a frame that scrolls on its own.
             page = b"""<!doctype html><html><body style="margin:0">
 <iframe id="box" src="/tall" style="position:absolute;left:400px;top:100px;border:0"
