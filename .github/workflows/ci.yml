@@ -41,16 +41,18 @@ jobs:
     continue-on-error: ${{ matrix.experimental || false }}
     strategy:
       fail-fast: false
+      # Every supported Python once at least; Linux x64 with the oldest, newest and most used.
+      # Windows 3.13 is what development runs on, so CI takes the two before it there.
       matrix:
         include:
           - { os: ubuntu-latest, python: "3.10" }
           # Also the integrations, whose tests are skipped where their tools are missing.
-          - { os: ubuntu-latest, python: "3.12", integrations: true }
+          - { os: ubuntu-latest, python: "3.13", integrations: true }
           - { os: ubuntu-latest, python: "3.14" }
           - { os: windows-latest, python: "3.11" }
-          - { os: windows-latest, python: "3.13" }
+          - { os: windows-latest, python: "3.12" }
           - { os: macos-latest, python: "3.13", experimental: true }
-          # GitHub's ARM runners have no Chrome: this job installs Chrome for Testing.
+          # Runs on Chrome for Testing for Linux ARM64, which `leanpage install` puts in place.
           - { os: ubuntu-24.04-arm, python: "3.13", experimental: true, install: true }
     steps:
       - uses: actions/checkout@v7
