@@ -802,7 +802,7 @@ class _Server:
             elif request.path == "/v2/crawl":
                 body = _object(request.body)
                 base = "http://" + request.headers.get("host", "127.0.0.1")
-                answer = self._crawls.start(body, self._new(None), base)
+                answer = self._crawls.start(body, lambda: self._new(None), base)
             else:
                 job, _, what = request.path[len("/v2/crawl/") :].partition("/")
                 job = unquote(job)

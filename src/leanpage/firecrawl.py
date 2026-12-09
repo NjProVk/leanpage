@@ -209,6 +209,13 @@ async def scrape(session, body: dict) -> dict:
     return {"success": True, "data": wanted.document(response, url)}
 
 
+def _host(url: str) -> str:
+    try:
+        return (urlsplit(url).hostname or "").lower()
+    except ValueError:  # A sitemap or a page can hold anything.
+        return ""
+
+
 def _without_query(url: str) -> str:
     parts = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
@@ -266,11 +273,11 @@ async def map_site(session, body: dict) -> dict:
             titles[_without_query(page.url) if plain else page.url] = page.title
     if sitemap != "skip":
         found += await _sitemap(session, url, options)
-    host = (urlsplit(url).hostname or "").lower()
+    host = _host(url)
     site = host.removeprefix("www.")
     links: dict[str, None] = {}
     for link in found:
-        there = (urlsplit(link).hostname or "").lower()
+        there = _host(link)
         if there == host or there == site or (subdomains and there.endswith("." + site)):
             links[_without_query(link) if plain else link] = None
     ordered = list(links)
@@ -380,8 +387,9 @@ class Crawls:
             raise Failure(404, f"There is no crawl {job_id!r}, or it has expired", "NOT_FOUND")
         return job
 
-    def start(self, body: dict, session, base: str) -> dict:
-        """Begin a crawl with `session`, which it closes when done; answer Firecrawl's job."""
+    def start(self, body: dict, new_session, base: str) -> dict:
+        """Begin a crawl in a session from `new_session()`, closed when the crawl ends; answer
+        Firecrawl's job. `base` is the address clients reach this server at."""
         self._expire()
         for name in ("prompt", "webhook"):
             if body.get(name):
@@ -392,6 +400,7 @@ class Crawls:
         running = sum(job.status == "scraping" for job in self._jobs.values())
         if running >= MAX_CRAWLS:
             raise Failure(429, f"{MAX_CRAWLS} crawls are running; wait for one", "TOO_MANY_CRAWLS")
+        session = new_session()
         job = _Job(url)
         self._jobs[job.id] = job
         job.task = asyncio.ensure_future(self._run(job, session, wanted, options))
