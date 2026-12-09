@@ -11,6 +11,7 @@ from leanpage import AsyncSession
 def test_stop_when_reads_the_page_as_soon_as_the_selector_matches():
     async def scenario(origin):
         async with AsyncSession() as session:
+            await session.start()  # Chrome's start is not what is timed here.
             started = time.perf_counter()
             early = await session.get(origin.url("/early"), stop_when=".hit")
             took = time.perf_counter() - started

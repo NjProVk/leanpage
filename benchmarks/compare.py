@@ -22,6 +22,7 @@ import argparse
 import asyncio
 import os
 import statistics
+import subprocess
 import sys
 import tempfile
 import threading
@@ -272,6 +273,28 @@ async def main(pages: int, concurrency: int, only: list[str] | None) -> list[tup
     return rows
 
 
+def versions() -> str:
+    """The versions of the packages compared, and of the Chrome they ran."""
+    from importlib import metadata
+
+    found = []
+    for name in ("leanpage", "playwright", "selenium", "crawlee", "curl_cffi"):
+        try:
+            found.append(f"{name} {metadata.version(name)}")
+        except metadata.PackageNotFoundError:
+            continue
+    try:
+        from leanpage.chromium import find_browser
+
+        reply = subprocess.run(
+            [find_browser(), "--version"], capture_output=True, text=True, timeout=30
+        )
+        found.append(reply.stdout.strip())
+    except Exception:  # Only a note: a browser that does not say its version is no failure.
+        pass
+    return ", ".join(part for part in found if part)
+
+
 def table(rows: list[tuple], pages: int, concurrency: int) -> str:
     header = ("tool", "start", "one by one", f"pages/s, {concurrency} at once", "memory")
     lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
@@ -279,7 +302,7 @@ def table(rows: list[tuple], pages: int, concurrency: int) -> str:
         cells = list(row) + [""] * (len(header) - len(row))
         lines.append("| " + " | ".join(cells) + " |")
     note = f"{pages} loads of a local test page per tool; see benchmarks/compare.py."
-    return "\n".join(lines) + "\n\n" + note + "\n"
+    return "\n".join(lines) + "\n\n" + note + "\n\n" + versions() + "\n"
 
 
 if __name__ == "__main__":
