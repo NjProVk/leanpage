@@ -57,7 +57,7 @@ from .response import Response, decode
 from .retry import RateLimit, Retry, is_transient
 from .staticcache import StaticCache
 from .staticcache import shared as shared_cache
-from .tab import BLOCKABLE, EARLY, LIFECYCLE, SCREEN, Plan, Tab, fold
+from .tab import _MATCHES, BLOCKABLE, EARLY, LIFECYCLE, SCREEN, Plan, Tab, fold
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
@@ -136,6 +136,8 @@ _RENDER_ONLY = (
     "capture",
     "humanize",
     "shadow_dom",
+    "scroll",
+    "collect",
 )
 # What Storage.setCookies accepts of a cookie record, such as one from `get_cookies()`.
 _COOKIE_FIELDS = frozenset(
@@ -647,6 +649,14 @@ class AsyncSession:
         pdf = bool(options.pop("pdf", False))
         humanize = options.pop("humanize", None)
         shadow_dom = options.pop("shadow_dom", None)
+        scroll = options.pop("scroll", None)
+        collect = options.pop("collect", None)
+        if (
+            scroll is not None
+            and scroll != "end"
+            and (isinstance(scroll, bool) or not isinstance(scroll, int) or scroll < 1)
+        ):
+            raise ValueError('scroll takes "end" or a number of screens, 1 or more')
         if options:
             raise TypeError(f"Unknown request option(s): {', '.join(sorted(options))}")
 
@@ -672,6 +682,8 @@ class AsyncSession:
                 "capture": capture,
                 "humanize": humanize,
                 "shadow_dom": shadow_dom,
+                "scroll": scroll,
+                "collect": collect,
             }
             unusable = [name for name in _RENDER_ONLY if asked[name]]
             if mode == "status" and extract is not None and not unusable:
@@ -764,6 +776,8 @@ class AsyncSession:
             static_cache=self._static,
             # Raw, status and http modes have no page to move over: there it does nothing.
             shadow_dom=bool(self._shadow_dom if shadow_dom is None else shadow_dom),
+            scroll=scroll,
+            collect=collect,
             humanize=mode not in EARLY
             and mode != "http"
             and bool(self._humanize if humanize is None else humanize),
@@ -928,6 +942,7 @@ class AsyncSession:
                 )
             started = time.perf_counter()
             complete = True
+            collected = None  # With collect=: what it matched.
             try:
                 async with compat.timeout(plan.timeout) as budget:
                     tab = await engine.checkout(context, lambda: Tab(cdp, context, proxy, self))
@@ -948,6 +963,11 @@ class AsyncSession:
                         # A look around before reading, within this request's time; a
                         # second is kept for reading the page.
                         await tab.browse(budget.when() - 1.0)
+                    if (plan.scroll or plan.collect) and not tab.bodyless:
+                        if plan.scroll:
+                            collected = await tab.scroll_through(budget.when() - 1.0)
+                        else:
+                            collected = await tab._value(_MATCHES, plan.collect) or []
             except TimeoutError:
                 if tab is None or not tab.committed:
                     message = f"No document from {plan.url} within {plan.timeout:g} s"
@@ -981,6 +1001,8 @@ class AsyncSession:
                     final, status, headers, text, elapsed, complete, mode=plan.mode, reason=reason
                 )
                 response.result = result
+                if collected is not None:
+                    response.collected = collected
                 if plan.extract is not None:
                     response.data = await tab.evaluate(compile_spec(plan.extract))
                 if plan.capture:

@@ -143,6 +143,7 @@ class Response:
         "attempts",
         "blocked",
         "captured",
+        "collected",
         "complete",
         "data",
         "elapsed",
@@ -185,6 +186,7 @@ class Response:
         self.result: Any = None
         self.data: Any = None
         self.captured: list[dict] = []
+        self.collected: list[str] = []  # With collect=: HTML of each match, in order.
         self.screenshot: bytes | None = None
         self.pdf: bytes | None = None
         self.history: list[Response] = []

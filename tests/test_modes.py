@@ -1,6 +1,7 @@
 """The four modes: fast and full pages, raw bytes, and the status code alone."""
 
 import asyncio
+import re
 import time
 from dataclasses import replace
 
@@ -477,5 +478,26 @@ def test_shadow_roots_come_flattened_into_the_page():
         assert "<inner-part><i>nested</i></inner-part>" in text
         assert 'lang="en"' in text and "<template" not in text
         assert flat.title == "Cards"
+
+    run(scenario)
+
+
+def test_scroll_loads_a_feed_and_collect_keeps_rows_a_list_drops():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            first = await session.get(origin.url("/feed"))
+            assert "item 10" in first.text and "item 11" not in first.text
+            fed = await session.get(origin.url("/feed"), scroll="end")
+            assert "item 50" in fed.text
+            rows = await session.get(origin.url("/feed?virtual"), scroll="end", collect=".item")
+            assert "item 50" in rows.text and "item 1<" not in rows.text, "the list dropped it"
+            texts = [re.sub("<[^>]+>", "", row) for row in rows.collected]
+            assert texts == [f"item {n}" for n in range(1, 51)]
+            two = await session.get(origin.url("/feed"), scroll=2)
+            assert "item 20" in two.text and "item 50" not in two.text
+            wheel = await session.get(origin.url("/feed"), scroll="end", humanize=True)
+            assert "item 50" in wheel.text, "with humanize the wheel scrolls"
+            with pytest.raises(ValueError):
+                await session.get(origin.url("/feed"), scroll=0)
 
     run(scenario)

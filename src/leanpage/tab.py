@@ -159,6 +159,10 @@ _APPEARS = """new Promise((resolve, reject) => {
 })"""
 
 
+_MOST_SCREENS = 40  # scroll="end" stops after this many screens however long the page is.
+_MATCHES = "selector => [...document.querySelectorAll(selector)].map(e => e.outerHTML)"
+
+
 def fold(*sources) -> dict[str, tuple[str, str]]:
     """Merge header mappings case-insensitively; later sources win."""
     merged: dict[str, tuple[str, str]] = {}
@@ -221,6 +225,8 @@ class Plan:
     static_cache: Any = None  # A StaticCache that serves and keeps scripts, styles, fonts.
     humanize: bool = False  # Look around the page with the mouse and wheel before reading.
     shadow_dom: bool = False  # Open shadow roots go into the HTML, in their hosts' place.
+    scroll: Any = None  # "end" or a number of screens to scroll down before reading.
+    collect: str | None = None  # Keep what this selector matches at every screen.
 
 
 class Tab:
@@ -876,6 +882,53 @@ class Tab:
             await human.visit(self._send, self.input_state, size, until)
         if len(self.commits) > commits and not self.early:
             await self._done()
+
+    async def scroll_through(self, until: float) -> list[str]:
+        """Scroll down screen by screen, as `plan.scroll` says, until `until` (event loop
+        time) at the latest: "end" goes on until the page stops growing, a number is that
+        many screens. Returns the HTML of what `plan.collect` matched on the way, once each,
+        in order: lists that drop rows they have scrolled past still give them all."""
+        plan, loop = self.plan, asyncio.get_running_loop()
+        steps = _MOST_SCREENS if plan.scroll == "end" else int(plan.scroll)
+        kept: dict[str, None] = {}
+        last, still = None, 0
+        for step in range(steps + 1):
+            if plan.collect:
+                kept.update(dict.fromkeys(await self._value(_MATCHES, plan.collect) or ()))
+            if step == steps or loop.time() >= until:
+                break
+            height = (await self._value("innerHeight")) or 600
+            if plan.humanize:
+                if self.input_state.position is None:
+                    width = (await self._value("innerWidth")) or 800
+                    await human.jump(self._send, self.input_state, width // 2, height // 2)
+                await human.turn_wheel(self._send, self.input_state, height * 0.9, until=until)
+            else:
+                await self._value(f"void scrollBy(0, {height * 0.9})")
+            await asyncio.sleep(0.4)  # What comes on reaching the bottom asks for it now.
+            where = await self._value(
+                "[scrollY + innerHeight, document.documentElement.scrollHeight]"
+            )
+            if plan.scroll == "end" and where:
+                at_bottom = where[0] >= where[1] - 2
+                still = still + 1 if at_bottom and where == last else 0
+                if still >= 2:  # Twice at the bottom with nothing new: it is all there.
+                    if plan.collect:
+                        kept.update(dict.fromkeys(await self._value(_MATCHES, plan.collect) or ()))
+                    break
+                last = where
+        return list(kept)
+
+    async def _value(self, expression: str, argument=None):
+        """The JSON value of an expression in the page; with `argument`, of a function of it."""
+        if argument is not None:
+            expression = f"({expression})({json.dumps(argument)})"
+        with contextlib.suppress(ProtocolError):
+            reply = await self._send(
+                "Runtime.evaluate", {"expression": expression, "returnByValue": True}
+            )
+            return reply.get("result", {}).get("value")
+        return None  # The document is being replaced: the next screen asks again.
 
     async def stop(self) -> None:
         with contextlib.suppress(LeanpageError, TimeoutError):

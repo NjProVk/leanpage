@@ -393,6 +393,30 @@ for (const type of ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mou
 }
 </script></body></html>"""
             return _response(200, page, [html])
+        if path == "/feed":  # Fifty items, ten more each time the reader nears the bottom.
+            page = b"""<!doctype html><html><head><title>Feed</title></head><body style="margin:0;overflow-anchor:none">
+<div id="spacer"></div><div id="list"></div>
+<script>
+const virtual = location.search.includes('virtual');  // Keeps ten rows, as long lists do.
+let next = 1, dropped = 0;
+const more = () => {
+  for (let n = 0; n < 10 && next <= 50; n++) {
+    const row = document.createElement('div');
+    row.className = 'item'; row.style.height = '120px'; row.textContent = 'item ' + next++;
+    list.appendChild(row);
+  }
+  while (virtual && list.children.length > 10) { list.firstChild.remove(); dropped++; }
+  spacer.style.height = dropped * 120 + 'px';
+};
+more();
+let pending = false;  // One batch each time the reader nears the bottom.
+addEventListener('scroll', () => {
+  if (pending || scrollY + innerHeight < document.documentElement.scrollHeight - 300) return;
+  pending = true;
+  setTimeout(() => { more(); pending = false; }, 50);
+});
+</script></body></html>"""
+            return _response(200, page, [html])
         if path == "/shadow":  # Web components: content in open shadow roots, with slots.
             page = b"""<!doctype html><html lang="en"><head><title>Cards</title></head><body>
 <my-card><span slot="title">Light title</span><b>light body</b></my-card>

@@ -46,3 +46,5 @@ class RequestOptions(TypedDict, total=False):
     fetch_from: str
     humanize: bool
     shadow_dom: bool
+    scroll: int | Literal["end"]
+    collect: str
