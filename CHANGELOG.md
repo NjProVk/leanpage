@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.5.0
+
+### Added
+
+- `mode="http"`: the request the session's Chrome would send, sent without a tab by
+  curl_cffi with Chrome's TLS and HTTP/2 handshakes. The headers are learnt from that Chrome
+  on a local server, in its order and spelling, for an address typed in, a link, a form and a
+  script's `fetch()`; cookies come from and go back to the session's browser context, with
+  Chrome's SameSite, referrer, client hint and CORS preflight rules. `fetch_from=` sends a
+  request as a page's script would. Needs `pip install "leanpage[http]"`. See
+  docs/http-mode.md.
+- `stop_when=".selector"`: a page is read as soon as the selector matches and the rest of its
+  loading is stopped; without a match it is read as usual.
+- `wait_until="settled"`: after the HTML is parsed, until no element or text changed for half
+  a second. Also for `page.goto()` and `click(wait_navigation=True)`.
+- `Response.transferred`, `session.stats()` and `max_bytes=` with `TrafficLimitExceeded`: the
+  bytes each answer brought, per session, per mode and per proxy, and a budget.
+  `ProxyStats.received`, a column in `ProxyPool.report()`, and `transferred` in the output of
+  `leanpage fetch` and `leanpage serve`.
+- `detect_blocks=True`, experimental and off by default: answers of Cloudflare, Akamai,
+  DataDome, PerimeterX, Imperva, AWS WAF, Kasada, Vercel, Sucuri, Google's "unusual traffic"
+  page, captcha pages and 429 are recognised (`Response.blocked`, `leanpage.blocks.detect`),
+  retried like failures (`Retry.blocks`), and a pool's proxy rests for that site only
+  (`ProxyStats.blocked`, `blocked_on`).
+- `session.crawl()` and `leanpage crawl`: a site's links followed once each, within
+  `max_pages`, `max_depth`, a scope and allow/deny patterns. robots.txt is kept only with
+  `robots=True`.
+- `StaticCache` and `static_cache=`: scripts, stylesheets, fonts and images that their server
+  marks as never changing, shared by sessions from memory, per proxy and per site of the page.
+- `session.start()` and `session.closed`, for a session used without `with`.
+- `--stop-when`, `--wait-until settled` and `--mode http` on the command line.
+- `benchmarks/compare.py` and a manual "Compare" workflow: leanpage against Playwright,
+  Selenium and Crawlee on the same page and the same Chrome. See docs/comparison.md.
+
+### Changed
+
+- `json=` bodies are written as a page's script writes them with `JSON.stringify`:
+  `{"k":1}` instead of `{"k": 1}`, and non-ASCII text as UTF-8 instead of `\u` escapes.
+- `leanpage[full]` needs curl_cffi 0.17 or newer, whose Chrome profiles match current Chrome.
+
+### Fixed
+
+- A page loaded again by the same session (with `Cache-Control: max-age=0`), and any page
+  request with headers of its own, sent its headers in alphabetical order, the order in which
+  DevTools hands them over, with `Cookie` near the top. They now go out in Chrome's own order,
+  cookies last.
+
 ## 0.4.1
 
 ### Added

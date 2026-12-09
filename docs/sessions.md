@@ -21,8 +21,9 @@ applies to both; examples use whichever is shorter.
   3 by default, for the same session's next request, which then needs no new renderer process.
   A renderer exists only while a page loads or a tab waits.
 - **At most `max_pages` tabs exist at once** across all sessions. More requests wait their turn.
-- **Four modes** decide how much of a browser a request uses: `fast` (default), `full`, `raw`
-  and `status`. See [speed.md](speed.md).
+- **Six modes** decide how much of a browser a request uses: `fast` (default), `full`, `raw`,
+  `status`, `auto`, and `http`, which sends Chrome's request without a tab. See
+  [speed.md](speed.md) and [http-mode.md](http-mode.md).
 
 To keep Chromium running between batches of work, keep any session open. A session that never
 makes a request costs nothing:
@@ -35,6 +36,15 @@ keeper.close()
 ```
 
 `Session` and `AsyncSession` in the same process use two separate Chromiums. Pick one style.
+
+A session works without `with` too, when your program decides when it starts and ends:
+
+```python
+session = AsyncSession(proxy=pool)
+await session.start()       # Chromium and this session's context now; optional
+...
+await session.close()       # session.closed is True from here on
+```
 
 ## Session options
 
@@ -64,6 +74,9 @@ Session(
     debug_dir=None,
     dev_cache=None,
     dev_cache_ttl=None,
+    max_bytes=None,
+    detect_blocks=False,
+    static_cache=None,
 )
 ```
 
@@ -92,6 +105,9 @@ Session(
 | `state` | A JSON file for cookies: read when the session starts, written when it closes (and by `save_state()`). A login survives restarts of your program. See [Keeping a login](#keeping-a-login). |
 | `debug_dir` | A folder for evidence of what went wrong. See [Evidence of failures](#evidence-of-failures). Environment: `LEANPAGE_DEBUG_DIR`. |
 | `dev_cache`, `dev_cache_ttl` | A folder that keeps GET responses while you write a parser. See [A cache for development](#a-cache-for-development). |
+| `max_bytes` | A traffic budget: once the session's responses have brought this many bytes, it starts no more requests and raises `TrafficLimitExceeded`. See [Traffic](#traffic). |
+| `detect_blocks` | Experimental, off by default. `True`: answers are checked for a bot protection's or rate limit's page; `response.blocked` names it. See [Blocks](#blocks-experimental). |
+| `static_cache` | `True`, or a `StaticCache` several sessions share: scripts, styles, fonts and images that never change are served from memory. See [A static cache](#a-static-cache). |
 | `impersonate` | Accepted and ignored, so that `curl_cffi` code runs unchanged. This is a real Chromium. |
 
 ## Requests
@@ -109,6 +125,8 @@ response = session.request("GET", url, ...)
 | `data` | `post` only. A mapping is sent as a form; `str` and `bytes` are sent as they are. |
 | `json` | `post` only. Sent as JSON with the matching `Content-Type`. |
 | `wait_for` | A CSS selector that must appear after `wait_until` was reached. |
+| `stop_when` | A CSS selector: the page is read as soon as it matches, before `wait_until` if it comes first, and the rest of its loading is stopped. See [Waiting](#waiting). |
+| `fetch_from` | `mode="http"` only: the address of the page whose script sends this request with `fetch()`. See [http-mode.md](http-mode.md). |
 | `cookies` | `{"name": "value"}` set for this address before it is loaded. They stay in the session afterwards, as a browser keeps them. |
 | `allow_redirects` | `False`: a redirect is returned as it is (status 3xx, `location` header) and its target is never requested. Also accepted as `follow_redirects`. |
 | `mode`, `timeout`, `wait_until`, `verify`, `block_resources`, `block_urls`, `fresh`, `viewport`, `retry` (or `retries`) | Override the session's setting for this request. |
@@ -116,9 +134,10 @@ response = session.request("GET", url, ...)
 | `capture` | URL patterns (`*` wildcards) of the page's own requests whose responses to keep in `response.captured`. See [The page's own API calls](#the-pages-own-api-calls). |
 | `extract` | A spec of the fields to pick from the page; the result is `response.data`. See [parsing.md](parsing.md). |
 
-A `post` is a real browser navigation with that method and body. The URL must be `http` or `https`.
-`wait_for`, `evaluate`, `screenshot`, `pdf`, `viewport` and `capture` need a rendered page; in
-raw and status mode they raise `ValueError` before anything is sent.
+A `post` is a real browser navigation with that method and body, and `json=` is written as a
+page's script writes it with `JSON.stringify`. The URL must be `http` or `https`. `wait_for`,
+`stop_when`, `evaluate`, `screenshot`, `pdf`, `viewport` and `capture` need a rendered page; in
+raw, status and http mode they raise `ValueError` before anything is sent.
 
 Every request option has a type hint: editors that understand `Unpack[RequestOptions]` complete
 the names and check the values.
@@ -142,6 +161,95 @@ does not end the batch; with `return_exceptions=False` the first failure is rais
 rest is cancelled. All request options apply to every load. The blocking `Session` has the
 same `map()` and a `stream()` you loop over with `for`; leaving the loop early cancels the
 loads still running. From the command line: `leanpage fetch urls.txt -o out.jsonl`.
+
+## Crawling a site
+
+```python
+async for url, response in session.crawl("https://example.com/", max_pages=500, mode="auto"):
+    if isinstance(response, Exception):
+        continue
+    print(url, response.title)
+```
+
+Every address is loaded once, many at a time, with the session's cookies, proxy and the
+request options given. Links are followed from pages that answered below 400, within
+`scope`: `"host"` (the start's host, default), `"domain"` (its subdomains too) or `"all"`.
+`max_pages` (1000; `None` for no limit) and `max_depth` (links away from the start) bound it;
+`allow` and `deny` take glob patterns such as `"*/blog/*"`, compiled regular expressions or
+functions of the address. Images, archives, PDFs and other files are never followed.
+
+robots.txt is read only with `robots=True` (or a user agent's name for its own rules): then
+its `Disallow` rules and `Crawl-delay` are kept, and the links of a page marked `nofollow` are
+not followed. It is off by default because a crawl of your own site should not depend on the
+file a production site serves. The blocking `Session` has the same `crawl()`; from the
+command line, `leanpage crawl URL -o site.jsonl`.
+
+## Traffic
+
+Every response says how many bytes it brought, and the session adds them up:
+
+```python
+response.transferred          # headers and bodies as they came over the network, compressed
+session.stats()
+# {"requests": 120, "received": 18341210, "max_bytes": None, "left": None,
+#  "modes": {"fast": 18102231, "http": 238979},
+#  "proxies": {"user@10.0.0.1:8080": {"requests": 120, "received": 18341210}},
+#  "static_cache": None}
+```
+
+In fast and full mode it is the document with the scripts, styles and data the page loaded,
+counted from Chrome's own network events; cross-site frames and workers are not in it. In raw
+and status mode it is the headers and the body's declared length; in http mode what curl
+received. Every attempt that got an answer counts, retries included.
+
+`Session(max_bytes=500_000_000)` is a budget: once it is spent the session refuses to start
+more requests with `TrafficLimitExceeded`; a request under way is not cut short. With a
+`ProxyPool`, each proxy's bytes are in `pool.stats()` and `pool.report()`.
+
+What saves traffic: fast mode leaves out images, fonts, media and trackers; `stop_when` stops
+a page as soon as the data is there; raw and http mode download only the document; a
+[static cache](#a-static-cache) serves files that never change from memory.
+
+## Blocks (experimental)
+
+```python
+with Session(proxy=pool, retry=3, detect_blocks=True) as session:
+    response = session.get(url)
+    response.blocked          # None, or "cloudflare", "datadome", "captcha", "rate-limit", ...
+```
+
+With `detect_blocks=True` every answer is checked for the page a bot protection or rate limit
+answers with instead of the site: Cloudflare, Akamai, DataDome, PerimeterX, Imperva, AWS WAF,
+Kasada, Vercel, Sucuri, Google's "unusual traffic" page, a page that is mostly a captcha, and
+429. Such an answer is retried like a failed one (`Retry.blocks`, on by default), and a pool's
+proxy rests for that site only, longer each time, while it stays in use for others.
+
+Only marks a protection puts on its own answers count, or marks together with a refusing
+status: sites behind DataDome or Imperva carry their scripts on every page, and a login form
+may have a captcha. Detection can still miss a block or take an odd page for one, which is
+why it is off by default. `leanpage.blocks.detect(status, headers, text, url)` is the check
+itself, for your own responses.
+
+## A static cache
+
+```python
+from leanpage import StaticCache
+
+cache = StaticCache(max_mb=256)                 # or static_cache=True: one per process
+sessions = [AsyncSession(proxy=line, static_cache=cache) for line in proxies]
+```
+
+Every session starts with an empty browser cache, so each one downloads a site's scripts and
+styles again. A static cache keeps scripts, stylesheets, fonts and images in memory and serves
+them to later page loads of every session given it, without a request.
+
+Only files whose server says they never change are kept: `Cache-Control: immutable`, or a
+max-age of 30 days or more, as versioned bundles are served. Never a private or no-store
+answer, one that sets a cookie, or one that varies by anything but its encoding. Entries are
+kept per proxy and per site of the page, as Chrome keys its own cache: a file fetched through
+one proxy is not served to another, so a site that sends each country its own script cannot
+mix them up, and one site cannot learn what another site loaded. `cache.stats()` and
+`session.stats()["static_cache"]` show files, hits and the bytes saved.
 
 ## The page's own API calls
 
@@ -219,9 +327,21 @@ replaced by `Chrome`, and matching Client Hints.
 | `"domcontentloaded"` | the HTML is parsed and synchronous scripts ran (default in fast mode) |
 | `"load"` | the `load` event fired (default in full mode, and for screenshots and PDFs) |
 | `"networkidle"` | no network request for half a second |
+| `"settled"` | the HTML is parsed and then no element or text changed for half a second |
 
 For content a script inserts later, name it: `wait_for=".price"`. That is faster and more
 reliable than `networkidle`, which waits a fixed half second and never ends on pages that poll.
+`"settled"` is for pages whose content you cannot name: it watches the document, not the
+network, so polling and analytics do not keep it waiting; changes of attributes, which
+animations make all the time, do not count.
+
+`stop_when` works the other way round: the page is read as soon as the selector matches, even
+before `wait_until`, and the rest of its loading is stopped, which saves time and traffic.
+Without a match the page is read as usual, so it never waits longer:
+
+```python
+results = session.get("https://search.example/?q=chrome", stop_when=".result")
+```
 
 Raw mode waits for nothing but the response body, status mode for nothing but the headers.
 
@@ -250,7 +370,9 @@ if not response.complete:
 | `text` | Fast and full mode: the document after its scripts ran, starting with its doctype; JSON and plain text are returned as they were sent, without the `<pre>` wrapper the browser adds. Raw mode: the body the server sent, decoded. Status mode: empty. |
 | `content` | Raw mode: the exact bytes the server sent. Status mode: empty. Otherwise `text` as UTF-8 bytes. |
 | `url` | The final address, after redirects. |
-| `mode` | `"fast"`, `"full"`, `"raw"` or `"status"`: how this response was obtained. |
+| `mode` | `"fast"`, `"full"`, `"raw"`, `"status"` or `"http"`: how this response was obtained. |
+| `transferred` | Bytes it brought over the network. See [Traffic](#traffic). |
+| `blocked` | With `detect_blocks`: what answered instead of the site, or `None`. See [Blocks](#blocks-experimental). |
 | `ok` | `True` for a status from 200 to 399. |
 | `complete` | `False` if the page was still loading at the timeout. |
 | `elapsed` | Seconds this attempt took. |
@@ -358,6 +480,7 @@ All exceptions derive from `LeanpageError`.
 | `JavaScriptError` | The `evaluate` script threw or did not compile. |
 | `BrowserClosedError` | The session is closed, or Chromium died and the request could not be repeated. |
 | `BrowserNotFoundError` | No Chrome, Chromium or Edge is installed. |
+| `TrafficLimitExceeded` | The session has received its `max_bytes`; it starts no more requests. |
 
 HTTP 4xx and 5xx are ordinary responses, not exceptions. `ValueError` and `TypeError` are
 raised for invalid arguments, before anything is sent.

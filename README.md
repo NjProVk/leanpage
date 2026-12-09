@@ -24,14 +24,17 @@ with Session(proxy="http://user:password@host:8080") as session:
 One Chrome serves the whole process. Each session is an isolated identity inside it, with its
 own cookies, cache and proxy, at about 2 MB per session. A request returns a response, as in
 requests or httpx; when a page has to be worked, `session.open()` gives you a live page to click
-and type into. Five modes trade completeness for speed, down to a bare status code in 4 ms, and
-`mode="auto"` picks the cheapest one that shows the page as a browser would.
+and type into. The modes trade completeness for speed, down to a bare status code in 4 ms, and
+`mode="http"` sends Chrome's own request, its TLS and headers included, without a tab, in about
+a millisecond. `mode="auto"` picks the cheapest one that shows the page as a browser would.
 
 - [Why it exists](#why-it-exists)
 - [Install](#install)
-- [Usage](#usage): requests, modes, many pages at once, reading data, a page's own API,
-  waiting and scripts, live pages, privacy, names from other clients, command line
-- [Measurements](#measurements): speed per mode, throughput, live pages, memory
+- [Usage](#usage): requests, modes, Chrome's request without Chrome, many pages at once,
+  crawling, traffic and blocks, reading data, a page's own API, waiting and scripts, live
+  pages, privacy, names from other clients, command line
+- [Measurements](#measurements): speed per mode, throughput, live pages, memory, and a
+  comparison with Playwright, Selenium and Crawlee
 - [Nothing left behind](#nothing-left-behind)
 - [On a server](#on-a-server): install, HTTP API, several browsers, recycling, debugging
 - [Limits](#limits)
@@ -48,7 +51,10 @@ Driving a headless browser from a long-running service tends to end in the same 
 | One browser per proxy uses up the server's memory | One Chrome, one isolated context per session, at most `max_pages` tabs at a time |
 | Proxies need a login, and each task its own | Any number of authenticated proxies side by side, without extensions or helper processes |
 | Proxies die, sites answer 429 | `ProxyPool` rotates, rests failing proxies and retries through another one; `Retry` and `RateLimit` do the rest |
-| A browser is too slow for bulk work | Pages are read as soon as their content exists. Raw and status mode skip rendering; auto mode renders only the pages that need it. Tabs are reused |
+| A browser is too slow for bulk work | Pages are read as soon as their content exists. Raw and status mode skip rendering; auto mode renders only the pages that need it; http mode sends the browser's own request without a tab. Tabs are reused |
+| Proxy traffic is paid by the gigabyte | Fast mode leaves out images, fonts and trackers, `stop_when` stops a page once its data is there, a static cache shares files that never change; `response.transferred`, `session.stats()` and a `max_bytes` budget count it |
+| Crawling a site means writing a crawler | `session.crawl()` and `leanpage crawl`: each address once, within limits, robots.txt on request |
+| Sites answer with a challenge instead of the page | `detect_blocks=True` (experimental) names the protection, retries through another proxy and rests that proxy for that site only |
 | The data is in the page's own API calls, not its HTML | `capture=` keeps those JSON answers; `leanpage api URL` lists them, and raw mode then reads them directly |
 | Parsing code is the same every time | `extract=` picks fields with a small spec; `links()`, `meta`, `json_ld()`, `tables()` and `markdown()` cover the rest |
 | A service runs for weeks and Chrome grows | Chrome is replaced after N pages or above a memory limit, without losing cookies; several Chromes share a big machine |
@@ -64,7 +70,8 @@ The two commands at the top are all most machines need. What each package brings
 | --- | --- | --- |
 | `leanpage` | sessions, live pages, parsing helpers, the HTTP API, the command line | `websockets` (and `exceptiongroup` on Python 3.10) |
 | `leanpage[parse]` | `response.css()` selectors; `extract=` in raw mode | `selectolax` |
-| `leanpage[full]` | the interactive `Browser` API and plain-HTTP mode | `curl_cffi`, `selectolax` |
+| `leanpage[http]` | `mode="http"`: Chrome's request without a tab | `curl_cffi` 0.17 or newer |
+| `leanpage[full]` | all of the above, and the interactive `Browser` API with its plain-HTTP mode | `curl_cffi`, `selectolax` |
 
 leanpage needs Python 3.10 or newer and a Chrome, Chromium or Edge. It finds one installed on
 the system, or uses the one `leanpage install` downloaded: Google's Chrome for Testing for
@@ -96,7 +103,8 @@ response.raise_for_status()
 
 `session.post(url, data=..., json=...)` sends a form or JSON the way a browser submits one.
 `AsyncSession` is the same with `await`; `leanpage.get(url)` is a one-shot for scripts that
-starts Chrome, loads the page and stops it again.
+starts Chrome, loads the page and stops it again. Without `with`, call `session.start()` when
+you like and `session.close()` at the end.
 
 ```python
 import asyncio
@@ -110,7 +118,7 @@ async def main():
 asyncio.run(main())
 ```
 
-### Five modes
+### Six modes
 
 | Mode | What runs | `text` is | Use it for |
 | --- | --- | --- | --- |
@@ -119,6 +127,7 @@ asyncio.run(main())
 | `"raw"` | only the request, through Chrome's network stack | the bytes the server sent, decoded | APIs, JSON, sitemaps, as the same identity |
 | `"status"` | the request until the headers arrive | empty | checking addresses; the body is never downloaded |
 | `"auto"` | raw first; fast when a script must build the page | whichever was enough | lists of pages from mixed sites |
+| `"http"` | the request raw mode makes, sent by curl_cffi without a tab | the bytes the server sent, decoded | APIs and pages that need no script, at HTTP-client speed |
 
 ```python
 session.get(url)                              # fast
@@ -126,6 +135,7 @@ session.get(url, mode="full")
 session.get(api_url, mode="raw").json()
 session.get(url, mode="status").status_code
 session.get(url, mode="auto").mode            # "raw" or "fast": what was needed
+session.get(api_url, mode="http").json()      # pip install "leanpage[http]"
 ```
 
 Auto mode renders a page when its HTML is an app shell (an empty `#root`, almost no text next
@@ -134,6 +144,27 @@ A page read raw costs about 4 ms instead of 60.
 
 The mode can be set per session (`Session(mode="raw")`) or per request. What each mode skips,
 and how to undo each shortcut, is in [docs/speed.md](https://github.com/NjProVk/leanpage/blob/main/docs/speed.md).
+
+### Chrome's request without Chrome
+
+Http mode sends what the session's Chrome would send, with curl_cffi: the same TLS and HTTP/2
+handshakes, the headers this Chrome sends in the order it sends them, learnt from it on a
+local server, and the session's cookies, both ways. Checked byte for byte against Chrome for
+pages typed in, links, forms, a script's `fetch()` and its CORS preflight.
+
+```python
+with Session(proxy=proxy) as session:
+    session.get("https://shop.example/catalog")                 # rendered: scripts set cookies
+    for page in range(1, 50):
+        items = session.get(
+            f"https://shop.example/api/items?page={page}",
+            mode="http",
+            fetch_from="https://shop.example/catalog",          # as the catalog's script asks
+        ).json()
+```
+
+It takes no tab, so it never queues behind rendered pages. How it works and what it does not
+do: [docs/http-mode.md](https://github.com/NjProVk/leanpage/blob/main/docs/http-mode.md).
 
 ### Many pages at once, through many proxies
 
@@ -169,6 +200,38 @@ sessions = [AsyncSession(proxy=line) for line in open("proxies.txt").read().spli
 At most `max_pages` pages load at the same time across all sessions (the CPU count, between 2
 and 8); further requests wait for a free tab. `leanpage.configure(max_pages=4)` or
 `LEANPAGE_MAX_PAGES=4` changes it.
+
+### Crawling a site
+
+```python
+async for url, response in session.crawl("https://example.com/", max_pages=500, mode="auto"):
+    if not isinstance(response, Exception):
+        print(url, response.title)
+```
+
+Each address is loaded once, many at a time, within `max_pages`, `max_depth`, the start's host
+(or `scope="domain"`) and `allow`/`deny` patterns; files are never followed. robots.txt is read
+only with `robots=True`, since a crawl of your own site should not depend on the file a
+production site serves. `leanpage crawl https://example.com/ -o site.jsonl` does the same from
+the command line.
+
+### Traffic and blocks
+
+```python
+with Session(proxy=pool, retry=3, max_bytes=2_000_000_000, detect_blocks=True,
+             static_cache=True) as session:
+    response = session.get(url)
+    response.transferred      # bytes this answer brought, headers and compressed bodies
+    response.blocked          # None, or "cloudflare", "datadome", "captcha", "rate-limit", ...
+    session.stats()           # requests and bytes in all, per mode and per proxy
+```
+
+`max_bytes` is a budget: the session refuses to start requests once it is spent.
+`detect_blocks` is experimental and off by default: it recognises the pages bot protections
+answer with, retries them through another proxy, and rests that proxy for that site only.
+`static_cache=True` keeps scripts, styles, fonts and images that their servers mark as never
+changing, per proxy and per site, and serves them to later sessions without a request. See
+[docs/sessions.md](https://github.com/NjProVk/leanpage/blob/main/docs/sessions.md#traffic).
 
 ### Reading data
 
@@ -226,6 +289,8 @@ Once you know the address, ask it in raw mode as the same session, with its cook
 response = session.get(
     "https://example.com/product/42",
     wait_for=".price",                                 # content a script inserts
+    # or stop_when=".price": read once it is there, stop the rest of the page
+    # or wait_until="settled": until the page stops changing for half a second
     evaluate="document.querySelector('.price').textContent",
     screenshot="full",                                 # or True for the visible part
     pdf=True,
@@ -334,7 +399,9 @@ leanpage get https://example.com --eval "document.title"
 leanpage get https://example.com --screenshot page.png --full-page --pdf page.pdf
 leanpage get https://example.com --proxy-file proxies.txt --retries 3 -b session=abc
 leanpage get https://example.com --extract '{"title": "h1", "links": ["a@href"]}'
+leanpage get https://example.com/api --mode http     # Chrome's request, without a tab
 leanpage fetch urls.txt -o out.jsonl --concurrency 8  # many addresses, auto mode, JSON Lines
+leanpage crawl https://example.com/ -o site.jsonl     # a site, link by link
 leanpage api https://shop.example/catalog             # the JSON APIs a page reads
 leanpage serve --port 8000                            # the HTTP API
 leanpage install                                      # current Chrome for Testing
@@ -403,6 +470,10 @@ through its own account on an authenticated proxy, PSS summed over all Chrome pr
 The 10 processes are Chrome's 9 and the watchdog. A real page needs far more memory per open
 tab than the test page, typically 50 to 300 MB; that is what `max_pages` limits.
 
+**Against Playwright, Selenium and Crawlee**, the same page with the same Chrome:
+[docs/comparison.md](https://github.com/NjProVk/leanpage/blob/main/docs/comparison.md) says how
+it is measured, and the "Compare" workflow measures it on a clean GitHub runner.
+
 ## Nothing left behind
 
 | Situation | Processes | Temporary profile |
@@ -441,7 +512,7 @@ here):
 
 ```json
 {
-  "leanpage": "0.4.1",
+  "leanpage": "0.5.0",
   "browser": "/home/app/.cache/leanpage/browsers/chrome-158.0.8127.107-linux64/chrome-linux64/chrome",
   "sandbox": "on",
   "shared_memory": "ok",
@@ -524,9 +595,11 @@ Session(dev_cache=".leanpage-cache")    # each page asked for once while you wri
   machine.
 - macOS is untested, and the watchdog does not run there. Linux on ARM has no Chrome for
   Testing; use the system's Chromium.
-- For an API that needs no browser, an HTTP client is the better tool: on loopback it answered
-  in 0.2 ms where `mode="raw"` took 4 ms. Raw mode is for requests that must come from the
-  same identity as the pages, with their cookies and proxy.
+- For an API that needs no browser, `mode="http"` answers at HTTP-client speed as the
+  session's identity. Nothing on the page runs then, and HTTP/3 is not used; the details are
+  in [docs/http-mode.md](https://github.com/NjProVk/leanpage/blob/main/docs/http-mode.md#limits).
+- `detect_blocks` judges a page by marks protections leave; it can miss a block or take an
+  odd page for one.
 
 Please load pages the way you would want your own site to be loaded: respect `robots.txt`,
 terms of service and rate limits. `RateLimit` exists for that.
@@ -535,7 +608,9 @@ terms of service and rate limits. `RateLimit` exists for that.
 
 | Topic | Read |
 | --- | --- |
-| All session options, `Response`, waiting, timeouts, errors, privacy, many pages, captured API calls | [docs/sessions.md](https://github.com/NjProVk/leanpage/blob/main/docs/sessions.md) |
+| All session options, `Response`, waiting, timeouts, errors, privacy, many pages, crawling, traffic, blocks, the static cache, captured API calls | [docs/sessions.md](https://github.com/NjProVk/leanpage/blob/main/docs/sessions.md) |
+| `mode="http"`: what it matches in Chrome, how it learns it, its limits | [docs/http-mode.md](https://github.com/NjProVk/leanpage/blob/main/docs/http-mode.md) |
+| leanpage against Playwright, Selenium and Crawlee | [docs/comparison.md](https://github.com/NjProVk/leanpage/blob/main/docs/comparison.md) |
 | Extraction specs, links, metadata, JSON-LD, tables, Markdown | [docs/parsing.md](https://github.com/NjProVk/leanpage/blob/main/docs/parsing.md) |
 | The HTTP API and Prometheus metrics | [docs/serve.md](https://github.com/NjProVk/leanpage/blob/main/docs/serve.md) |
 | Several browsers, replacing a browser, choosing the numbers | [docs/scaling.md](https://github.com/NjProVk/leanpage/blob/main/docs/scaling.md) |

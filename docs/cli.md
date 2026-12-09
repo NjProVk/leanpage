@@ -58,6 +58,8 @@ leanpage get https://example.com -o page.html
 leanpage get https://example.com --mode raw
 leanpage get https://example.com --mode status
 leanpage get https://example.com --mode full --wait-for ".price"
+leanpage get https://example.com --mode http
+leanpage get https://search.example/?q=chrome --stop-when ".result"
 leanpage get https://example.com --wait-for ".price" --timeout 20
 leanpage get https://example.com --screenshot page.png --full-page --viewport 1280x800
 leanpage get https://example.com --pdf page.pdf
@@ -70,10 +72,11 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | Option | Meaning |
 | --- | --- |
 | `-o`, `--output FILE` | Write the HTML to a file instead of stdout. |
-| `--mode` | `fast` (default), `full`, `raw`, `status` or `auto`. With `status`, the status code is printed instead of HTML. See [speed.md](speed.md). |
-| `--wait-until` | `commit`, `domcontentloaded`, `load` or `networkidle`. Default: `domcontentloaded` in fast mode, `load` in full mode. |
+| `--mode` | `fast` (default), `full`, `raw`, `status`, `auto` or `http`. With `status`, the status code is printed instead of HTML. `http` needs `leanpage[http]`. See [speed.md](speed.md). |
+| `--wait-until` | `commit`, `domcontentloaded`, `load`, `networkidle` or `settled`. Default: `domcontentloaded` in fast mode, `load` in full mode. |
 | `--no-redirects` | Return a redirect as it is instead of following it. |
 | `--wait-for CSS` | Wait until this selector appears. |
+| `--stop-when CSS` | Read the page as soon as this selector matches and stop the rest of its loading. |
 | `--timeout SECONDS` | Per attempt. Default 30. |
 | `--retry N`, `--retries N` | Extra attempts on failure. Default 0. |
 | `--proxy PROXY` | One proxy. Default: `$LEANPAGE_PROXY`. |
@@ -90,8 +93,9 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | `--capture PATTERN` | Print the page's own responses whose URL matches (`*` wildcards) as JSON instead of the HTML. Repeatable. |
 | `--extract SPEC` | Print what an extraction spec found, as JSON. The spec is JSON or a `.json` file; see [parsing.md](parsing.md). |
 
-`--eval`, `--screenshot`, `--pdf`, `--viewport`, `--capture` and `--wait-for` need a rendered page: with
-`--mode raw` or `--mode status` they end with exit code 2 before anything is loaded.
+`--eval`, `--screenshot`, `--pdf`, `--viewport`, `--capture`, `--wait-for` and `--stop-when` need a
+rendered page: with `--mode raw`, `status` or `http` they end with exit code 2 before anything
+is loaded.
 
 A line on stderr reports what happened:
 
@@ -123,13 +127,36 @@ cat urls.txt | leanpage fetch - --proxy-file proxies.txt --retries 2
 ```
 
 ```json
-{"url": "https://shop.example/a", "status": 200, "final_url": "https://shop.example/a", "title": "A", "mode": "raw", "elapsed": 0.012, "complete": true}
+{"url": "https://shop.example/a", "status": 200, "final_url": "https://shop.example/a", "title": "A", "mode": "raw", "elapsed": 0.012, "transferred": 5321, "complete": true}
 {"url": "https://shop.example/gone", "error": {"type": "NavigationError", "message": "net::ERR_NAME_NOT_RESOLVED"}}
 ```
 
 The default mode is `auto`. `--text` adds the HTML, `--capture PATTERN` the page's own API
 responses, `--extract SPEC` the fields a spec picks (as `data`). Progress goes to standard error. The exit code is 0 when every address loaded, 1
 otherwise.
+
+## `leanpage crawl URL`
+
+Follows a site's links from an address and writes one JSON line per page, in the format of
+`fetch`:
+
+```bash
+leanpage crawl https://example.com/ -o site.jsonl
+leanpage crawl https://example.com/docs/ --max-pages 300 --max-depth 3 --allow "*/docs/*"
+leanpage crawl https://example.com/ --scope domain --deny "*/login*" --robots --extract spec.json
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--max-pages N` | Stop after this many pages. Default 1000. |
+| `--max-depth N` | How many links away from the start to go. Default: no limit. |
+| `--scope` | `host` (default): the start's host; `domain`: its subdomains too; `all`: anywhere. |
+| `--allow PATTERN`, `--deny PATTERN` | Follow only, or never, addresses matching these `*` patterns. Repeatable. |
+| `--robots` | Keep to the site's robots.txt, its Crawl-delay and `nofollow` pages. Off by default. |
+
+Every option of `fetch` works too: `--mode` (default `auto`), `--concurrency`, proxies,
+`--extract`, `--capture`, `--text`, `--stop-when`. The last line on stderr counts the pages and
+the failures. See [sessions.md](sessions.md#crawling-a-site).
 
 ## `leanpage api URL`
 

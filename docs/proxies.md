@@ -78,6 +78,7 @@ ProxyPool(proxies, strategy="round_robin", max_failures=3, cooldown=60.0, name=N
 | Status 403, 407 or 429 | yes: this identity was refused |
 | Certificate or DNS errors | no: another proxy would not help |
 | Any other status, including 5xx | no: the proxy did its job |
+| A protection's page, with `detect_blocks=True` | for that site only: the proxy rests for that site, longer each time, and stays in use for others |
 
 Without `retry`, a failure is still recorded and raised to you. Rotation only becomes
 self-healing together with `retry`.
@@ -129,10 +130,10 @@ print(pool.report())
 
 ```
 residential: 3 proxies, 2 available; round_robin, rest after 3 failures in a row, cooldown 60 s
-proxy                      requests  ok  failed  in a row  403  429  5xx  avg s  state         last error
-anna@gw.example.net:8080         41  40       1         1    0    1    0  0.660  ready         HTTP 429
-boris@gw.example.net:8080         1   1       0         0    0    0    1  1.200  ready         -
-10.0.0.7:3128                     3   0       3         3    0    0    0      -  resting 60 s  ProxyError: net::ERR_PROXY_CONNECTION_FAILED at http://ex...
+proxy                      requests  ok  failed  in a row  403  429  5xx  avg s  received  blocked  state         last error
+anna@gw.example.net:8080         41  40       1         1    0    1    0  0.660   12.4 MB        0  ready         HTTP 429
+boris@gw.example.net:8080         1   1       0         0    0    0    1  1.200   48.1 kB        0  ready         -
+10.0.0.7:3128                     3   0       3         3    0    0    0      -       0 B        0  resting 60 s  ProxyError: net::ERR_PROXY_CONNECTION_FAILED at http://ex...
 ```
 
 `avg s` is the moving average of the response time. A long last error is shortened in the
@@ -158,7 +159,10 @@ for entry in pool.stats():
 | `average_seconds` | Mean duration of its successful page loads, since it was added. |
 | `moving_average_seconds` | Response time of its recent answers: each new answer counts for a fifth, so a proxy that became slow shows it after a few requests. Failures without an answer do not count. |
 | `status_403`, `status_429`, `status_5xx` | Answers with these status codes. 403 and 429 are failures; 5xx answers are counted but are not failures. |
-| `last_error` | The last failure, such as `"ProxyError: ..."`, `"RequestTimeout: ..."` or `"HTTP 429"`; `None` until there is one. A success does not clear it. |
+| `last_error` | The last failure, such as `"ProxyError: ..."`, `"RequestTimeout: ..."`, `"HTTP 429"` or `"blocked on shop.example: cloudflare"`; `None` until there is one. A success does not clear it. |
+| `received` | Bytes its answers brought, as `Response.transferred` counts them. |
+| `blocked` | Answers that `detect_blocks` recognised as a protection's page. |
+| `blocked_on` | The sites it rests for after such an answer, until each rest ends. |
 
 Records are kept in memory for the life of the pool. `remove()` drops a proxy's record with it.
 

@@ -1,4 +1,4 @@
-# Speed: four modes
+# Speed: the modes
 
 A browser is slow when it does work nobody asked for. `mode` says how much of a browser
 each request should use.
@@ -8,17 +8,19 @@ session.get(url)                    # mode="fast": the page, as soon as its cont
 session.get(url, mode="full")       # the page, completely loaded
 session.get(url, mode="raw")        # no page at all: the bytes the server sent
 session.get(url, mode="status")     # only the status code and headers; no body at all
+session.get(url, mode="http")       # what raw mode asks, sent without a tab (leanpage[http])
 ```
 
-| | `fast` (default) | `full` | `raw` | `status` |
-| --- | --- | --- | --- | --- |
-| Scripts run | yes | yes | no | no |
-| `response.text` | rendered HTML | rendered HTML | the server's HTML, decoded | empty |
-| `response.content` | `text` as UTF-8 | `text` as UTF-8 | the exact bytes | empty |
-| Done when | HTML parsed, scripts ran | `load` fired | the body arrived | the headers arrived |
-| Not downloaded | images, media, fonts, stylesheets, trackers | images, media, fonts | everything but the document | everything, the body included |
-| `wait_for`, `evaluate`, screenshots, PDF | yes | yes | no | no |
-| Cookies, proxy, TLS, headers | the session's, a real Chromium's | same | same | same |
+| | `fast` (default) | `full` | `raw` | `status` | `http` |
+| --- | --- | --- | --- | --- | --- |
+| Scripts run | yes | yes | no | no | no |
+| `response.text` | rendered HTML | rendered HTML | the server's HTML, decoded | empty | the server's HTML, decoded |
+| `response.content` | `text` as UTF-8 | `text` as UTF-8 | the exact bytes | empty | the exact bytes |
+| Done when | HTML parsed, scripts ran | `load` fired | the body arrived | the headers arrived | the body arrived |
+| Not downloaded | images, media, fonts, stylesheets, trackers | images, media, fonts | everything but the document | everything, the body included | everything but the document |
+| `wait_for`, `evaluate`, screenshots, PDF | yes | yes | no | no | no |
+| Takes a tab | yes | yes | yes | yes | no |
+| Cookies, proxy, TLS, headers | the session's, a real Chromium's | same | same | same | the session's cookies and proxy; Chrome's TLS and headers, sent by curl_cffi |
 
 Set the mode for a session, `Session(mode="full")`, or for one request.
 
@@ -125,6 +127,15 @@ so `max_pages` bounds concurrency in these modes too. Raw mode holds the whole b
 and with `allow_redirects=False` it returns a redirect with an empty body, because Chromium
 keeps none.
 
+## Http mode
+
+`mode="http"` asks what raw mode asks, as this session's Chrome would ask it, but sends the
+request with curl_cffi instead of a tab: the same TLS and HTTP/2 handshakes, the headers
+Chrome sends in the order it sends them, the session's cookies both ways. On loopback a
+request takes about a millisecond instead of four, and since it takes no tab it never waits
+behind pages that render. `fetch_from=` sends it as a page's script would. What it matches
+and how it learns that from Chrome is in [http-mode.md](http-mode.md).
+
 ## Auto mode
 
 `mode="auto"` asks for the page raw, as in raw mode, and looks at what came. It renders the
@@ -181,6 +192,14 @@ session.get(url, wait_until="load")
 A request that takes a screenshot or a PDF waits for `load` and downloads images in fast mode
 too, because a picture of a page without them helps nobody.
 
+## Stopping early
+
+`stop_when=".result"` reads a page as soon as the selector matches and stops the rest of its
+loading: scripts still on their way, images, requests the page makes later. A results page
+that streams its list in the first kilobytes is read before its last scripts arrive, with
+less traffic. Without a match the page is read at `wait_until` as usual, so `stop_when` can
+make a request shorter but never longer.
+
 ## Fresh pages, cached resources
 
 Within a session Chromium keeps an HTTP cache, which makes the scripts and stylesheets of a
@@ -191,6 +210,10 @@ So an address the session has loaded before is requested again, with the header 
 sends when a page is refreshed (`Cache-Control: max-age=0`). A first visit is sent exactly as
 Chromium makes it. `fresh=False`, for a session or a request, leaves the page to the cache
 whenever the server allowed caching. A `Cache-Control` header of your own is never replaced.
+
+Across sessions nothing is shared: each starts with an empty cache. A
+[static cache](sessions.md#a-static-cache) keeps the files a server marks as never changing,
+versioned scripts and stylesheets, and serves them to every session given it.
 
 Service workers never answer in the server's place. A site's service worker would serve later
 visits from its own offline copy, without a status code or headers from the server; every
