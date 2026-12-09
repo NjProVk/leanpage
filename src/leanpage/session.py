@@ -42,6 +42,7 @@ from .errors import (
 )
 from .extract import compile_spec, extract_html
 from .fingerprint import Fingerprint
+from .httpmode import HttpClients
 from .keep import DevCache, keep_evidence, load_state, save_state
 from .persona import Persona, geo_services, zone_from
 from .persona import apply as apply_persona
@@ -58,7 +59,7 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("leanpage")
 
-MODES = ("fast", "full", "raw", "status", "auto")
+MODES = ("fast", "full", "raw", "status", "auto", "http")
 # What a cookie needs to be set again exactly as it was (Storage.setCookies' fields).
 _CARRIED_FIELDS = (
     "name",
@@ -290,6 +291,11 @@ class AsyncSession:
                                browser's network stack with this session's cookies and proxy.
                      "status"  stops as soon as the status and headers arrived; the body is
                                never downloaded. For checking addresses.
+                     "http"    the request this session's Chrome would send, sent without a
+                               tab by curl_cffi: Chrome's TLS and HTTP/2 handshakes, its
+                               headers in its order, the session's cookies both ways. Needs
+                               `pip install "leanpage[http]"`. Per request, `fetch_from=` a
+                               page address sends it as that page's script would, by fetch().
     wait_until       "load", "domcontentloaded", "networkidle" or "commit".
                      Default: "domcontentloaded" in fast mode, except for a request that takes
                      a screenshot or a PDF; "load" in full mode.
@@ -406,6 +412,7 @@ class AsyncSession:
         self._bound = 0
         self._lock = asyncio.Lock()
         self._tabs: set[Tab] = set()
+        self._http = HttpClients()  # mode="http": curl_cffi clients, made when first used.
         self._pages: set = set()  # Pages from open(), each holding a tab slot until closed.
         self._closed = False
         self._closing: asyncio.Task | None = None
@@ -511,6 +518,7 @@ class AsyncSession:
         evaluate = options.pop("evaluate", None)
         capture = _urls(options.pop("capture", None)) or ()
         extract = options.pop("extract", None)
+        fetch_from = options.pop("fetch_from", None)
         if extract is not None:
             compile_spec(extract)  # A wrong spec fails here, before anything is sent.
         screenshot = options.pop("screenshot", False)
@@ -529,7 +537,7 @@ class AsyncSession:
             screenshot = None
         else:
             raise ValueError('screenshot must be True, "viewport" or "full"')
-        if mode in EARLY:
+        if mode in EARLY or mode == "http":
             asked = {
                 "wait_for": wait_for,
                 "evaluate": evaluate,
@@ -549,7 +557,8 @@ class AsyncSession:
         sent = self._headers | fold(headers)
         body = None
         if json is not None:
-            body = json_module.dumps(json).encode("utf-8")
+            # As a page's script writes it with JSON.stringify: compact, UTF-8.
+            body = json_module.dumps(json, separators=(",", ":"), ensure_ascii=False).encode()
             sent.setdefault("content-type", ("Content-Type", "application/json"))
         elif data is not None:
             if isinstance(data, (bytes, bytearray)):
@@ -566,6 +575,7 @@ class AsyncSession:
         if (
             (self._fresh if fresh is None else fresh)
             and method == "GET"
+            and mode != "http"  # No browser cache to get round.
             and "cache-control" not in sent
             and (len(self._seen) > _SEEN_LIMIT or hash(urldefrag(url)[0]) in self._seen)
         ):
@@ -588,8 +598,13 @@ class AsyncSession:
         if block_urls is None:
             block_urls = TRACKERS if fast else ()
         page_size = self._viewport if viewport is None else _viewport(viewport)
-        if mode in EARLY:
+        if mode in EARLY or mode == "http":
             page_size = None  # Nothing is laid out, so there is nothing to size.
+        if fetch_from is not None:
+            if mode != "http":
+                raise ValueError('fetch_from is for mode="http"')
+            if urlsplit(fetch_from).scheme not in ("http", "https"):
+                raise ValueError("fetch_from must be the http(s) address of a page")
         return Plan(
             method=method,
             url=url,
@@ -617,6 +632,7 @@ class AsyncSession:
             persona=self._persona,
             capture=capture,
             extract=extract,
+            fetch_from=fetch_from,
         )
 
     async def request(
@@ -687,8 +703,11 @@ class AsyncSession:
             if self._rate:
                 await self._rate.wait(host)
             try:
-                located = await self._located(engine, plan, proxy)
-                response = await self._load(engine, located, proxy)
+                if plan.mode == "http":
+                    response = await self._load_http(engine, plan, proxy)
+                else:
+                    located = await self._located(engine, plan, proxy)
+                    response = await self._load(engine, located, proxy)
             except BrowserClosedError:
                 # Chromium itself died (crash, OOM kill). The next connect() starts a new
                 # one; a GET is safe to repeat there, anything else is the caller's call.
@@ -712,6 +731,10 @@ class AsyncSession:
             if proxy and self._pool:
                 accepted = response.status_code not in _REFUSED
                 self._pool._report(proxy, accepted, response.elapsed, status=response.status_code)
+            if response.mode in ("fast", "full"):
+                # The client hints this page asked Chrome for, for later mode="http" requests.
+                # Raw and status loads end before the page is in place: Chrome keeps none.
+                self._http.note(proxy, response.url, response.headers)
             response.attempts = attempt
             response.proxy = proxy.label if proxy else None
             if response.status_code not in policy.statuses or attempt > policy.total:
@@ -778,6 +801,7 @@ class AsyncSession:
             else:
                 result = await tab.evaluate() if plan.evaluate is not None else None
                 final, text = await tab.snapshot()
+                self._http.spoke(final, tab.protocol)  # For later mode="http" requests.
                 elapsed = time.perf_counter() - started
                 response = Response(
                     final, status, headers, text, elapsed, complete, mode=plan.mode, reason=reason
@@ -948,6 +972,28 @@ class AsyncSession:
             for task in workers:
                 task.cancel()
             await asyncio.gather(closer, return_exceptions=True)
+
+    async def _load_http(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Response:
+        """mode="http": the request Chrome would send, without a tab; see httpmode.py."""
+        cdp = await engine.connect()
+        context = await self._context(engine, cdp, proxy)
+        cookies = self._cookies_for(plan, context)
+        if cookies:
+            await cdp.send("Storage.setCookies", {"cookies": cookies, "browserContextId": context})
+        self._busy[proxy] += 1
+        try:
+            response = await self._http.send(cdp, context, engine, plan, proxy)
+        except (LeanpageError, TimeoutError) as error:
+            if self._debug_dir:
+                await keep_evidence(self._debug_dir, plan.url, plan.mode, None, error)
+            raise
+        finally:
+            self._busy[proxy] -= 1
+        if plan.extract is not None:
+            response.data = extract_html(response.text, plan.extract, response.url)
+        if self._debug_dir and response.status_code >= 400:
+            await keep_evidence(self._debug_dir, plan.url, plan.mode, None, None, response)
+        return response
 
     def _cookies_for(self, plan: Plan, context: str) -> list[dict]:
         """Cookies to set before this navigation: the session's plain ones the first time a
@@ -1180,6 +1226,7 @@ class AsyncSession:
     async def _close(self) -> None:
         for tab in tuple(self._tabs):
             tab.abort(BrowserClosedError("Session was closed during the request"))
+        await self._http.close()
         await asyncio.gather(*(page.close() for page in tuple(self._pages)), return_exceptions=True)
         if self._state is not None and self._contexts:
             try:

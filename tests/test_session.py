@@ -79,7 +79,7 @@ def test_headers_and_post():
             assert echo["headers"]["x-both"] == "request"
             assert echo["headers"]["referer"] == "http://r/"
             posted = (await session.post(origin.url("/headers"), json={"k": [1, 2]})).json()
-            assert posted["method"] == "POST" and posted["body"] == '{"k": [1, 2]}'
+            assert posted["method"] == "POST" and posted["body"] == '{"k":[1,2]}'  # stringify
             assert posted["headers"]["content-type"] == "application/json"
             form = (await session.post(origin.url("/headers"), data={"a": "1", "b": "x y"})).json()
             assert form["body"] == "a=1&b=x+y"

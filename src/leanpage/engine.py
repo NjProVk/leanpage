@@ -307,6 +307,10 @@ class Engine:
         self.emptying: dict[str, list[asyncio.Future]] = {}
         self._reaper: asyncio.TimerHandle | None = None
         self._identity: asyncio.Task | None = None
+        # mode="http": the headers this Chrome sends, learnt when first needed (httpmode.py).
+        self.http_templates: dict | None = None
+        self.http_scripts: dict = {}  # fetch() by its shape: (request, preflight or None)
+        self.http_learning = asyncio.Lock()
         self.since_start = 0  # Page loads given to the current Chromium.
         self.recycles = 0  # Replacements done on purpose: recycle_after, max_memory_mb.
         self.memory: int | None = None  # Bytes, as last measured; None before that.

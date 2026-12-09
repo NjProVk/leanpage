@@ -33,6 +33,47 @@ BLOCKABLE = frozenset({"Image", "Media", "Font", "Stylesheet", "Script", "Other"
 _REDIRECTS = {301, 302, 303, 307, 308}
 # Modes that stop at the response: nothing is rendered, the tab keeps its empty page.
 EARLY = frozenset({"status", "raw"})
+# Where Chrome writes each header of a navigation it builds before the network stack adds
+# Host and Connection in front and Sec-Fetch-*, Referer, Accept-Encoding, Accept-Language
+# and Cookie after. Headers of the caller's own come after these.
+_NATIVE = {
+    name: index
+    for index, name in enumerate(
+        (
+            "cache-control",
+            "device-memory",
+            "sec-ch-device-memory",
+            "dpr",
+            "sec-ch-dpr",
+            "viewport-width",
+            "sec-ch-viewport-width",
+            "sec-ch-viewport-height",
+            "rtt",
+            "downlink",
+            "ect",
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-full-version",
+            "sec-ch-ua-arch",
+            "sec-ch-ua-platform",
+            "sec-ch-ua-platform-version",
+            "sec-ch-ua-model",
+            "sec-ch-ua-bitness",
+            "sec-ch-ua-wow64",
+            "sec-ch-ua-full-version-list",
+            "sec-ch-ua-form-factors",
+            "sec-ch-prefers-color-scheme",
+            "sec-ch-prefers-reduced-motion",
+            "sec-ch-prefers-reduced-transparency",
+            "upgrade-insecure-requests",
+            "content-type",
+            "user-agent",
+            "origin",
+            "accept",
+        )
+    )
+}
+_LAST = len(_NATIVE)
 CAPTURE_LIMIT = 20 * 1024 * 1024  # A recorded response larger than this keeps no body.
 SCREEN = (1920, 1080)  # What a session's pages report as the screen, whatever the browser.
 _PROXY_FAILURES = ("ERR_PROXY", "ERR_TUNNEL", "ERR_SOCKS", "ERR_NO_SUPPORTED_PROXIES")
@@ -49,7 +90,8 @@ _SNAPSHOT = """(() => {
     text = (d.querySelector('pre') || d.body || d.documentElement || {}).textContent || '';
   else text = (d.doctype ? new XMLSerializer().serializeToString(d.doctype) + '\\n' : '')
     + (d.documentElement ? d.documentElement.outerHTML : '');
-  return {url: location.href, text};
+  const entry = performance.getEntriesByType('navigation')[0];
+  return {url: location.href, text, protocol: (entry && entry.nextHopProtocol) || ''};
 })()"""
 
 
@@ -110,6 +152,7 @@ class Plan:
     persona: Persona | None = None  # Timezone, language, CPU count, profile script.
     capture: tuple[str, ...] = ()  # URL patterns of the page's own requests to record.
     extract: Any = None  # An extraction spec (see extract.py), checked already.
+    fetch_from: str | None = None  # mode="http": sent as a fetch() from this page.
 
 
 class Tab:
@@ -160,6 +203,7 @@ class Tab:
         self.body: bytes | None = None
         self.first = True  # The request we were asked to send has not left yet.
         self.answered = False  # Its final, non-redirect response has arrived.
+        self.protocol = ""  # What Chrome spoke to the site, once the page is read.
         self.committed = False
         self.bodyless = False
         self.failure: Exception | None = None
@@ -402,8 +446,12 @@ class Tab:
             elif top and not self.answered:
                 if self.headers:
                     sent = fold(event["request"]["headers"]) | self.headers
+                    if "cookie" not in self.headers:
+                        sent.pop("cookie", None)  # Chrome adds the jar's itself, last, as ever.
+                    # Chrome sends them in the order given, and CDP gives them sorted by name.
+                    ordered = sorted(sent.items(), key=lambda item: _NATIVE.get(item[0], _LAST))
                     params["headers"] = [
-                        {"name": name, "value": value} for name, value in sent.values()
+                        {"name": name, "value": value} for _, (name, value) in ordered
                     ]
                 if self.first and plan.method != "GET":
                     params["method"] = plan.method
@@ -625,6 +673,7 @@ class Tab:
                 reply = {}
             value = reply.get("result", {}).get("value")
             if isinstance(value, dict):
+                self.protocol = value.get("protocol") or ""  # "h2", "http/1.1", "h3"
                 return value["url"], value["text"]
             if attempt < 2:
                 await asyncio.sleep(0.1)  # Mid-navigation; the next document is a moment away.

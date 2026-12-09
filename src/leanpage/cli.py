@@ -14,7 +14,7 @@ from . import __version__
 from .install import missing_libraries, outdated
 
 EXIT_OK, EXIT_BAD_ANSWER, EXIT_FAILED, EXIT_INTERRUPTED = 0, 1, 2, 130
-MODES = ("fast", "full", "raw", "status", "auto")  # As in session.py, without importing it.
+MODES = ("fast", "full", "raw", "status", "auto", "http")  # As in session.py, unimported.
 
 
 def _parser() -> argparse.ArgumentParser:

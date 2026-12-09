@@ -75,7 +75,7 @@ class Response:
                  Otherwise `text` as UTF-8.
     encoding     the encoding of `content`
     history      the redirects that led here, oldest first, each a Response without a body
-    mode         "fast", "full", "raw" or "status": how this response was obtained
+    mode         "fast", "full", "raw", "status" or "http": how this response was obtained
     complete     False when the document arrived but the page did not finish in time
     elapsed      seconds this attempt took, without waiting for a free tab
     attempts     how many attempts were made (1 unless retries happened)

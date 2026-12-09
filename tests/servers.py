@@ -15,15 +15,23 @@ from urllib.parse import urlsplit
 from leanpage import compat
 
 
+class _Headers(dict):
+    """Lower-case names to values; `lines` keeps them as sent: spelling, order, repeats."""
+
+    lines: list[tuple[str, str]]
+
+
 async def _read_request(reader):
     line = await reader.readline()
     if not line.strip():
         return None
     method, target, _ = line.decode("latin-1").split(" ", 2)
-    headers = {}
+    headers = _Headers()
+    headers.lines = []
     while (raw := await reader.readline()) not in (b"\r\n", b"\n", b""):
         name, value = raw.decode("latin-1").split(":", 1)
         headers[name.strip().lower()] = value.strip()
+        headers.lines.append((name.strip(), value.strip()))
     body = await reader.readexactly(int(headers.get("content-length", 0)))
     return method, target, headers, body
 
@@ -243,6 +251,9 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
             return _response(code, b"", [("Location", f"/chain/{left - 1}")])
         if path == "/redirect":
             return _response(302, b"", [("Location", "/")])
+        if path == "/critical":  # Wants a client hint, and wants it on this very request.
+            hints = [("Accept-CH", "Sec-CH-UA-Arch"), ("Critical-CH", "Sec-CH-UA-Arch")]
+            return _response(200, b"<html><body>hints</body></html>", [html, *hints])
         if path == "/cookie":
             cookie = ("Set-Cookie", f"sid={uuid.uuid4().hex}; Path=/")
             return _response(200, b"<html><body>cookie</body></html>", [html, cookie])

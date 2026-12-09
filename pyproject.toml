@@ -39,13 +39,15 @@ Issues = "https://github.com/NjProVk/leanpage/issues"
 [project.optional-dependencies]
 # response.css(): CSS selectors on the returned HTML.
 parse = ["selectolax>=0.4"]
+# mode="http": requests as Chrome sends them, without Chrome.
+http = ["curl_cffi>=0.17"]
 # The interactive browser API and plain-HTTP mode: Browser, AsyncBrowser, pools.
-full = ["curl_cffi>=0.15", "selectolax>=0.4"]
+full = ["curl_cffi>=0.17", "selectolax>=0.4"]
 dev = [
     "pytest>=8",
     "ruff==0.17.6",  # Pinned: a new ruff may format differently and fail CI.
     "psutil>=5.9",
-    "curl_cffi>=0.15",
+    "curl_cffi>=0.17",
     "selectolax>=0.4",
 ]
 

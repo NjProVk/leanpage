@@ -10,7 +10,7 @@ from typing import Any, Literal, TypedDict
 
 from .retry import Retry
 
-Mode = Literal["fast", "full", "raw", "status", "auto"]
+Mode = Literal["fast", "full", "raw", "status", "auto", "http"]
 WaitUntil = Literal["commit", "domcontentloaded", "load", "networkidle"]
 Resource = Literal["Image", "Media", "Font", "Stylesheet", "Script", "Other"]
 
@@ -42,3 +42,4 @@ class RequestOptions(TypedDict, total=False):
     retry: int | Retry
     retries: int | Retry
     impersonate: str
+    fetch_from: str
