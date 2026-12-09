@@ -157,6 +157,9 @@ class Options:
         default_factory=lambda: _env_amount("LEANPAGE_MAX_MEMORY_MB")
     )
     recycle_wait: float = field(default_factory=_default_recycle_wait)
+    browser_url: str | None = field(
+        default_factory=lambda: os.environ.get("LEANPAGE_BROWSER_URL") or None
+    )
 
 
 _options: Options | None = None
@@ -200,6 +203,9 @@ def configure(**changes) -> None:
     recycle_wait    seconds a replacement waits for busy tabs, new requests held meanwhile,
                 before it is put off and requests flow again. Default 60.
                 Environment: LEANPAGE_RECYCLE_WAIT.
+    browser_url a browser that runs elsewhere, used instead of starting one: its DevTools
+                address, ws://... or http://host:9222. leanpage opens its own contexts there
+                and leaves the browser running. Environment: LEANPAGE_BROWSER_URL.
     """
     global _options
     unknown = changes.keys() - Options.__dataclass_fields__.keys()
@@ -344,16 +350,21 @@ class Engine:
                 return self.cdp
             await self._stop()  # A crashed Chromium still owns a process tree and a profile.
             chosen = self.options
-            chromium = Chromium(
-                executable=chosen.executable,
-                headless=chosen.headless,
-                privacy=True,  # Never let WebRTC go around a session proxy.
-                mask_automation=True,
-                temp_dir=chosen.temp_dir,
-                window_size=(1366, 768),
-                sandbox=chosen.sandbox,
-                args=(*LEAN_ARGS, *chosen.args),
-            )
+            if chosen.browser_url:
+                from .remote import RemoteChromium
+
+                chromium: Chromium = RemoteChromium(chosen.browser_url)
+            else:
+                chromium = Chromium(
+                    executable=chosen.executable,
+                    headless=chosen.headless,
+                    privacy=True,  # Never let WebRTC go around a session proxy.
+                    mask_automation=True,
+                    temp_dir=chosen.temp_dir,
+                    window_size=(1366, 768),
+                    sandbox=chosen.sandbox,
+                    args=(*LEAN_ARGS, *chosen.args),
+                )
             self.chromium = chromium
             try:
                 cdp = await chromium.start()
@@ -363,7 +374,9 @@ class Engine:
                 raise
             # Read in the background: the first tab is created meanwhile, not afterwards.
             self._identity = (
-                asyncio.ensure_future(self._identify(chromium)) if chosen.headless else None
+                asyncio.ensure_future(self._identify(chromium))
+                if chosen.headless or chosen.browser_url
+                else None
             )
             self.cdp = cdp
             self.generation += 1

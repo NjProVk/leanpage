@@ -185,3 +185,35 @@ def test_chromium_runs_without_the_testing_set_of_experiments():
         assert "--disable-field-trial-config" in switches
 
     run(scenario)
+
+
+def test_a_browser_that_runs_elsewhere_is_used_and_left_running(monkeypatch):
+    # Browserless, Steel, a Chrome in a container next to this one: leanpage opens its
+    # contexts and tabs there and starts or stops no browser of its own.
+    from dataclasses import replace
+
+    import leanpage.engine as engine_module
+    from leanpage.chromium import Chromium
+    from leanpage.errors import LeanpageError
+
+    async def scenario(origin):
+        outside = Chromium(temp_dir=TEMP)
+        await outside.start()
+        try:
+            port = (outside.profile_path / "DevToolsActivePort").read_text().split()[0]
+            remote = replace(engine_module.options(), browser_url=f"http://127.0.0.1:{port}")
+            monkeypatch.setattr(engine_module, "_options", remote)
+            async with AsyncSession() as session:
+                page = await session.get(origin.url("/headers"), headers={"X-Team": "red"})
+                assert page.json()["headers"]["x-team"] == "red"
+                assert session._engine.chromium.process is None, "no browser of our own"
+            async with AsyncSession(proxy="socks5://u:p@127.0.0.1:9") as relayed:
+                with pytest.raises(LeanpageError, match="relay"):
+                    await relayed.get(origin.url("/"))
+            assert outside.process.poll() is None, "the browser elsewhere is still running"
+            targets = await outside.cdp.send("Target.getTargets")
+            assert not [t for t in targets["targetInfos"] if t["url"].startswith("http")]
+        finally:
+            await outside.close()
+
+    run(scenario)

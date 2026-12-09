@@ -544,6 +544,11 @@ class AsyncSession:
         """The proxy Chromium is given: the real one, or the relay that does for it what
         Chromium cannot (a SOCKS login, SOCKS4a, the caller's DNS)."""
         if relay_needed(proxy, self._resolver):
+            if self._attach().options.browser_url:
+                raise LeanpageError(
+                    "A SOCKS login, SOCKS4a and dns= go through leanpage's relay on this "
+                    "machine, which a browser elsewhere (browser_url) cannot reach"
+                )
             return (await self._relay(proxy)).address
         return proxy.server if proxy else None
 
