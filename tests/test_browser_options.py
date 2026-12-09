@@ -10,6 +10,7 @@ from leanpage.chromium import _with_disabled_features
 pytest.importorskip("curl_cffi", reason='needs pip install "leanpage[full]"')
 
 from leanpage import AsyncBrowser, AsyncSession, NavigationError  # noqa: E402
+from leanpage.page import AsyncPage
 
 
 @pytest.fixture
@@ -110,6 +111,28 @@ def test_the_filter_and_a_proxy_login_share_one_interception(site):
                     assert echo["headers"]["x-proxy-user"] == "anna"
 
         asyncio.run(scenario())
+
+
+def test_a_proxy_login_stops_only_documents(monkeypatch):
+    # Chromium keeps the login per context: the page's scripts and styles need no stop.
+    paused = []
+    original = AsyncPage._request_paused
+
+    async def spy(self, event):
+        paused.append(event["request"]["url"])
+        await original(self, event)
+
+    monkeypatch.setattr(AsyncPage, "_request_paused", spy)
+    with Served(users={"anna": "secret"}) as (origin, proxy):
+
+        async def scenario():
+            async with AsyncBrowser(temp_dir=TEMP, proxy=proxy.url("anna")) as browser:
+                async with await browser.open(origin.url("/styled"), wait_until="load") as page:
+                    assert await page.evaluate("document.documentElement.dataset.tracked")
+
+        asyncio.run(scenario())
+    assert any(url.endswith("/styled") for url in paused)
+    assert not [url for url in paused if url.endswith((".js", ".css"))], paused
 
 
 def test_dialogs_can_be_left_to_the_caller():

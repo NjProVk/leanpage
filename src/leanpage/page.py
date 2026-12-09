@@ -173,12 +173,14 @@ class AsyncPage(Actions):
             self._on("Fetch.authRequired", self._auth_required)
             # One Fetch.enable for everything: a second call would replace these patterns,
             # and the proxy's login would stop working.
+            patterns = [{"urlPattern": "*", "resourceType": kind} for kind in self._blocked]
             if auth:
-                patterns = [{"urlPattern": "*"}]  # Every request, file:// ones included.
-            else:
-                patterns = [{"urlPattern": "*", "resourceType": kind} for kind in self._blocked]
-                if files:
-                    patterns.append({"urlPattern": "file:*"})
+                # The proxy asks for the login on a context's first request, a document;
+                # Chromium keeps it for that context, so scripts, styles and XHR go through
+                # without stopping here.
+                patterns.append({"urlPattern": "*", "resourceType": "Document"})
+            if files:
+                patterns.append({"urlPattern": "file:*"})
             await self.send("Fetch.enable", {"patterns": patterns, "handleAuthRequests": auth})
 
     def _response_received(self, event: dict) -> None:
