@@ -59,6 +59,35 @@ def test_rendering_is_needed_for_app_shells_and_checks_only():
     assert runs_scripts("<script>x()</script>") and not runs_scripts('<script type="text/x">')
 
 
+def _plain_mode() -> str:
+    from leanpage.session import _has_curl
+
+    return "http" if _has_curl() else "raw"
+
+
+# How auto mode reads a page it does not render: without a tab where curl_cffi is there.
+PLAIN = _plain_mode()
+
+
+def test_auto_mode_reads_through_http_first_without_a_tab():
+    async def scenario(origin):
+        async with AsyncSession(mode="auto", auto_first="raw") as session:
+            assert (await session.get(origin.url("/static-list"))).mode == "raw"
+        if PLAIN != "http":
+            return
+        async with AsyncSession(mode="auto") as session:
+            plain = await session.get(origin.url("/static-list"))
+            assert plain.mode == "http" and session._attach().tabs == 0, "no tab was opened"
+            origin.hits.clear()
+            page = await session.get(origin.url("/shell"))
+            assert page.mode == "fast" and "<h1>Rendered</h1>" in page.text
+            assert origin.paths().count("/shell") == 1, "rendered from what http mode read"
+        with pytest.raises(ValueError, match="auto_first"):
+            AsyncSession(auto_first="curl")
+
+    run(scenario)
+
+
 def test_auto_mode_renders_only_what_needs_it():
     async def scenario(origin):
         async with AsyncSession(mode="auto") as session:
@@ -69,13 +98,13 @@ def test_auto_mode_renders_only_what_needs_it():
             data = await session.get(origin.url("/data.json"))
             waited = await session.get(origin.url("/static-list"), wait_for=".item")
             posted = await session.post(origin.url("/headers"), data={"a": "1"})
-        assert static.mode == "raw" and static.text.count('class="item"') == 2
+        assert static.mode == PLAIN and static.text.count('class="item"') == 2
         assert shell.mode == "fast" and "Rendered" in shell.text
         assert again.mode == "fast", "a section that needed rendering goes straight there"
         # Asked once each time: the first raw read is rendered without asking again, and the
         # second time the shell went straight to rendering.
         assert origin.paths().count("/shell") == 2
-        assert article.mode == "raw" and data.mode == "raw"
+        assert article.mode == PLAIN and data.mode == PLAIN
         assert waited.mode == "fast", "wait_for needs a rendered page"
         assert posted.mode == "fast" and origin.paths().count("/headers") == 1, "sent once"
 
@@ -257,7 +286,7 @@ def test_extract_finds_the_same_data_rendered_or_raw():
             with pytest.raises(ValueError, match="status mode downloads none"):
                 await session.get(origin.url("/"), mode="status", extract=spec)
         assert rendered.data == raw.data == auto.data
-        assert auto.mode == "raw", "a spec does not force rendering when selectolax is there"
+        assert auto.mode == PLAIN, "a spec does not force rendering when selectolax is there"
         assert rendered.data["items"] == ["Apple EUR", "Pear EUR"]
         assert rendered.data["products"] == [{"name": "Apple EUR"}, {"name": "Pear EUR"}]
         assert built.data["items"] == ["Apple EUR", "Pear EUR"], "content a script added"

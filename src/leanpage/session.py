@@ -200,6 +200,33 @@ def _has_selectolax() -> bool:
     return True
 
 
+def _has_curl() -> bool:
+    """curl_cffi is there, new enough for mode="http"."""
+    from .httpmode import _curl
+
+    try:
+        _curl()
+    except ImportError:
+        return False
+    return True
+
+
+def _auto_first(value, mobile: bool) -> str:
+    """How mode="auto" reads a page first: "http" without a tab where curl_cffi is
+    installed, else "raw" through a tab."""
+    if value not in (None, "http", "raw"):
+        raise ValueError('auto_first must be "http", "raw" or None')
+    if value == "http":
+        if mobile:
+            raise ValueError('auto_first="http" sends what desktop Chrome sends: not with mobile')
+        if not _has_curl():
+            raise ImportError('auto_first="http" needs curl_cffi: pip install "leanpage[http]"')
+        return "http"
+    if value is None and not mobile and _has_curl():
+        return "http"
+    return "raw"
+
+
 def _persona(privacy, fingerprint, seed, timezone, locale):
     """(Persona or None, screen size, Fingerprint or None) for a session's privacy options."""
     if privacy not in {False, True, "extended"}:
@@ -432,6 +459,7 @@ class AsyncSession:
         shadow_dom: bool = False,
         mobile: bool = False,
         geolocation=None,
+        auto_first: str | None = None,
     ):
         self._mode = _mode(mode)
         # A person's input on open() pages, and a look around each page get() renders.
@@ -440,6 +468,7 @@ class AsyncSession:
         self._seed = seed
         self._shadow_dom = bool(shadow_dom)  # Pages read with their open shadow roots.
         self._mobile = bool(mobile)  # Chrome on an Android phone instead of a desktop.
+        self._auto_first = _auto_first(auto_first, self._mobile)
         self._geolocation = geolocation_of(geolocation)
         self._seeds = itertools.count()
         self._wait_until = _wait_until(wait_until)
@@ -1159,7 +1188,8 @@ class AsyncSession:
             return zone
 
     async def _auto(self, method: str, url: str, **options) -> Response:
-        """mode="auto": raw first; rendered when the raw page is not what a browser shows.
+        """mode="auto": read first without rendering, in http mode where curl_cffi is
+        installed (no tab), else raw; rendered when that page is not what a browser shows.
 
         A request that needs a rendered page anyway (wait_for, evaluate, screenshot...),
         a method other than GET (it must not be sent twice), and a section of a site
@@ -1175,7 +1205,8 @@ class AsyncSession:
             render_only = True  # Without selectolax a spec can only run in the page.
         if method.upper() != "GET" or render_only or self._rendered_hosts.get(section):
             return await self._fetch(method, url, mode="fast", **options)
-        raw = await self._fetch(method, url, mode="raw", **options)
+        first = "raw" if options.get("har") else self._auto_first  # A HAR is a tab's.
+        raw = await self._fetch(method, url, mode=first, **options)
         rendered = needs_rendering(raw.status_code, raw.content_type, raw.text)
         if len(self._rendered_hosts) >= _AUTO_HOSTS:
             self._rendered_hosts.pop(next(iter(self._rendered_hosts)))

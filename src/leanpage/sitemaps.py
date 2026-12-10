@@ -128,6 +128,10 @@ def _changed(text: str, since: float) -> str:
     return _ENTRY.sub(kept, text)
 
 
+def _plain(session) -> str:
+    return getattr(session, "_auto_first", "raw")
+
+
 def named_in_robots(text: str, origin: str) -> list[str]:
     """The sitemaps a robots.txt names, absolute."""
     return list(
@@ -136,9 +140,10 @@ def named_in_robots(text: str, origin: str) -> list[str]:
 
 
 async def _get(session, url: str, options: dict):
-    """The body of a file in raw mode, or None when there is none to read."""
+    """The body of a file, read without a tab where curl_cffi is installed (as auto mode
+    reads first), else in raw mode; None when there is none to read."""
     try:
-        response = await session.get(url, mode="raw", **options)
+        response = await session.get(url, mode=_plain(session), **options)
     except (LeanpageError, TimeoutError, ValueError) as error:
         log.info("Sitemap %s not read: %s", url, error)
         return None

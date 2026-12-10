@@ -377,7 +377,8 @@ class _Robots:
     async def _read(self, origin: str) -> RobotFileParser:
         parser = RobotFileParser(origin + "/robots.txt")
         try:
-            answer = await self.session.get(origin + "/robots.txt", mode="raw", **self.options)
+            mode = getattr(self.session, "_auto_first", "raw")  # No tab where curl_cffi is.
+            answer = await self.session.get(origin + "/robots.txt", mode=mode, **self.options)
         except LeanpageError as error:
             log.info("No robots.txt from %s (%s): nothing is crawled there", origin, error)
             parser.disallow_all = True  # Unreachable: RFC 9309 says assume complete disallow.

@@ -99,3 +99,4 @@ class SessionOptions(TypedDict, total=False):
     shadow_dom: bool
     mobile: bool
     geolocation: tuple[float, float]
+    auto_first: Literal["http", "raw"] | None
