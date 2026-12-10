@@ -647,8 +647,9 @@ Session(dev_cache=".leanpage-cache")    # each page asked for once while you wri
   read raw when it should have been rendered. Ask for `mode="fast"` there.
 - The HTTP API speaks plain HTTP: put a reverse proxy with TLS in front when it leaves the
   machine.
-- macOS is tested on CI, but the watchdog does not run there. On Linux ARM64,
-  `leanpage install` takes Chrome for Testing 153 or newer.
+- macOS is not supported yet: the test suite runs there on CI and does not pass (leftover
+  processes and profiles, Cmd instead of Ctrl shortcuts). Linux ARM64 works; there
+  `leanpage install` takes Chrome for Testing 153 or newer, which has no WebGL.
 - For an API that needs no browser, `mode="http"` answers at HTTP-client speed as the
   session's identity. Nothing on the page runs then, and HTTP/3 is not used; the details are
   in [docs/http-mode.md](https://github.com/NjProVk/leanpage/blob/main/docs/http-mode.md#limits).

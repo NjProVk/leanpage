@@ -15,6 +15,7 @@ PROBE = r"""(async () => {
   const getParameter = WebGLRenderingContext.prototype.getParameter;
   const options = Intl.DateTimeFormat().resolvedOptions();
   return {
+    webgl: !!gl,
     renderer: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : null,
     native: Function.prototype.toString.call(getParameter),
     name: getParameter.name,
@@ -67,7 +68,8 @@ def test_privacy_gives_a_consistent_profile():
             echo = (await session.get(origin.url("/headers"))).json()
             async with await session.open(origin.url("/")) as page:
                 on_page = await page.evaluate(PROBE)
-        assert seen["renderer"] == profile.webgl_renderer
+        # Chrome for Testing on Linux ARM64 has no WebGL at all: nothing to report then.
+        assert seen["renderer"] == (profile.webgl_renderer if seen["webgl"] else None)
         assert seen["native"] == "function getParameter() { [native code] }"
         assert seen["name"] == "getParameter"
         assert seen["timezone"] == profile.timezone and seen["locale"] == profile.locale
