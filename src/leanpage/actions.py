@@ -407,7 +407,6 @@ class Actions:
         its own), it is scrolled into view directly, as without humanize."""
         state = self._state
         width, height = await self._view()
-        await self._mouse_over((0.0, 0.0, width, height))
         before = None
         for _ in range(4):
             quad = await self._quad(found)
@@ -422,6 +421,9 @@ class Actions:
             if (top, bottom) == before:
                 break  # The wheel does not move it.
             before = (top, bottom)
+            # Only now, with a wheel to turn, does the mouse have to be over the page: put
+            # there earlier, it could land on the element and never travel to it.
+            await self._mouse_over((0.0, 0.0, width, height))
             goal = height * state.random.uniform(0.3, 0.6)
             await human.turn_wheel(self._input, state, (top + bottom) / 2 - goal)
             await self._still(found)

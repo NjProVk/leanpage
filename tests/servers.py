@@ -458,6 +458,15 @@ worker.onmessage = e => document.querySelector('#seen').textContent = JSON.strin
   page: [navigator.hardwareConcurrency, navigator.userAgent], worker: e.data});
 </script></body></html>"""
             return _response(200, page, [html])
+        if path == "/cover":  # One button over the whole window, and the moves seen.
+            page = b"""<!doctype html><html><body style="margin:0">
+<button id="cover" style="position:fixed;inset:0">cover</button><script>
+window.moves = 0;
+addEventListener('pointermove', e => {
+  if (e.isTrusted) moves += e.getCoalescedEvents ? e.getCoalescedEvents().length || 1 : 1;
+}, true);
+</script></body></html>"""
+            return _response(200, page, [html])
         if path == "/watch-frame":  # A short page around a frame that scrolls on its own.
             page = b"""<!doctype html><html><body style="margin:0">
 <iframe id="box" src="/tall" style="position:absolute;left:400px;top:100px;border:0"

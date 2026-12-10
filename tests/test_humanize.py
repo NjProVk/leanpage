@@ -318,3 +318,15 @@ def test_the_same_seed_moves_the_same_way():
         assert first != other
 
     run(scenario)
+
+
+def test_the_first_humanized_click_travels_even_onto_a_huge_target():
+    # The mouse was put somewhere in the window before every first action, wheel or not;
+    # landing on the element, it then clicked there without having moved at all.
+    async def scenario(origin):
+        async with AsyncSession(humanize=True) as session:
+            async with await session.open(origin.url("/cover")) as page:
+                await page.click("#cover")
+                assert await page.evaluate("moves") >= 5
+
+    run(scenario)
