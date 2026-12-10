@@ -145,6 +145,7 @@ class Response:
         "captured",
         "collected",
         "complete",
+        "timings",
         "data",
         "elapsed",
         "encoding",
@@ -187,6 +188,9 @@ class Response:
         self.data: Any = None
         self.captured: list[dict] = []
         self.collected: list[str] = []  # With collect=: HTML of each match, in order.
+        # Browser modes: seconds spent queued for a tab, getting the tab ready, on the
+        # navigation, waiting, looking around (humanize, scroll), reading; reused_tab.
+        self.timings: dict = {}
         self.screenshot: bytes | None = None
         self.pdf: bytes | None = None
         self.history: list[Response] = []

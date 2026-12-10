@@ -325,6 +325,10 @@ class Engine:
         self.http_learning = asyncio.Lock()
         self.since_start = 0  # Page loads given to the current Chromium.
         self.recycles = 0  # Replacements done on purpose: recycle_after, max_memory_mb.
+        # Tabs started, and requests served by a tab another request had emptied: the
+        # second is what saves starting a renderer each time.
+        self.tabs_created = 0
+        self.tabs_reused = 0
         self.memory: int | None = None  # Bytes, as last measured; None before that.
         self._measured = float("-inf")
         self._measuring: asyncio.Task | None = None
@@ -584,6 +588,7 @@ class Engine:
             if not waiting:
                 self.parked.pop(context, None)
             if tab.reusable:
+                self.tabs_reused += 1
                 return tab
             self._gone(tab)
             spawn(tab.close())
@@ -598,11 +603,13 @@ class Engine:
                 handoff.add_done_callback(self._unclaimed)  # Nobody is waiting for it now.
                 raise
             if tab is not None and tab.reusable:
+                self.tabs_reused += 1
                 return tab
         if self.tabs >= self.options.max_pages:
             self._evict()  # Never more renderers than max_pages: a parked one makes room.
         tab = make()
         self.tabs += 1
+        self.tabs_created += 1
         try:
             await tab.create()
         except BaseException:
@@ -770,6 +777,8 @@ class Engine:
             "pages_since_start": self.since_start,
             "chromium_starts": self.generation,
             "recycles": self.recycles,
+            "tabs_created": self.tabs_created,
+            "tabs_reused": self.tabs_reused,
             "memory_mb": None if self.memory is None else round(self.memory / 1048576),
         }
 
@@ -802,7 +811,8 @@ def stats() -> list[dict]:
     (loading now, and pages from `session.open()`), idle_tabs (emptied, waiting for their
     session's next request), queued, max_pages, pages_loaded, pages_since_start (since this
     Chromium started), chromium_starts (above 1 + recycles means Chromium died and was
-    replaced), recycles (replaced on purpose: recycle_after, max_memory_mb), memory_mb (what
+    replaced), recycles (replaced on purpose: recycle_after, max_memory_mb), tabs_created and
+    tabs_reused (a request served by a tab an earlier one emptied), memory_mb (what
     its processes use, measured at most every 10 s when a page load ends; None before the
     first measurement and where it cannot be measured).
     """

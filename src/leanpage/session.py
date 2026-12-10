@@ -954,7 +954,11 @@ class AsyncSession:
             await asyncio.sleep(policy.pause(attempt, response.headers.get("retry-after")))
 
     async def _load(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Response:
+        clock = time.perf_counter
+        mark = clock()
         await engine.take_slot((id(self), proxy))
+        # Where the time went, in seconds: see Response.timings.
+        timings: dict = {"queued": clock() - mark}
         tab: Tab | None = None
         reusable = False
         self._busy[proxy] += 1
@@ -971,20 +975,25 @@ class AsyncSession:
             collected = None  # With collect=: what it matched.
             try:
                 async with compat.timeout(plan.timeout) as budget:
+                    mark = clock()
                     tab = await engine.checkout(context, lambda: Tab(cdp, context, proxy, self))
                     self._tabs.add(tab)
+                    timings["reused_tab"] = tab.loads > 0
                     # Reading the browser's own User-Agent is part of its start, which no
                     # timeout counts. It runs while the first tab opens; waiting for the
                     # rest of it does not use up this request's budget.
-                    clock = asyncio.get_running_loop().time
-                    before = clock()
+                    loop_clock = asyncio.get_running_loop().time
+                    before = loop_clock()
                     identity = await engine.identity()
-                    budget.reschedule(budget.when() + (clock() - before))
+                    budget.reschedule(budget.when() + (loop_clock() - before))
                     await tab.prepare(plan, identity)
+                    timings["tab"], mark = clock() - mark, clock()
                     await tab.navigate()
+                    timings["navigate"], mark = clock() - mark, clock()
                     await tab.wait()
                     if tab.early:
                         await tab.stop()  # What was asked for is there: the rest can go.
+                    timings["wait"], mark = clock() - mark, clock()
                     if plan.humanize and not tab.bodyless:
                         # A look around before reading, within this request's time; a
                         # second is kept for reading the page.
@@ -994,6 +1003,8 @@ class AsyncSession:
                             collected = await tab.scroll_through(budget.when() - 1.0)
                         else:
                             collected = await tab._value(_MATCHES, plan.collect) or []
+                    if plan.humanize or plan.scroll or plan.collect:
+                        timings["looking"], mark = clock() - mark, clock()
             except TimeoutError:
                 if tab is None or not tab.committed:
                     message = f"No document from {plan.url} within {plan.timeout:g} s"
@@ -1041,6 +1052,8 @@ class AsyncSession:
                 Response(address, code, said, "", 0.0, mode=plan.mode, body=b"", reason=phrase)
                 for address, code, phrase, said in tab.hops
             ]
+            timings["read"] = max(clock() - mark, 0.0) if "wait" in timings else 0.0
+            response.timings = timings
             response.transferred = tab.transferred
             if plan.mode in EARLY:  # Ended at the response, before Chrome counted it.
                 response.transferred = max(tab.transferred, _estimated(plan.mode, headers, tab))

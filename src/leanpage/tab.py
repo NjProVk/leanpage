@@ -267,6 +267,7 @@ class Tab:
         self._applied: dict = {}  # Settings in force on this target.
         self._script: str | None = None  # The id of the persona's script on this target.
         self._removers: list = []
+        self.loads = 0  # Requests this tab has served: more than one, it was reused.
         # Where the mouse is on this tab: it stays there from one request to the next.
         seed = owner._next_seed() if hasattr(owner, "_next_seed") else None
         self.input_state = human.InputState(random.Random(seed) if seed is not None else None)
@@ -426,6 +427,7 @@ class Tab:
     async def prepare(self, plan: Plan, identity: dict | None) -> None:
         """Make this tab ready for `plan`, sending only what differs from its current state."""
         self._begin(plan)
+        self.loads += 1
         self.changed.clear()
         auth = self.proxy is not None and self.proxy.http_login
         override = dict(identity or {})
