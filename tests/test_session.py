@@ -276,3 +276,31 @@ def test_a_page_stuck_in_a_script_is_still_read():
             assert again.ok, "the tab works after it"
 
     run(scenario)
+
+
+def test_frames_and_consent_banners_can_be_left_out():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            await session.get(origin.url("/framed"), wait_until="load")
+            assert origin.paths().count("/inner") == 2
+            origin.hits.clear()
+            page = await session.get(origin.url("/framed"), frames=False, wait_until="load")
+            assert "The page itself" in page.text and "/inner" not in origin.paths()
+            origin.hits.clear()
+            await session.get(origin.url("/framed"), frames="same-site", wait_until="load")
+            assert origin.paths().count("/inner") == 1, "only the frame of the page's own site"
+            with pytest.raises(ValueError, match="frames must be"):
+                await session.get(origin.url("/"), frames="none")
+
+        from leanpage.blocking import CONSENT
+        from leanpage.tab import _url_matcher
+
+        assert _url_matcher(CONSENT).fullmatch("https://cdn.cookielaw.org/scripttemplates/x.js")
+        async with AsyncSession(block_consent=True) as session:
+            plan = session._plan("GET", origin.url("/framed"), {})
+            assert set(CONSENT) <= set(plan.block_urls)
+            assert not set(CONSENT) & set(
+                session._plan("GET", origin.url("/"), {"block_consent": False}).block_urls
+            )
+
+    run(scenario)

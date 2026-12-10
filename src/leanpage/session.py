@@ -32,7 +32,7 @@ from urllib.parse import urldefrag, urlencode, urlsplit
 
 from . import compat
 from .auto import needs_rendering
-from .blocking import FAST_RESOURCES, TRACKERS
+from .blocking import CONSENT, FAST_RESOURCES, TRACKERS
 from .blocks import detect
 from .engine import Engine, create, engine_for_running_loop, spawn
 from .errors import (
@@ -127,6 +127,7 @@ _SESSION_OPTIONS = frozenset(
         "rate_limit",
         "viewport",
         "impersonate",
+        "auto_first",
     }
 )
 _RENDER_ONLY = (
@@ -198,6 +199,13 @@ def _has_selectolax() -> bool:
     except ImportError:
         return False
     return True
+
+
+def _frames(value):
+    """frames=: True (every frame loads), False (none) or "same-site"."""
+    if value is True or value is False or value == "same-site":
+        return value
+    raise ValueError('frames must be True, False or "same-site"')
 
 
 def _has_curl() -> bool:
@@ -460,6 +468,8 @@ class AsyncSession:
         mobile: bool = False,
         geolocation=None,
         auto_first: str | None = None,
+        frames=True,
+        block_consent: bool = False,
     ):
         self._mode = _mode(mode)
         # A person's input on open() pages, and a look around each page get() renders.
@@ -474,6 +484,8 @@ class AsyncSession:
         self._wait_until = _wait_until(wait_until)
         self._blocked = _blocked(block_resources)
         self._block_urls = _urls(block_urls)
+        self._frames = _frames(frames)
+        self._block_consent = bool(block_consent)
         self._fresh = bool(fresh)
         # Hashes of addresses that may be in the browser's cache, oldest first.
         self._seen: dict[int, None] = {}
@@ -683,6 +695,8 @@ class AsyncSession:
         verify = options.pop("verify", None)
         blocked = _blocked(options.pop("block_resources", None))
         block_urls = _urls(options.pop("block_urls", None))
+        frames = _frames(options.pop("frames", self._frames))
+        block_consent = bool(options.pop("block_consent", self._block_consent))
         fresh = options.pop("fresh", None)
         follow = _one_of(
             "allow_redirects",
@@ -796,6 +810,8 @@ class AsyncSession:
             block_urls = self._block_urls
         if block_urls is None:
             block_urls = TRACKERS if fast else ()
+        if block_consent:
+            block_urls = tuple(dict.fromkeys((*block_urls, *CONSENT)))
         page_size = self._viewport if viewport is None else _viewport(viewport)
         if mode in EARLY or mode == "http":
             page_size = None  # Nothing is laid out, so there is nothing to size.
@@ -831,6 +847,7 @@ class AsyncSession:
             wait_for=wait_for,
             blocked=blocked,
             block_urls=block_urls,
+            frames=frames,
             viewport=page_size,
             evaluate=evaluate,
             screenshot=screenshot,

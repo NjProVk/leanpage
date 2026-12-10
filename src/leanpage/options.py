@@ -50,6 +50,8 @@ class RequestOptions(TypedDict, total=False):
     collect: str
     wait_for_response: str | Sequence[str]
     har: Any
+    frames: bool | Literal["same-site"]
+    block_consent: bool
 
 
 class ManyOptions(RequestOptions, total=False):
@@ -100,3 +102,5 @@ class SessionOptions(TypedDict, total=False):
     mobile: bool
     geolocation: tuple[float, float]
     auto_first: Literal["http", "raw"] | None
+    frames: bool | Literal["same-site"]
+    block_consent: bool

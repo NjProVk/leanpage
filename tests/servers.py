@@ -487,6 +487,13 @@ addEventListener('pointermove', e => {
 <script>window.secret = 42;</script>
 <iframe id="leaf" src="/leaf" width="200" height="80"></iframe></body></html>"""
             return _response(200, page, [html])
+        if path == "/framed":  # Frames of its own site and of another, and a consent banner.
+            page = f"""<!doctype html><html><head><title>Framed</title>
+<script src="https://cdn.cookielaw.org/scripttemplates/otSDKStub.js"></script></head>
+<body><p id="own">The page itself</p>
+<iframe src="/inner?same"></iframe><iframe src="{other}/inner?other"></iframe>
+</body></html>"""
+            return _response(200, page.encode(), [html])
         if path == "/busy":  # A script that never ends holds the page before it is done.
             page = b"""<!doctype html><html><head><title>Busy</title></head><body>
 <p id="before">Before the loop</p><script>while (true) {}</script></body></html>"""

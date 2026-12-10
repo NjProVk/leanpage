@@ -183,6 +183,14 @@ def fold(*sources) -> dict[str, tuple[str, str]]:
     return merged
 
 
+def _site_of(url: str) -> tuple[str, str]:
+    """Scheme and registrable domain: what makes two addresses the same site."""
+    from .crawl import _domain
+
+    parts = urlsplit(url)
+    return parts.scheme, _domain(parts.hostname or "")
+
+
 @functools.lru_cache(maxsize=64)
 def _url_matcher(patterns: tuple[str, ...]):
     """One regular expression for a set of DevTools URL patterns (`*` and `?` wildcards)."""
@@ -239,6 +247,7 @@ class Plan:
     document: Any = None
     wait_for_response: tuple[str, ...] = ()  # Read once these have been answered.
     har: Any = None  # A path: everything the tab sends and gets, written as HAR.
+    frames: Any = True  # False: no frame is loaded; "same-site": only those of the page's site.
 
 
 class Tab:
@@ -389,7 +398,8 @@ class Tab:
         document = {"urlPattern": "*", "resourceType": "Document"}
         patterns = [document | {"requestStage": "Response"}]
         auth = self.proxy is not None and self.proxy.http_login
-        if auth or self.headers or plan.method != "GET" or plan.document is not None:
+        unframed = plan.frames is not True and plan.mode not in EARLY
+        if auth or self.headers or plan.method != "GET" or plan.document is not None or unframed:
             patterns.append(document | {"requestStage": "Request"})
         if plan.mode not in EARLY:  # A stopped request never gets as far as subresources.
             patterns += [
@@ -793,6 +803,10 @@ class Tab:
         plan = self.plan
         if kind in plan.blocked:
             return True
+        if kind == "Document" and plan.frames is not True:  # A frame's document.
+            if plan.frames is False:
+                return True
+            return _site_of(url) != _site_of(self.final_url or plan.url)
         matcher = _url_matcher(plan.block_urls)
         return bool(matcher and matcher.fullmatch(url))
 

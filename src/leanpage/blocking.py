@@ -33,3 +33,36 @@ _TRACKER_HOSTS = (
 TRACKERS: tuple[str, ...] = tuple(
     pattern for host in _TRACKER_HOSTS for pattern in (f"*://{host}/*", f"*://*.{host}/*")
 )
+
+# Cookie-consent platforms, for block_consent=True: without their scripts there is no banner
+# over the page, its screenshot and its text. A site that shows nothing until consent is
+# given then shows nothing.
+_CONSENT_HOSTS = (
+    "cookielaw.org",  # OneTrust
+    "onetrust.com",
+    "cookiebot.com",
+    "privacy-center.org",  # Didomi
+    "didomi.io",
+    "usercentrics.eu",
+    "consensu.org",  # IAB consent platforms, Quantcast Choice among them
+    "quantcast.com",
+    "trustarc.com",
+    "truste.com",
+    "privacy-mgmt.com",  # Sourcepoint
+    "sp-prod.net",
+    "consentmanager.net",
+    "iubenda.com",
+    "cookieyes.com",
+    "cdn-cookieyes.com",
+    "osano.com",
+    "cookie-script.com",
+    "termly.io",
+    "cookiefirst.com",
+    "cookiehub.net",
+    "civiccomputing.com",
+    "uniconsent.com",
+    "fundingchoicesmessages.google.com",
+)
+CONSENT: tuple[str, ...] = tuple(
+    pattern for host in _CONSENT_HOSTS for pattern in (f"*://{host}/*", f"*://*.{host}/*")
+)
