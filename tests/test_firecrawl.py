@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import importlib.util
+import json
 import threading
 import time
 
@@ -33,10 +34,10 @@ class FakeSession:
         return Response(url, 200, headers, self.html, 0.0, mode="raw", body=self.body)
 
 
-async def until_done(client, job: str, patience: float = 60.0) -> dict:
+async def until_done(client, job: str, patience: float = 60.0, kind: str = "crawl") -> dict:
     deadline = time.monotonic() + patience
     while time.monotonic() < deadline:
-        status = (await client.call("GET", f"/v2/crawl/{job}")).json()
+        status = (await client.call("GET", f"/v2/{kind}/{job}")).json()
         if status["status"] != "scraping":
             return status
         await asyncio.sleep(0.2)
@@ -78,6 +79,142 @@ def test_scrape_reads_a_pdf_as_text():
         {"timeout": 5.0},
         {"timeout": 5.0, "mode": "raw"},
     ], "the bytes fetched again, without rendering"
+
+
+PICTURES = """<html><head><meta property="og:image" content="/og.png">
+<meta name="twitter:image" content="https://cdn.example.com/card.jpg"></head><body>
+<nav><a href="/">Home</a></nav><main><h1>Fruit</h1>
+<img src="/a.png" srcset="/a-2x.png 2x, /a-3x.png 3x"><img data-src="/lazy.png" src="data:,">
+<picture><source srcset="/b.webp"><img src="/b.png"></picture><img src="/a.png#again">
+<template><img src="/hidden.png"></template><p class="note">Keep this.</p>
+<div class="ad">Buy now.</div></main></body></html>"""
+
+
+def test_scrape_options_become_leanpage_options():
+    wanted = firecrawl.Scrape(
+        {"mobile": True, "location": {"country": "de"}, "includeTags": ["main"], "maxAge": 9e12}
+    )
+    assert wanted.session_options == {
+        "mobile": True,
+        "timezone": "Europe/Berlin",
+        "locale": "de-DE",
+    }
+    assert wanted.include == ["main"] and wanted.exclude is None
+    assert wanted.max_age == firecrawl.MAX_AGE, "a week at most, as Firecrawl"
+    japan = firecrawl.Scrape({"location": {"country": "JP", "languages": ["en-US", "ja-JP"]}})
+    assert japan.session_options == {"timezone": "Asia/Tokyo", "locale": "en-US"}
+    assert firecrawl.Scrape({"location": {"country": "ZZ"}}).session_options == {}
+    for wrong in (
+        {"location": {"country": "Germany"}},
+        {"location": "DE"},
+        {"includeTags": ["div > p"]},
+        {"excludeTags": "nav"},
+        {"mobile": "yes"},
+        {"maxAge": -1},
+        {"actions": [{"type": "wait"}]},
+        {"actions": [{"type": "wait", "milliseconds": 10, "selector": "p"}]},
+        {"actions": [{"type": "fly"}]},
+        {"actions": [{"type": "pdf", "format": "B5"}]},
+        {"actions": [{"type": "scroll", "direction": "left"}]},
+        {"actions": [{"type": "click", "selector": "a"}], "leanpage": {"mode": "raw"}},
+        {"actions": [{"type": "write", "text": "x"}] * 51},
+    ):
+        with pytest.raises(firecrawl.Failure) as refused:
+            firecrawl.Scrape(wrong)
+        assert refused.value.status == 400, wrong
+    with pytest.raises(firecrawl.Failure, match="crawls"):
+        firecrawl.Scrape({"actions": [{"type": "scrape"}]}, actions=False)
+
+    body = {
+        "url": "https://example.com/fruit/",
+        "formats": ["markdown", "images"],
+        "excludeTags": [".ad", "img"],
+    }
+    page = asyncio.run(firecrawl.scrape(FakeSession(PICTURES), body))["data"]
+    assert page["markdown"] == "# Fruit\n\nKeep this."
+    assert page["images"] == [
+        "https://example.com/og.png",
+        "https://cdn.example.com/card.jpg",
+        "https://example.com/a.png",
+        "https://example.com/a-2x.png",
+        "https://example.com/a-3x.png",
+        "https://example.com/lazy.png",
+        "https://example.com/b.webp",
+        "https://example.com/b.png",
+    ], "absolute, each once, without data: addresses and templates"
+    only = asyncio.run(
+        firecrawl.scrape(FakeSession(PICTURES), {"url": body["url"], "includeTags": [".note"]})
+    )
+    assert only["data"]["markdown"] == "Keep this."
+
+
+def test_max_age_serves_scrapes_from_a_bounded_cache(monkeypatch):
+    cache, session = firecrawl.Cache(), FakeSession()
+    url = "https://example.com/fruit"
+
+    def scraped(**body):
+        return asyncio.run(firecrawl.scrape(session, {"url": url, **body}, cache=cache))["data"]
+
+    first = scraped(maxAge=60_000)
+    assert first["metadata"]["cacheState"] == "miss" and len(session.asked) == 1
+    again = scraped(maxAge=60_000)
+    assert again["metadata"]["cacheState"] == "hit" and again["metadata"]["cachedAt"]
+    assert again["markdown"] == first["markdown"] and len(session.asked) == 1
+    assert "cacheState" not in scraped()["metadata"] and len(session.asked) == 2, "no maxAge"
+    scraped(maxAge=60_000, formats=["links"])
+    assert len(session.asked) == 3, "other formats are another entry"
+    later = time.time() + 120
+    monkeypatch.setattr(firecrawl.time, "time", lambda: later)
+    assert scraped(maxAge=60_000)["metadata"]["cacheState"] == "miss", "older than maxAge"
+    assert scraped(maxAge=600_000)["metadata"]["cacheState"] == "hit"
+
+    small = firecrawl.Cache(entries=2, size=10_000)
+    for name in "abc":
+        small.put(name, {"markdown": name * 100, "metadata": {}})
+    assert len(small) == 2 and small.get("a", 60) is None and small.get("c", 60)
+    small.put("big", {"markdown": "x" * 5000, "metadata": {}})
+    assert small.get("big", 60) is None, "a page of more than a quarter is not kept"
+    sized = firecrawl.Cache(entries=100, size=10_000)
+    for name in "defgh":
+        sized.put(name, {"markdown": name * 2000, "metadata": {}})
+    assert len(sized) == 4 and sized._bytes <= 10_000 and sized.get("d", 60) is None
+
+
+def test_job_pages_wait_in_a_file_and_come_a_page_at_a_time(monkeypatch):
+    jobs = firecrawl.Jobs()
+    job = firecrawl._Job("crawl", "https://example.com/")
+    jobs._jobs[job.id] = job
+    for number in range(5):
+        job.add({"markdown": f"page {number} " + "x" * 100, "metadata": {"n": number}})
+    assert job.completed == 5 and not hasattr(job, "pages"), "not held in memory"
+    monkeypatch.setattr(firecrawl, "PAGE_BYTES", 300)  # About two pages in an answer.
+    base = "http://127.0.0.1:8000"
+
+    def status(query: str = "") -> dict:
+        return json.loads(asyncio.run(jobs.status("crawl", job.id, base, query)))
+
+    first = status()
+    assert [page["metadata"]["n"] for page in first["data"]] == [0, 1]
+    assert first["next"] == f"{base}/v2/crawl/{job.id}?skip=2", "while it runs, always a next"
+    job.status = "completed"
+    seen, address = [], f"{base}/v2/crawl/{job.id}?limit=1"
+    while address:
+        answer = status(address.partition("?")[2])
+        seen += [page["metadata"]["n"] for page in answer["data"]]
+        address = answer["next"]
+    assert seen == [0, 1, 2, 3, 4] and answer["completed"] == answer["total"] == 5
+    assert status("skip=5") == status("skip=5") and status("skip=5")["next"] is None
+    with pytest.raises(firecrawl.Failure):
+        status("skip=-1")
+    with pytest.raises(firecrawl.Failure) as other:
+        jobs.errors("batch/scrape", job.id)
+    assert other.value.status == 404, "a crawl is not a batch scrape"
+    job.finished = time.time() - firecrawl.KEEP - 1
+    with pytest.raises(firecrawl.Failure):
+        jobs.errors("crawl", job.id)
+    assert job._file is None and job.read(0, None) == [], "the file went with the job"
+    job.add({"late": True})
+    assert job.completed == 5
 
 
 def test_scrape_answers_like_firecrawl():
@@ -132,6 +269,120 @@ def test_scrape_answers_like_firecrawl():
             assert "rendered false" in waited.json()["data"]["markdown"]
             missing = await client.call("POST", "/v2/scrape", {"url": origin.url("/nowhere")})
             assert missing.json()["data"]["metadata"]["statusCode"] == 404
+
+    run(scenario)
+
+
+def test_actions_work_the_page_before_it_is_read():
+    async def scenario(origin):
+        async with serving() as client:
+            script = (
+                "[navigator.userAgent.includes('Android'),"
+                " Intl.DateTimeFormat().resolvedOptions().timeZone, navigator.language]"
+            )
+            body = {
+                "url": origin.url("/locators"),
+                "formats": ["markdown", "screenshot"],
+                "mobile": True,
+                "location": {"country": "DE"},
+                "actions": [
+                    {"type": "click", "selector": "#email"},
+                    {"type": "write", "text": "me@example.org"},
+                    {"type": "press", "key": "Tab"},
+                    {"type": "click", "selector": "#save"},
+                    {"type": "wait", "selector": "#later a"},
+                    {"type": "wait", "milliseconds": 50},
+                    {"type": "scroll", "direction": "down"},
+                    {
+                        "type": "executeJavascript",
+                        "script": "document.querySelector('#email').value",
+                    },
+                    {"type": "executeJavascript", "script": script},
+                    {"type": "executeJavascript", "script": "null"},
+                    {"type": "scrape"},
+                    {"type": "screenshot", "fullPage": True},
+                    {"type": "pdf", "format": "A4", "landscape": True},
+                ],
+            }
+            reply = await client.call("POST", "/v2/scrape", body)
+            assert reply.status == 200, reply.body
+            page = reply.json()["data"]
+            done = page["actions"]
+            assert done["javascriptReturns"] == [
+                {"type": "string", "value": "me@example.org"},
+                {"type": "object", "value": [True, "Europe/Berlin", "de-DE"]},
+                {"type": "object", "value": None},
+            ], "mobile and location reach the page"
+            assert done["scrapes"][0]["url"] == origin.url("/locators")
+            assert '<div id="out">saved</div>' in done["scrapes"][0]["html"]
+            assert done["screenshots"][0].startswith("data:image/png;base64,")
+            assert base64.b64decode(done["pdfs"][0].split(",", 1)[1])[:5] == b"%PDF-"
+            assert "saved" in page["markdown"] and "Arrived later" in page["markdown"]
+            assert page["screenshot"].startswith("data:image/png;base64,")
+            assert page["metadata"]["statusCode"] == 200
+
+            for action in (
+                {"type": "click", "selector": "#nothing"},
+                {"type": "executeJavascript", "script": "no.such.thing"},
+                {"type": "press", "key": "NoSuchKey"},
+            ):
+                failed = await client.call(
+                    "POST",
+                    "/v2/scrape",
+                    {"url": origin.url("/locators"), "actions": [action], "timeout": 2000},
+                )
+                assert failed.status == 400 and failed.json()["code"] == "ACTION_FAILED", action
+
+    run(scenario)
+
+
+def test_batch_scrape_is_a_job_to_poll():
+    async def scenario(origin):
+        async with serving() as client:
+            urls = [
+                origin.url("/article"),
+                origin.url("/static-list"),
+                origin.url("/status/404"),
+                "ftp://example.com/x",
+            ]
+            refused = await client.call("POST", "/v2/batch/scrape", {"urls": urls})
+            assert refused.status == 400 and "ftp://" in refused.json()["error"]
+            started = await client.call(
+                "POST",
+                "/v2/batch/scrape",
+                {"urls": urls, "ignoreInvalidURLs": True, "maxConcurrency": 2},
+            )
+            job = started.json()
+            assert job["success"] and job["invalidURLs"] == ["ftp://example.com/x"]
+            assert job["url"].endswith(f"/v2/batch/scrape/{job['id']}")
+            status = await until_done(client, job["id"], kind="batch/scrape")
+            assert status["status"] == "completed" and status["next"] is None
+            assert status["completed"] == status["total"] == 3
+            pages = {page["metadata"]["sourceURL"]: page for page in status["data"]}
+            assert pages[origin.url("/article")]["markdown"].startswith("# Pears & apples")
+            assert pages[origin.url("/status/404")]["metadata"]["statusCode"] == 404
+            first = (await client.call("GET", f"/v2/batch/scrape/{job['id']}?limit=2")).json()
+            assert len(first["data"]) == 2 and first["next"].endswith("?skip=2&limit=2")
+            rest = (await client.call("GET", first["next"].split(str(client.port), 1)[1])).json()
+            assert len(rest["data"]) == 1 and rest["next"] is None
+            assert first["data"] + rest["data"] == status["data"]
+            errors = (await client.call("GET", f"/v2/batch/scrape/{job['id']}/errors")).json()
+            assert errors == {"errors": [], "robotsBlocked": []}
+            assert (await client.call("GET", f"/v2/crawl/{job['id']}")).status == 404
+
+            failing = await client.call(
+                "POST", "/v2/batch/scrape", {"urls": [origin.url("/hang")], "timeout": 1000}
+            )
+            done = await until_done(client, failing.json()["id"], kind="batch/scrape")
+            assert done["completed"] == 0 and done["total"] == 1 and done["data"] == []
+            path = f"/v2/batch/scrape/{failing.json()['id']}/errors"
+            (error,) = (await client.call("GET", path)).json()["errors"]
+            assert error["url"] == origin.url("/hang") and "RequestTimeout" in error["error"]
+            slow = await client.call(
+                "POST", "/v2/batch/scrape", {"urls": [origin.url("/hang")], "timeout": 30000}
+            )
+            cancelled = await client.call("DELETE", f"/v2/batch/scrape/{slow.json()['id']}")
+            assert cancelled.json() == {"success": True, "status": "cancelled"}
 
     run(scenario)
 
@@ -204,6 +455,13 @@ def test_crawl_is_a_job_to_poll():
             assert set(pages[origin.url("/site/a")]) == {"markdown", "metadata"}
             errors = (await client.call("GET", f"/v2/crawl/{job['id']}/errors")).json()
             assert errors == {"errors": [], "robotsBlocked": []}
+            paged, address = [], f"/v2/crawl/{job['id']}?limit=2"
+            while address:
+                answer = (await client.call("GET", address)).json()
+                assert len(answer["data"]) <= 2
+                paged += answer["data"]
+                address = answer["next"] and answer["next"].split(str(client.port), 1)[1]
+            assert paged == status["data"], "Firecrawl's pages, by next"
 
             # Without crawlEntireDomain only addresses under the start are followed.
             narrow = await client.call(
@@ -253,6 +511,13 @@ def test_firecrawls_own_sdk_works_against_leanpage():
                 origin.url("/site/a"),
                 origin.url("/site/a/deep"),
             }
+
+            pair = [origin.url("/article"), origin.url("/static-list")]
+            batched = await asyncio.to_thread(
+                app.batch_scrape, pair, formats=["markdown"], poll_interval=1
+            )
+            assert batched.status == "completed"
+            assert {doc.metadata.source_url for doc in batched.data} == set(pair)
 
             mapped = await asyncio.to_thread(app.map, origin.url("/site/"), limit=3)
             assert len(mapped.links) == 3 and mapped.links[0].url == origin.url("/site/")

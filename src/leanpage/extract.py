@@ -281,6 +281,55 @@ def links(html: str, base_url: str, internal: bool | None = None) -> list[str]:
     return list(found)
 
 
+_IMAGE_TAGS = _some_tags(frozenset({"img", "source", "meta", "base", "template"}))
+_IMAGE_META = frozenset(
+    {"og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"}
+)
+
+
+def _image_urls(html: str, base_url: str) -> list[str]:
+    """Absolute http(s) addresses of the page's images, each once, in page order: <img> src,
+    data-src and srcset, <source srcset>, and the Open Graph and Twitter images."""
+    found: list[str] = []
+    base_href = None
+    inert = 0
+    for name, source, is_end in _tokens(html, _IMAGE_TAGS, text=False):
+        if name == "template":
+            if is_end:
+                inert = max(inert - 1, 0)
+            elif not _self_closed(source):
+                inert += 1
+            continue
+        if is_end or inert:
+            continue
+        if name == "base":
+            if base_href is None:
+                base_href = _attributes(source).get("href")
+            continue
+        attributes = _attributes(source)
+        if name == "meta":
+            key = (attributes.get("property") or attributes.get("name") or "").strip().lower()
+            if key in _IMAGE_META and attributes.get("content"):
+                found.append(attributes["content"])
+            continue
+        if name == "img":
+            found += [attributes[key] for key in ("src", "data-src") if attributes.get(key)]
+        for key in ("srcset", "data-srcset") if name == "img" else ("srcset",):
+            for candidate in (attributes.get(key) or "").split(","):
+                address = candidate.strip(_SPACE_CHARS).split(maxsplit=1)
+                if address:
+                    found.append(address[0])
+    resolve = _Resolver(_base_of(base_url, base_href))
+    images: dict[str, None] = {}
+    for ref in found:
+        ref = ref.strip(_URL_EDGES)
+        if ref and not ref[:5].lower() == "data:":
+            url = resolve(ref).partition("#")[0]
+            if url.startswith(("http://", "https://")):
+                images[url] = None
+    return list(images)
+
+
 _META_TAGS = _some_tags(frozenset({"meta", "link", "title", "html", "base", "svg"}))
 # Open Graph and Twitter properties whose value is an address.
 _OG_URLS = frozenset(

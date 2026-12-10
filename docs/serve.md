@@ -72,7 +72,7 @@ the server stops, also between requests.
 | `DELETE /sessions/<name>` | Closes a named session now. |
 | `GET /health` | `{"ok": true, "version": "..."}` |
 | `GET /metrics` | Prometheus text format. See [Metrics](#metrics). |
-| `POST /v2/scrape`, `POST /v2/crawl`, `GET /v2/crawl/<id>`, `POST /v2/map` | Firecrawl's API. See [Firecrawl-compatible endpoints](#firecrawl-compatible-endpoints). |
+| `POST /v2/scrape`, `POST /v2/batch/scrape`, `POST /v2/crawl`, `POST /v2/map`, ... | Firecrawl's API. See [Firecrawl-compatible endpoints](#firecrawl-compatible-endpoints). |
 
 `GET` endpoints also answer `HEAD`. Connections are kept alive between requests.
 
@@ -237,6 +237,7 @@ from firecrawl import Firecrawl
 
 app = Firecrawl(api_key="change-me", api_url="http://127.0.0.1:8000")
 page = app.scrape("https://example.com", formats=["markdown", "links"])
+pages = app.batch_scrape(["https://example.com/a", "https://example.com/b"])
 job = app.crawl("https://example.com/docs/", limit=50)
 links = app.map("https://example.com").links
 ```
@@ -244,31 +245,88 @@ links = app.map("https://example.com").links
 | Method and path | Answer |
 | --- | --- |
 | `POST /v2/scrape` | `{"success": true, "data": {"markdown": ..., "metadata": {...}}}` |
+| `POST /v2/batch/scrape` | `{"success": true, "id": ..., "url": ...}`: the pages load in the background. |
+| `GET /v2/batch/scrape/<id>` | As for a crawl, below. |
+| `GET /v2/batch/scrape/<id>/errors`, `DELETE /v2/batch/scrape/<id>` | As for a crawl. |
 | `POST /v2/crawl` | `{"success": true, "id": ..., "url": ...}`: the crawl runs in the background. |
-| `GET /v2/crawl/<id>` | `{"success": true, "status": "scraping", "completed": 3, "total": 4, "data": [...], ...}`; `status` becomes `completed`, `failed` or `cancelled`. |
+| `GET /v2/crawl/<id>` | `{"success": true, "status": "scraping", "completed": 3, "total": 4, "next": ..., "data": [...], ...}`; `status` becomes `completed`, `failed` or `cancelled`. |
 | `GET /v2/crawl/<id>/errors` | `{"errors": [{"id", "timestamp", "url", "error"}], "robotsBlocked": []}` |
 | `DELETE /v2/crawl/<id>` | Stops the crawl: `{"success": true, "status": "cancelled"}` |
 | `POST /v2/map` | `{"success": true, "links": [{"url": ...}, ...]}` |
 
-**Scrape** (and a crawl's `scrapeOptions`):
+**Scrape** (and a crawl's `scrapeOptions`, and a batch scrape's body):
 
 | Field | |
 | --- | --- |
 | `url` | Required. |
-| `formats` | `markdown` (the default), `html`, `rawHtml`, `links`, `screenshot` (also `{"type": "screenshot", "fullPage": true}` and `screenshot@fullPage`). `html` and `rawHtml` are both the document as the browser has it, not cleaned; a screenshot is a `data:image/png;base64,...` address. Other formats, such as `json`, `summary` or `changeTracking`, need Firecrawl's own services and are refused with 400. |
+| `formats` | `markdown` (the default), `html`, `rawHtml`, `links`, `images`, `screenshot` (also `{"type": "screenshot", "fullPage": true}` and `screenshot@fullPage`). `html` and `rawHtml` are both the document as the browser has it, not cleaned; `images` are the addresses of the page's images (`<img>` `src`, `data-src` and `srcset`, `<source srcset>`, the Open Graph and Twitter image), absolute and each once; a screenshot is a `data:image/png;base64,...` address. Other formats, such as `json`, `summary` or `changeTracking`, need Firecrawl's own services and are refused with 400. |
 | `onlyMainContent` | Default `true`: Markdown of the main content only, as `response.markdown(main=True)`. |
+| `includeTags`, `excludeTags` | Selectors of what the Markdown keeps, or leaves out, as `markdown(include=..., exclude=...)`: a tag, `.class`, `#id`, `[attr]`, `[attr=value]` and combinations such as `div.note` ([parsing.md](parsing.md)). They do not change `html`. |
 | `waitFor` | Milliseconds to wait once the page is ready, before it is read. |
 | `timeout` | Milliseconds for the page load. |
 | `headers`, `skipTlsVerification` | As in Firecrawl. |
-| `actions` | Refused with 400. |
+| `mobile` | `true`: Chrome on an Android phone, as the session option `mobile=True`. |
+| `location` | `{"country": "DE", "languages": ["de-DE"]}`: pages report the country's timezone and the first language (without `languages`, the country's own), as the session options `timezone=` and `locale=`. Some 60 common countries are known; for another, only `languages` counts. Requests still leave from the server, or its proxy: choose a proxy in that country for the address. |
+| `actions` | Done on the page before it is read; see below. |
+| `maxAge`, `storeInCache` | See [the cache](#the-cache-maxage) below. |
 | `leanpage` | leanpage's own request options, such as `{"mode": "raw"}` or `{"wait_for": ".price"}`. |
 
-Other fields (`location`, `proxy`, `maxAge`, `blockAds`, `includeTags`, ...) are accepted and
-ignored. `metadata` holds `title`, `description`, `language`, `robots`, Open Graph properties
-(`ogTitle`, `ogImage`, ...), Twitter properties (`twitter:card`), `sourceURL`, `url` (after
-redirects), `statusCode` and `contentType`. A page that answered 404 is a document with
-`statusCode` 404, as in Firecrawl. Pages load in the server's mode (`--mode`) with its proxy
-and session options, in a new session per call.
+Other fields (`proxy`, `blockAds`, `parsers`, ...) are accepted and ignored. `metadata` holds
+`title`, `description`, `language`, `robots`, Open Graph properties (`ogTitle`, `ogImage`,
+...), Twitter properties (`twitter:card`), `sourceURL`, `url` (after redirects), `statusCode`
+and `contentType`. A page that answered 404 is a document with `statusCode` 404, as in
+Firecrawl. Pages load in the server's mode (`--mode`) with its proxy and session options, in a
+new session per call. A PDF gives its text as `markdown`, page by page, when the server has
+`leanpage[pdf]`; a PDF that a browser mode showed is loaded again in raw mode for its bytes.
+
+**Actions** run on a live page (`session.open()`), in order, after the page has loaded and
+`waitFor` has passed; then the page is read as it is. Firecrawl's actions:
+
+| Action | Fields | Does |
+| --- | --- | --- |
+| `wait` | `milliseconds`, or `selector` | Waits that long, or until the selector matches. |
+| `click` | `selector`, `all` | Clicks the first match once it is visible; with `all`, every match. |
+| `write` | `text` | Types the text, key by key, into what has the focus (click a field first). |
+| `press` | `key` | Presses a key: `Enter`, `Tab`, `ArrowDown`, `Control+a`, ... |
+| `scroll` | `direction` (`down`, `up`), `selector` | Scrolls the window, or the element, by its height. |
+| `screenshot` | `fullPage` | A PNG, into `actions.screenshots`. |
+| `scrape` | | The address and HTML at that moment, into `actions.scrapes`. |
+| `executeJavascript` | `script` | Runs the script in the page; its value (a promise is awaited) and its JavaScript type go into `actions.javascriptReturns` as `{"type", "value"}`. |
+| `pdf` | `format` (`A0` to `A6`, `Letter`, `Legal`, `Tabloid`, `Ledger`), `landscape`, `scale` | The page as a PDF, into `actions.pdfs`. |
+
+```json
+{"url": "https://shop.example/search", "formats": ["markdown"], "actions": [
+  {"type": "click", "selector": "#q"}, {"type": "write", "text": "pears"},
+  {"type": "press", "key": "Enter"}, {"type": "wait", "selector": ".result"}]}
+```
+
+The document then has `actions: {"screenshots": [...], "scrapes": [...], "javascriptReturns":
+[...], "pdfs": [...]}`, in the order of the actions. Screenshots and PDFs are `data:` addresses
+(`data:image/png;base64,...`, `data:application/pdf;base64,...`) rather than links to
+Firecrawl's storage. At most 50 actions; an action that fails (a selector that does not appear
+within the scrape's `timeout`, a script that throws, an unknown key) answers 400 with the code
+`ACTION_FAILED` and says which. With actions, `leanpage` takes `wait_until`, `wait_for` and
+`block_resources` only. Crawls refuse actions. A screenshot action's `quality` and `viewport`
+are not used yet.
+
+#### The cache: maxAge
+
+A scrape (or a batch scrape) with `maxAge` (milliseconds) is answered from the server's memory
+when the same address was scraped with the same options no longer ago than that; its
+`metadata` then has `cacheState: "hit"` and `cachedAt`, and otherwise `cacheState: "miss"`.
+Without `maxAge`, or with 0, nothing is looked up or kept, as before. Only answers of 2xx
+status are kept, `storeInCache: false` keeps none, and scrapes with actions never use it. The
+cache holds at most 1000 pages and about 64 MB, the least recently used going first, none
+longer than a week (`maxAge` is cut to a week, as Firecrawl does). It lives as long as the
+server.
+
+**Batch scrape:** `urls` (at most 10000), the scrape fields above for every address,
+`maxConcurrency` (1 to 64, default 8: pages loading at once for this batch) and
+`ignoreInvalidURLs`: without it an address that is not http(s) refuses the whole batch with
+400; with it such addresses are left out and listed in the answer's `invalidURLs`. Every
+address is scraped as `/v2/scrape` would, in one session for the batch, actions included.
+`webhook` is refused. `total` is the number of addresses, `completed` those that loaded;
+the others are in `/errors`.
 
 **Crawl:** `url`, `limit` (default 1000, at most 10000), `maxDiscoveryDepth`, `includePaths`
 and `excludePaths` (regular expressions on the path, or on the whole address with
@@ -276,9 +334,18 @@ and `excludePaths` (regular expressions on the path, or on the whole address wit
 address are followed, as Firecrawl does), `allowSubdomains`, `allowExternalLinks`,
 `ignoreRobotsTxt` (robots.txt is kept by default, as Firecrawl does), `maxConcurrency` and
 `scrapeOptions`. `prompt` and `webhook` are refused; `sitemap`, `delay` and
-`ignoreQueryParameters` are ignored. At most 10 crawls run at once. The pages are kept in
-memory until an hour after the crawl ended; `next` is always `null`, as every page comes in
-one answer.
+`ignoreQueryParameters` are ignored.
+
+**Jobs** (crawls and batch scrapes together): at most 10 run at once. A finished page is
+written to a temporary file of its job, not kept in memory, in leanpage's temporary directory
+(`LEANPAGE_TEMP_DIR`, else the system's); on Linux it has no name and goes with the process.
+The file is removed an hour after the job ended, when the job's pages are gone, and when the
+server stops. A status answer holds the pages from `skip` on (a query parameter, default 0),
+at most `limit` of them (another, default all) and about 10 MB (one page at least), as
+Firecrawl pages them; `next` is the address of the rest: `.../v2/crawl/<id>?skip=40`. While a
+job runs, `next` is always given, and an answer without new pages repeats it. Once the job has
+ended and every page was in an answer, `next` is `null`. Firecrawl's SDKs follow `next` by
+themselves.
 
 **Map:** loads the address in raw mode and lists the links of that page and of the site's
 `sitemap.xml` (and the sitemaps it lists), on the same host and, with `includeSubdomains`
@@ -287,9 +354,10 @@ one answer.
 `true`) and `timeout` work as in Firecrawl. Titles are known only for the address itself.
 
 Errors of these endpoints have Firecrawl's shape, `{"success": false, "error": "...", "code":
-"..."}`: 400 for what leanpage does not support or a wrong field, 404 for an unknown crawl, 408
-when the page did not arrive in time, 429 when 10 crawls are running, 502 when it could not be
-loaded. A token, a malformed body and an unknown path are answered as for the other endpoints.
+"..."}`: 400 for what leanpage does not support, a wrong field or a failed action, 404 for an
+unknown crawl or batch scrape, 408 when the page did not arrive in time, 429 when 10 jobs are
+running, 502 when it could not be loaded. A token, a malformed body and an unknown path are
+answered as for the other endpoints.
 
 ## Sessions
 
@@ -379,7 +447,7 @@ scrape_configs:
 | `leanpage_server_connections` | gauge | | Open client connections. |
 | `leanpage_server_in_flight_requests` | gauge | | Requests being answered. |
 | `leanpage_server_named_sessions` | gauge | | Named sessions open. |
-| `leanpage_server_requests_total` | counter | `endpoint`, `code` | Requests answered, by endpoint (`fetch`, `batch`, `sessions`, `health`, `metrics`, `other`) and HTTP status. 499 counts clients that left before the answer. |
+| `leanpage_server_requests_total` | counter | `endpoint`, `code` | Requests answered, by endpoint (`fetch`, `batch`, `sessions`, `health`, `metrics`, Firecrawl's `scrape`, `batch_scrape`, `crawl` and `map`, `other`) and HTTP status. 499 counts clients that left before the answer. |
 | `leanpage_server_request_duration_seconds` | histogram | `endpoint` | Time from a request's arrival to the end of its answer. |
 | `leanpage_server_pages_total` | counter | `outcome` | Page loads for `/fetch` and `/batch`: `ok`, `timeout`, `navigation_error`, `proxy_error`, `script_error`, `bad_request`, `error`. |
 | `leanpage_proxy_pool_size` | gauge | `pool` | Proxies in a pool. |

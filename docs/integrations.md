@@ -12,8 +12,8 @@ loaders are imported when you name them; the OpenTelemetry hook only checks, onc
 | `leanpage.integrations.llamaindex` | a LlamaIndex reader | `pip install "leanpage[llamaindex]"` |
 | `leanpage.integrations.otel` | OpenTelemetry spans per request | `pip install "leanpage[otel]"` |
 
-The HTTP API of `leanpage serve` also answers Firecrawl's scrape, crawl and map calls; see
-[serve.md](serve.md#firecrawl-compatible-endpoints).
+The HTTP API of `leanpage serve` also answers Firecrawl's scrape, batch scrape, crawl and map
+calls, actions included; see [serve.md](serve.md#firecrawl-compatible-endpoints).
 
 ## Scrapy
 

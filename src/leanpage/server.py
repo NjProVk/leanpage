@@ -10,7 +10,8 @@ POST   /batch             many page loads, answered as JSON Lines in the order t
 DELETE /sessions/<name>   close a named session now
 GET    /health            {"ok": true, "version": ...}
 GET    /metrics           Prometheus text format, see `leanpage.metrics`
-POST   /v2/scrape, /v2/crawl, /v2/map; GET, DELETE /v2/crawl/<id>
+POST   /v2/scrape, /v2/batch/scrape, /v2/crawl, /v2/map;
+GET, DELETE /v2/batch/scrape/<id>, /v2/crawl/<id>
                           Firecrawl's API, for its SDKs and tools: see `leanpage.firecrawl`
 
 Standard library only: asyncio streams and json. It listens on 127.0.0.1 unless told
@@ -110,6 +111,7 @@ class _Request:
     keep_alive: bool
     body: bytes = b""
     answered: bool = False  # Bytes of an answer were written.
+    query: str = ""
 
 
 class _Named:
@@ -285,6 +287,8 @@ def _endpoint(path: str) -> str:
     """The metrics label of a path: a few fixed names, whatever clients send."""
     if path in {"/fetch", "/batch", "/health", "/metrics"}:
         return path[1:]
+    if path == "/v2/batch/scrape" or path.startswith("/v2/batch/scrape/"):
+        return "batch_scrape"
     if path in {"/v2/scrape", "/v2/map", "/v2/crawl"} or path.startswith("/v2/crawl/"):
         return path.split("/")[2]  # Firecrawl's: scrape, map, crawl.
     return "sessions" if path.startswith("/sessions/") else "other"
@@ -314,8 +318,8 @@ def _parse(head: bytes) -> _Request:
             headers[name] += ", " + value
     tokens = {item.strip().lower() for item in headers.get("connection", "").split(",")}
     keep_alive = "close" not in tokens if version == "HTTP/1.1" else "keep-alive" in tokens
-    path = urlsplit(target).path or "/"
-    return _Request(method, path, version, headers, keep_alive)
+    parts = urlsplit(target)
+    return _Request(method, parts.path or "/", version, headers, keep_alive, query=parts.query)
 
 
 async def _chunks(reader: asyncio.StreamReader) -> bytes:
@@ -473,8 +477,10 @@ class _Server:
             "/v2/scrape": (("POST",), self._firecrawl),
             "/v2/map": (("POST",), self._firecrawl),
             "/v2/crawl": (("POST",), self._firecrawl),
+            "/v2/batch/scrape": (("POST",), self._firecrawl),
         }
-        self._crawls = None  # Firecrawl's crawl jobs, made with the first one.
+        self._jobs = None  # Firecrawl's crawls and batch scrapes, made with the first call.
+        self._cache = None  # Firecrawl's scrapes for maxAge, made with the first that asks.
         self.connections = 0
         self.in_flight = 0
         self._closing = False
@@ -526,8 +532,8 @@ class _Server:
             self._later(entry.session.close())
         while self._pending:
             await asyncio.gather(*tuple(self._pending), return_exceptions=True)
-        if self._crawls is not None:
-            await self._crawls.close()
+        if self._jobs is not None:
+            await self._jobs.close()
         await self._keeper.close()
         with contextlib.suppress(Exception):
             async with compat.timeout(2):
@@ -549,6 +555,8 @@ class _Server:
         while True:
             await asyncio.sleep(pause)
             self._expire()
+            if self._jobs is not None:
+                self._jobs.expire()  # Firecrawl's finished jobs, and their files.
 
     def _expire(self) -> None:
         now = time.monotonic()
@@ -560,7 +568,14 @@ class _Server:
     def _hide(self, text: str, proxy=None) -> str:
         return hide_passwords(text, _proxies_in(self._proxy) + _proxies_in(proxy))
 
-    def _new(self, proxy) -> AsyncSession:
+    def _new(self, proxy, **extra) -> AsyncSession:
+        """A session with the server's options, and `extra` ones (Firecrawl's mobile and
+        location); headers add to the server's."""
+        options = self._options
+        if extra:
+            if extra.get("headers") and options.get("headers"):
+                extra = extra | {"headers": {**options["headers"], **extra["headers"]}}
+            options = options | extra
         try:
             if proxy is None:
                 chosen = self._proxy
@@ -568,7 +583,7 @@ class _Server:
                 chosen = ProxyPool(proxy)
             else:
                 chosen = proxy
-            return AsyncSession(proxy=chosen, **self._options)
+            return AsyncSession(proxy=chosen, **options)
         except (TypeError, ValueError) as error:
             raise _Refusal(400, self._hide(str(error), proxy), kind=type(error).__name__) from None
 
@@ -594,10 +609,10 @@ class _Server:
         return entry
 
     @contextlib.asynccontextmanager
-    async def _session(self, name: str | None, proxy):
-        """The named session, or a new one that is closed afterwards."""
+    async def _session(self, name: str | None, proxy, extra=None):
+        """The named session, or a new one (with `extra` options) that is closed afterwards."""
         if name is None:
-            session = self._new(proxy)
+            session = self._new(proxy, **(extra or {}))
             try:
                 yield session
             finally:
@@ -728,7 +743,7 @@ class _Server:
             allowed, handler = ("DELETE",), self._drop
         elif request.path in self._routes:
             allowed, handler = self._routes[request.path]
-        elif request.path.startswith("/v2/crawl/"):
+        elif request.path.startswith(("/v2/crawl/", "/v2/batch/scrape/")):
             allowed, handler = ("GET", "DELETE"), self._firecrawl
         else:
             raise _Refusal(
@@ -861,26 +876,38 @@ class _Server:
         """Firecrawl's calls; its error shape for what goes wrong here. See leanpage.firecrawl."""
         from . import firecrawl
 
-        if self._crawls is None:
-            self._crawls = firecrawl.Crawls(self._hide)
+        if self._jobs is None:
+            self._jobs = firecrawl.Jobs(self._hide)
+            self._cache = firecrawl.Cache()  # Empty until a scrape gives a maxAge.
+        base = "http://" + request.headers.get("host", "127.0.0.1")
+
+        def new_session(**extra) -> AsyncSession:
+            return self._new(None, **extra)
+
         try:
             if request.path == "/v2/scrape":
-                async with self._session(None, None) as session:
-                    answer = await firecrawl.scrape(session, _object(request.body))
+                body = _object(request.body)
+                wanted = firecrawl.Scrape(body)
+                async with self._session(None, None, wanted.session_options) as session:
+                    answer = await firecrawl.scrape(session, body, wanted, self._cache)
             elif request.path == "/v2/map":
                 async with self._session(None, None) as session:
                     answer = await firecrawl.map_site(session, _object(request.body))
             elif request.path == "/v2/crawl":
+                answer = self._jobs.crawl(_object(request.body), new_session, base)
+            elif request.path == "/v2/batch/scrape":
                 body = _object(request.body)
-                base = "http://" + request.headers.get("host", "127.0.0.1")
-                answer = self._crawls.start(body, lambda: self._new(None), base)
+                answer = self._jobs.batch(body, new_session, base, self._cache)
             else:
-                job, _, what = request.path[len("/v2/crawl/") :].partition("/")
+                kind = "crawl" if request.path.startswith("/v2/crawl/") else "batch/scrape"
+                job, _, what = request.path[len(f"/v2/{kind}/") :].partition("/")
                 job = unquote(job)
                 if request.method == "DELETE" and not what:
-                    answer = self._crawls.cancel(job)
-                elif request.method == "GET" and what in ("", "errors"):
-                    answer = self._crawls.errors(job) if what else self._crawls.status(job)
+                    answer = self._jobs.cancel(kind, job)
+                elif request.method == "GET" and what == "errors":
+                    answer = self._jobs.errors(kind, job)
+                elif request.method == "GET" and not what:
+                    answer = await self._jobs.status(kind, job, base, request.query)
                 else:
                     raise firecrawl.Failure(404, "No such endpoint", "NOT_FOUND")
         except firecrawl.Failure as failure:
@@ -893,7 +920,8 @@ class _Server:
             status, outcome = 200, "ok"
         if request.path in ("/v2/scrape", "/v2/map") and outcome:
             server_counters.page(outcome)
-        return await _send(writer, request, status, _dumps(answer), _JSON)
+        body = answer if isinstance(answer, bytes) else _dumps(answer)  # A job's status is JSON.
+        return await _send(writer, request, status, body, _JSON)
 
     async def _stream(
         self,
