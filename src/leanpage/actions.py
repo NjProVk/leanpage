@@ -465,13 +465,15 @@ class Actions:
         else:
             await human.glide(self._input, state, x, y, right - left, await self._view())
 
-    async def _still(self, found: str) -> None:
-        """Wait until a scroll has come to rest: the element stops moving."""
+    async def _still(self, found: str, start: list[float] | None = None) -> None:
+        """Wait until a scroll has come to rest: the element has left `start` and stops
+        moving. A smooth scroll can begin a few frames after the wheel turned; one that
+        has not begun within half a second is taken for a wheel that does not move it."""
         last = None
-        for _ in range(20):
+        for step in range(30):
             await asyncio.sleep(0.05)
             quad = await self._quad(found)
-            if quad == last:
+            if quad == last and (quad != start or step >= 9):
                 return
             last = quad
 
@@ -500,26 +502,29 @@ class Actions:
             await self._mouse_over((0.0, 0.0, width, height))
             goal = height * state.random.uniform(0.3, 0.6)
             await human.turn_wheel(self._input, state, (top + bottom) / 2 - goal)
-            await self._still(found)
+            await self._still(found, quad)
         await self._send("DOM.scrollIntoViewIfNeeded", {"objectId": found})
 
     async def _reach(self, selector: str, like_a_person: bool, expression=None) -> None:
         """Bring the mouse onto the first matching element: straight to its middle, or
         along a hand's path to some point of it. A person's mouse that is on the element
         already stays where it is."""
-        group = f"leanpage-{next(_groups)}"
-        try:
-            x, y, quad = await self._point(selector, group, like_a_person, expression)
-        finally:
-            await self._release(group)
         state = self._state
-        if not like_a_person:
-            await human.jump(self._input, state, x, y)
-            return
-        if state.position is not None and _inside(state.position, quad):
-            return
-        width = max(quad[0::2]) - min(quad[0::2])
-        await human.glide(self._input, state, x, y, width, await self._view())
+        # A person's hand follows an element that moved while it travelled: a scroll that
+        # was still running, content that appeared above it. Looked at again on arrival.
+        for _ in range(3 if like_a_person else 1):
+            group = f"leanpage-{next(_groups)}"
+            try:
+                x, y, quad = await self._point(selector, group, like_a_person, expression)
+            finally:
+                await self._release(group)
+            if not like_a_person:
+                await human.jump(self._input, state, x, y)
+                return
+            if state.position is not None and _inside(state.position, quad):
+                return
+            width = max(quad[0::2]) - min(quad[0::2])
+            await human.glide(self._input, state, x, y, width, await self._view())
 
     async def _release(self, group: str) -> None:
         try:
