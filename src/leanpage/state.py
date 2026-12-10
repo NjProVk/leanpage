@@ -161,7 +161,7 @@ async def _frame(page) -> dict:
     return tree["frameTree"]["frame"]
 
 
-async def _open_origins(browser, required: set[str] | None = None) -> dict:
+async def _open_origins(browser, required: set[str] | None = None, every: bool = True) -> dict:
     pages = {}
     for page in sorted(tuple(browser._pages), key=lambda item: item.target_id):
         if page._closed:
@@ -176,8 +176,11 @@ async def _open_origins(browser, required: set[str] | None = None) -> dict:
                 "sessionStorage belongs to a tab"
             )
         pages[origin] = (page, frame)
-    if required is not None and required - pages.keys():
-        raise ValueError("Open one matching top-level page for every saved storage-state origin")
+    if every and required is not None and required - pages.keys():
+        raise ValueError(
+            "Open one matching top-level page for every saved storage-state origin, "
+            'or load with missing="skip"'
+        )
     return pages
 
 
@@ -227,18 +230,24 @@ async def save_storage_state(browser, path: str | Path) -> dict:
     return state
 
 
-async def load_storage_state(browser, path: str | Path) -> dict[str, int]:
+async def load_storage_state(browser, path: str | Path, missing: str = "error") -> dict:
     """Merge saved browser state into an initialized context and matching open tabs.
 
-    Missing/ambiguous origins and invalid data fail before the first mutation.
+    Ambiguous origins and invalid data fail before the first mutation. So does a saved
+    origin without an open page, unless `missing="skip"`: then cookies are set all the
+    same, storage only for the origins that are open, and `skipped_origins` lists the
+    others.
     Does not navigate, clear storage, reload pages, or alter the HTTP cookie jar.
     Native storage events may be observed by other pages during explicit restore.
     Returns applied counts. A later protocol failure can leave a partial merge.
     """
     _check_browser(browser)
+    if missing not in ("error", "skip"):
+        raise ValueError('missing takes "error" or "skip"')
     source = await asyncio.to_thread(Path(path).read_text, encoding="utf-8")
     state = _validate_state(json.loads(source))
-    pages = await _open_origins(browser, {item["origin"] for item in state["origins"]})
+    wanted = {item["origin"] for item in state["origins"]}
+    pages = await _open_origins(browser, wanted, every=missing == "error")
     for page, frame in pages.values():
         await _unchanged(page, frame)
     context = {"browserContextId": browser._context_id} if browser._context_id else {}
@@ -251,8 +260,12 @@ async def load_storage_state(browser, path: str | Path) -> dict[str, int]:
     if cookies:
         await browser._cdp.send("Storage.setCookies", {"cookies": cookies, **context})
     entries = 0
+    skipped = []
     for item in state["origins"]:
         origin = item["origin"]
+        if origin not in pages:
+            skipped.append(origin)
+            continue
         page, frame = pages[origin]
         await _unchanged(page, frame)
         for storage, is_local in (("localStorage", True), ("sessionStorage", False)):
@@ -268,7 +281,8 @@ async def load_storage_state(browser, path: str | Path) -> dict[str, int]:
                 entries += 1
     return {
         "cookies": len(cookies),
-        "origins": len(state["origins"]),
+        "origins": len(state["origins"]) - len(skipped),
         "storage_entries": entries,
         "omitted_partitioned_cookies": state["omitted_partitioned_cookies"],
+        "skipped_origins": skipped,
     }

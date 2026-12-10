@@ -66,3 +66,21 @@ def test_a_blocking_watch(tmp_path):
         with ChangeWatch(tmp_path / "watch.json") as watch:
             assert watch.check(session, origin.url("/watched/etag")).status == "new"
         assert ChangeWatch(tmp_path / "watch.json").known() == [origin.url("/watched/etag")]
+
+
+def test_a_page_is_turned_into_text_off_the_event_loop(tmp_path):
+    import threading
+
+    threads = []
+
+    def content(response):
+        threads.append(threading.current_thread())
+        return response.text
+
+    async def scenario(origin):
+        watch = ChangeWatch(tmp_path / "watch.json", content=content)
+        async with AsyncSession() as session:
+            assert (await watch.acheck(session, origin.url("/article"))).status == "new"
+
+    run(scenario)
+    assert threads and threading.main_thread() not in threads, "the loop runs on the main thread"

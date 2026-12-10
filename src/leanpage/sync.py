@@ -98,8 +98,8 @@ class Browser:
     def save_storage_state(self, path):
         return self._call(self._async.save_storage_state(path))
 
-    def load_storage_state(self, path):
-        return self._call(self._async.load_storage_state(path))
+    def load_storage_state(self, path, **kwargs):
+        return self._call(self._async.load_storage_state(path, **kwargs))
 
     def fetch_many(self, urls, **kwargs):
         return self._call(self._async.fetch_many(urls, **kwargs))

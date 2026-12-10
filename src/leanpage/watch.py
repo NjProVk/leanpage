@@ -13,6 +13,7 @@ If-Modified-Since, so that a server that knows its page did not change answers 3
 body. Pages that send neither are compared by their content.
 """
 
+import asyncio
 import dataclasses
 import difflib
 import hashlib
@@ -85,31 +86,40 @@ class ChangeWatch:
 
     def update(self, url: str, response) -> Change:
         """Note what a response to `url` says, and whether that is new, changed or not."""
-        seen = self.pages.get(url)
-        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return self._note(url, response, self._compare(self.pages.get(url), response))
+
+    def _compare(self, seen: dict | None, response) -> tuple[str, dict | None, str]:
+        """What a response says against the last look: (status, record, diff). It changes
+        nothing, so the slow part, the text and its diff, can run on another thread."""
         if response.status_code == 304 and seen is not None:
-            seen["checked"] = now
-            return Change(url, "unchanged", "", response)
+            return "unchanged", None, ""
         text = self._text(response)
-        digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         record = {
             "etag": response.headers.get("etag"),
             "last_modified": response.headers.get("last-modified"),
             "status": response.status_code,
-            "hash": digest,
+            "hash": hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
             "text": text[:_KEPT_TEXT],
             "checked": now,
             "changed": now,
         }
         if seen is None:
+            return "new", record, ""
+        if record["hash"] == seen.get("hash") and response.status_code == seen.get("status"):
+            return "unchanged", record, ""
+        return "changed", record, self._diff(seen, record)
+
+    def _note(self, url: str, response, compared: tuple[str, dict | None, str]) -> Change:
+        status, record, diff = compared
+        seen = self.pages.get(url)
+        if record is None:  # 304: the server says nothing changed.
+            seen["checked"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        elif status == "unchanged" and seen is not None:
+            seen.update(record, changed=seen.get("changed", record["changed"]))
+        else:
             self.pages[url] = record
-            return Change(url, "new", "", response)
-        if digest == seen.get("hash") and response.status_code == seen.get("status"):
-            seen.update(record, changed=seen.get("changed", now))
-            return Change(url, "unchanged", "", response)
-        diff = self._diff(seen, record)
-        self.pages[url] = record
-        return Change(url, "changed", diff, response)
+        return Change(url, status, diff, response)
 
     def _diff(self, before: dict, after: dict) -> str:
         lines = []
@@ -138,7 +148,10 @@ class ChangeWatch:
         """Load `url` with an `AsyncSession` (raw mode unless `mode=` says otherwise; other
         request options too) and tell whether it changed."""
         response = await session.get(url, **self._options(url, options))
-        return self.update(url, response)
+        # Markdown of a big page and its diff take a while: off the event loop, the
+        # session's other pages go on meanwhile. A `content` function runs there too.
+        compared = await asyncio.to_thread(self._compare, self.pages.get(url), response)
+        return self._note(url, response, compared)
 
     def check(self, session, url: str, **options) -> Change:
         """The same as `acheck`, with a blocking `Session`."""

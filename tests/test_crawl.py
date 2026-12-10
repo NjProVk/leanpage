@@ -205,3 +205,24 @@ def test_sitemaps_since_a_date():
             assert [response.mode for response in many] == ["raw", "status"]
 
     run(scenario)
+
+
+def test_a_missing_sitemap_is_not_worth_a_log_line(caplog):
+    import asyncio
+    import logging
+
+    from leanpage import sitemaps
+    from leanpage.response import Response
+
+    class Answering:
+        def __init__(self, status):
+            self.status = status
+
+        async def get(self, url, **options):
+            return Response(url, self.status, {}, "", 0.0, mode="raw", body=b"")
+
+    caplog.set_level(logging.DEBUG, logger="leanpage")
+    for status in (404, 503):
+        asyncio.run(sitemaps._get(Answering(status), "https://example.test/sitemap.xml", {}))
+    levels = {record.getMessage()[-3:]: record.levelno for record in caplog.records}
+    assert levels == {"404": logging.DEBUG, "503": logging.INFO}

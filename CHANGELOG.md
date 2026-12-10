@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `get(url, visible=True)`, and `Session(visible=True)`: only what a visitor sees. In fast
+  and full mode the page's stylesheets are loaded and `response.visible_html` holds the
+  HTML without what they hide; `markdown()` reads it. In raw and http mode `markdown()`
+  leaves out what the HTML hides itself. `text` stays the whole document.
+- `page.visible_html()` on pages from `open()` and the interactive API.
+- `markdown(visible=True)`, in `leanpage.extract` and on a response: also leaves out
+  `aria-hidden` text and inline `visibility: hidden`, `opacity: 0` and `font-size: 0`.
+- `load_storage_state(path, missing="skip")`: cookies are set and storage goes to the open
+  origins; the others are listed in `skipped_origins` instead of failing the whole load.
+- docs/integrations.md lists the helpers tools built on leanpage may rely on.
+
+### Fixed
+
+- `leanpage mcp`: a page an action led to could be read before its stylesheets arrived,
+  and text they hide came through. What a visitor sees is now read once they have, or
+  after 3 seconds.
+- `ChangeWatch.acheck` turned pages into Markdown and diffed them on the event loop,
+  holding up the session's other pages; that runs on a thread now.
+- A site without a sitemap or robots.txt (404, 410) is logged at DEBUG, not INFO.
+
 ## 0.9.0
 
 ### Added

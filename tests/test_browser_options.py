@@ -260,3 +260,27 @@ def test_a_login_moves_between_session_and_browser_state_files(tmp_path):
             assert echo["headers"]["cookie"].startswith("sid=")
 
     run(scenario)
+
+
+def test_storage_state_can_skip_origins_without_a_page(tmp_path):
+    saved = tmp_path / "state.json"
+
+    async def scenario(origin):
+        async with AsyncBrowser(temp_dir=TEMP) as browser:
+            async with await browser.open(origin.url("/cookie")) as page:
+                await page.evaluate("localStorage.setItem('kept', 'yes')")
+                await browser.save_storage_state(saved)
+        async with AsyncBrowser(temp_dir=TEMP) as browser:
+            async with await browser.new_page() as page:  # Blank: no saved origin is open.
+                with pytest.raises(ValueError, match='missing="skip"'):
+                    await browser.load_storage_state(saved)
+                loaded = await browser.load_storage_state(saved, missing="skip")
+                assert loaded["cookies"] == 1 and loaded["origins"] == 0
+                assert loaded["skipped_origins"] == [origin.url("/").rstrip("/")]
+                await page.goto(origin.url("/headers"))
+                echo = await page.evaluate("JSON.parse(document.body.innerText)")
+                assert echo["headers"]["cookie"].startswith("sid=")
+                with pytest.raises(ValueError, match="missing takes"):
+                    await browser.load_storage_state(saved, missing="ignore")
+
+    run(scenario)

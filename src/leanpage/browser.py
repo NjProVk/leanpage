@@ -264,11 +264,15 @@ class AsyncBrowser:
 
         return await save_storage_state(self, path)
 
-    async def load_storage_state(self, path: str | Path) -> dict:
-        """Merge saved state into the current context without creating or navigating pages."""
+    async def load_storage_state(self, path: str | Path, *, missing: str = "error") -> dict:
+        """Merge saved state into the current context without creating or navigating pages.
+
+        Every saved origin needs an open page for its storage; `missing="skip"` sets the
+        cookies anyway and storage where a page is open, and lists the rest in the answer's
+        `skipped_origins`."""
         from .state import load_storage_state
 
-        return await load_storage_state(self, path)
+        return await load_storage_state(self, path, missing)
 
     async def fetch_many(
         self,

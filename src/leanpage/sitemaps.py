@@ -148,7 +148,11 @@ async def _get(session, url: str, options: dict):
         log.info("Sitemap %s not read: %s", url, error)
         return None
     if response.status_code >= 400:
-        log.info("Sitemap %s not read: HTTP %d", url, response.status_code)
+        # Many sites have no sitemap or robots.txt: nothing worth telling about.
+        quiet = response.status_code in (404, 410)
+        (log.debug if quiet else log.info)(
+            "Sitemap %s not read: HTTP %d", url, response.status_code
+        )
         return None
     return response.content
 
