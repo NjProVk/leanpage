@@ -1708,10 +1708,16 @@ class _Worker:
         self._thread: threading.Thread | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop: asyncio.Event | None = None
+        self._stopping: threading.Thread | None = None  # The last loop, still closing.
 
     def acquire(self) -> asyncio.AbstractEventLoop:
         with self._lock:
             if self._thread is None or not self._thread.is_alive():
+                if self._stopping is not None:
+                    # The last loop finishes closing first: two at once would be two
+                    # engines, and a second Chromium beside one still being stopped.
+                    self._stopping.join(timeout=_LAST_LOOP_WAIT)
+                    self._stopping = None
                 ready = threading.Event()
 
                 def serve() -> None:
@@ -1734,11 +1740,14 @@ class _Worker:
             if self._users > 0 or self._thread is None:
                 return
             thread, self._thread = self._thread, None
+            self._stopping = thread
             with contextlib.suppress(RuntimeError):  # The loop is already gone.
                 self._loop.call_soon_threadsafe(self._stop.set)
-            thread.join(timeout=10)
+        # Outside the lock: a Session opened meanwhile waits in acquire(), not here.
+        thread.join(timeout=10)
 
 
+_LAST_LOOP_WAIT = 120.0  # Seconds a new loop waits for the last one to close.
 _worker = _Worker()
 
 
