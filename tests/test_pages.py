@@ -148,3 +148,58 @@ def test_session_pages_carry_the_session_identity():
                 assert await page.evaluate("[screen.width, screen.height]") == [1920, 1080]
 
     run(scenario)
+
+
+def test_windows_downloads_and_history_of_a_live_page(tmp_path):
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/opener")) as page:
+                async with page.expect_popup() as opened:
+                    await page.click("#tab")
+                article = await opened.value
+                await article.wait_for("h1")
+                assert "/article" in article.url and await article.title()
+                async with page.expect_popup() as opened:
+                    await page.click("#window")
+                listing = await opened.value
+                await listing.wait_for(".item")
+
+                async with page.expect_download(tmp_path) as download:
+                    await page.click("#file")
+                saved = await download.value
+                assert saved.filename == "report.csv" and saved.path == tmp_path / "report.csv"
+                assert saved.path.read_text() == "name,count\napple,2\npear,3\n"
+                assert saved.size == saved.path.stat().st_size
+
+                await page.goto(origin.url("/article"))
+                assert await page.go_back() is page and page.url.endswith("/opener")
+                assert await page.go_forward() is page and page.url.endswith("/article")
+                assert await page.go_forward() is None, "nothing further"
+                origin.hits.clear()
+                await page.reload()
+                assert origin.paths().count("/article") == 1
+            assert article._closed and listing._closed, "closed with the page that opened them"
+
+            target = tmp_path / "data.bin"
+            answer = await session.download(origin.url("/bytes/3000000"), target)
+            assert answer.status_code == 200 and answer.content == b""
+            assert target.read_bytes() == (bytes(range(256)) * 11719)[:3000000]
+            missing = await session.download(origin.url("/status/404"), tmp_path / "gone.bin")
+            assert missing.status_code == 404 and not (tmp_path / "gone.bin").exists()
+            assert not list(tmp_path.glob(".*.part")), "no part left behind"
+
+    run(scenario)
+
+
+def test_blocking_pages_take_windows_and_history():
+    with Served() as origin:
+        with Session() as session:
+            with session.open(origin.url("/opener")) as page:
+                with page.expect_popup() as opened:
+                    page.click("#tab")
+                article = opened.value
+                article.wait_for("h1")
+                assert "/article" in article.url
+                page.goto(origin.url("/article"))
+                assert page.go_back() is page and page.url.endswith("/opener")
+                assert page.reload() is page

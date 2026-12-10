@@ -325,6 +325,9 @@ class _Expectation:
 
     async def __aenter__(self) -> "_Expectation":
         self._waiter = self._make()
+        prepare = getattr(self._waiter, "prepare", None)
+        if prepare is not None:  # Ready before the action that sets it off.
+            await prepare()
         self._task = asyncio.ensure_future(self._waiter.wait())
         # A value nobody awaits must not log its timeout as an unread task error.
         self._task.add_done_callback(lambda task: task.cancelled() or task.exception())

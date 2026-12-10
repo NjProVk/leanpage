@@ -5,8 +5,10 @@ import base64
 import contextlib
 import functools
 import json
+import os
 import random
 import re
+import secrets
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -249,6 +251,7 @@ class Plan:
     wait_for_response: tuple[str, ...] = ()  # Read once these have been answered.
     har: Any = None  # A path: everything the tab sends and gets, written as HAR.
     frames: Any = True  # False: no frame is loaded; "same-site": only those of the page's site.
+    save_to: Any = None  # A Path: raw mode writes the body there instead of keeping it.
 
 
 class Tab:
@@ -830,6 +833,28 @@ class Tab:
             with contextlib.suppress(LeanpageError, TimeoutError):
                 await self._send("IO.close", {"handle": handle}, timeout=2)
 
+    async def _save_body(self, request_id: str, target) -> None:
+        """The body of a paused response written to `target` as it is read, a megabyte at
+        a time; the file appears under its name only once it is whole."""
+        reply = await self._send("Fetch.takeResponseBodyAsStream", {"requestId": request_id})
+        handle = reply["stream"]
+        part = target.with_name(f".{target.name}.{secrets.token_hex(4)}.part")
+        try:
+            with open(part, "wb") as file:
+                while True:
+                    chunk = await self._send("IO.read", {"handle": handle, "size": 1 << 20})
+                    data = chunk.get("data", "")
+                    data = base64.b64decode(data) if chunk.get("base64Encoded") else data.encode()
+                    await asyncio.to_thread(file.write, data)
+                    if chunk.get("eof"):
+                        break
+            await asyncio.to_thread(os.replace, part, target)
+        finally:
+            with contextlib.suppress(OSError):
+                part.unlink()
+            with contextlib.suppress(LeanpageError, TimeoutError):
+                await self._send("IO.close", {"handle": handle}, timeout=2)
+
     async def _stop_at(self, event: dict, status: int, headers: dict, *, read_body: bool) -> None:
         """End the navigation at this response, before anything is rendered.
 
@@ -839,7 +864,9 @@ class Tab:
         request = {"requestId": event["requestId"]}
         self.stopped = True
         self.body = b""
-        if read_body:
+        if read_body and self.plan.save_to is not None and status < 400:
+            await self._save_body(event["requestId"], self.plan.save_to)
+        elif read_body:
             self.body = await self._body_of(event["requestId"])
         self.status, self.response_headers = status, headers
         self.final_url = event["request"]["url"]

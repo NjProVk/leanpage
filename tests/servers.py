@@ -494,6 +494,16 @@ addEventListener('pointermove', e => {
 <iframe src="/inner?same"></iframe><iframe src="{other}/inner?other"></iframe>
 </body></html>"""
             return _response(200, page.encode(), [html])
+        if path == "/opener":  # Opens windows: a target=_blank link, window.open, a file.
+            page = b"""<!doctype html><html><head><title>Opener</title></head><body>
+<a id="tab" href="/article" target="_blank">article</a>
+<button id="window" onclick="window.open('/static-list')">list</button>
+<a id="file" href="/files/report.csv">report</a></body></html>"""
+            return _response(200, page, [html])
+        if path == "/files/report.csv":  # A file to save, not a page to show.
+            sheet = ("Content-Type", "text/csv")
+            saved = ("Content-Disposition", 'attachment; filename="report.csv"')
+            return _response(200, b"name,count\napple,2\npear,3\n", [sheet, saved])
         if path == "/busy":  # A script that never ends holds the page before it is done.
             page = b"""<!doctype html><html><head><title>Busy</title></head><body>
 <p id="before">Before the loop</p><script>while (true) {}</script></body></html>"""

@@ -6,8 +6,11 @@ import json
 import logging
 import random
 import re
+import shutil
+import tempfile
 import time
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -104,6 +107,11 @@ class AsyncPage(Actions):
         self._routes: list[tuple] = []
         self._listening = False  # Fetch events are listened to: interception is on.
         self._har: HarRecorder | None = None
+        # The session's way to make a page of a window this one opens; and those pages.
+        self._adopt = None
+        self._popups: set = set()
+        # Shared with the pages it opened as tabs of its window: which one is in front.
+        self._window: _Window | None = None
 
     @property
     def _top(self) -> "AsyncPage":
@@ -156,6 +164,8 @@ class AsyncPage(Actions):
         await self.send("Page.setLifecycleEventsEnabled", {"enabled": True})
         tree = await self.send("Page.getFrameTree")
         self._frame_id = tree["frameTree"]["frame"]["id"]
+        # A window the page opened may have its document before this page is made.
+        self.url = tree["frameTree"]["frame"].get("url") or self.url
         if fingerprint:
             p = fingerprint
             await apply_identity(self._cdp, self.session_id, p, user_agent_profile)
@@ -411,6 +421,34 @@ class AsyncPage(Actions):
             if not (self._closed or vanished(exc) or isinstance(exc, BrowserClosedError)):
                 log.warning("proxy login for %s could not be answered: %r", request_id, exc)
 
+    def expect_popup(self, *, timeout: float | None = None):
+        """Wait for a window this page opens, by window.open() or a target=_blank link:
+
+            async with page.expect_popup() as popup:
+                await page.click("a[target=_blank]")
+            other = await popup.value
+
+        The new page has this one's session: cookies, proxy, User-Agent. It is closed with
+        this page, and takes no `max_pages` slot of its own."""
+        self._check()
+        if self._adopt is None:
+            raise LeanpageError("This page cannot take the windows it opens")
+        wait = self.timeout if timeout is None else timeout
+        return _Expectation(lambda: _PopupWaiter(self, wait))
+
+    def expect_download(self, path=None, *, timeout: float | None = None):
+        """Wait for a file this page downloads, and keep it:
+
+            async with page.expect_download("exports/") as download:
+                await page.click("#export")
+            saved = await download.value      # .path, .url, .filename, .size
+
+        `path` is a file, or a folder for the name the site gives; None: a temporary
+        folder of its own. Downloads are refused at every other time."""
+        self._check()
+        wait = self.timeout if timeout is None else timeout
+        return _Expectation(lambda: _DownloadWaiter(self, path, wait))
+
     async def goto(
         self,
         url: str,
@@ -431,6 +469,55 @@ class AsyncPage(Actions):
             allowed.add("file")
         if scheme not in allowed:
             raise ValueError("Navigation requires an http(s), data or about URL")
+        return await self._navigate(
+            "Page.navigate", {"url": url}, wait_until, timeout, idle_time, max_inflight
+        )
+
+    async def reload(
+        self,
+        *,
+        wait_until: str = "domcontentloaded",
+        timeout: float | None = None,
+        idle_time: float = 0.5,
+        max_inflight: int = 0,
+    ) -> "AsyncPage":
+        """Load the page again, and wait as `goto` does."""
+        _wait_until_check(wait_until)
+        return await self._navigate("Page.reload", {}, wait_until, timeout, idle_time, max_inflight)
+
+    async def go_back(self, **wait) -> "AsyncPage | None":
+        """The previous page of this tab's history, waited for as `goto` waits (same
+        options); None when there is none."""
+        return await self._history(-1, wait)
+
+    async def go_forward(self, **wait) -> "AsyncPage | None":
+        """The next page of this tab's history; None when there is none."""
+        return await self._history(1, wait)
+
+    async def _history(self, step: int, wait: dict) -> "AsyncPage | None":
+        self._check()
+        history = await self.send("Page.getNavigationHistory")
+        index = history["currentIndex"] + step
+        if not 0 <= index < len(history["entries"]):
+            return None
+        entry = history["entries"][index]
+        wait_until = wait.pop("wait_until", "domcontentloaded")
+        _wait_until_check(wait_until)
+        unknown = set(wait) - {"timeout", "idle_time", "max_inflight"}
+        if unknown:
+            raise TypeError(f"Unknown option(s): {', '.join(sorted(unknown))}")
+        return await self._navigate(
+            "Page.navigateToHistoryEntry",
+            {"entryId": entry["id"]},
+            wait_until,
+            wait.get("timeout"),
+            wait.get("idle_time", 0.5),
+            wait.get("max_inflight", 0),
+        )
+
+    async def _navigate(
+        self, command, params, wait_until, timeout, idle_time, max_inflight
+    ) -> "AsyncPage":
         deadline = self.timeout if timeout is None else timeout
         async with self._navigation_lock:
             if self._turnstile:
@@ -447,19 +534,32 @@ class AsyncPage(Actions):
             remove_frame = self._cdp.on(
                 "Page.frameNavigated", lambda e: events.put_nowait(("frame", e)), self.session_id
             )
+            remove_within = self._cdp.on(
+                "Page.navigatedWithinDocument",
+                lambda e: events.put_nowait(("within", e)),
+                self.session_id,
+            )
             self._response = {}
             self._auth_attempts.clear()
             started = time.perf_counter()
             try:
                 async with compat.timeout(deadline):
-                    navigation = await self.send("Page.navigate", {"url": url}, timeout=deadline)
+                    navigation = await self.send(command, params, timeout=deadline)
                     if navigation.get("errorText"):
                         raise NavigationError(navigation["errorText"])
                     loader = navigation.get("loaderId")
-                    if loader and wait_until != "commit":
+                    top = navigation.get("frameId") or self._frame_id
+                    # A reload and a step in the history name no loader: the next document
+                    # of the top frame is the one.
+                    waits = loader or command != "Page.navigate"
+                    if waits and wait_until != "commit":
                         expected = "load" if wait_until == "load" else "DOMContentLoaded"
                         while True:
                             kind, event = await events.get()
+                            if kind == "within":  # Only the address changed: done.
+                                if event.get("frameId") == top:
+                                    break
+                                continue
                             # A script can redirect before DOMContentLoaded. Follow
                             # the committed top frame instead of waiting on its
                             # abandoned loader forever; ignore iframe lifecycle events.
@@ -467,10 +567,12 @@ class AsyncPage(Actions):
                                 frame = event["frame"]
                                 if "parentId" not in frame:
                                     loader = frame.get("loaderId", loader)
+                                    if event.get("type") == "BackForwardCacheRestore":
+                                        break  # Back from the cache, loaded as it was.
                                 continue
                             if (
                                 event.get("loaderId") == loader
-                                and event.get("frameId") == navigation["frameId"]
+                                and event.get("frameId") == top
                                 and event.get("name") == expected
                             ):
                                 break
@@ -498,6 +600,7 @@ class AsyncPage(Actions):
             finally:
                 remove()
                 remove_frame()
+                remove_within()
                 if idle:
                     idle.close()
                 self._elapsed = time.perf_counter() - started
@@ -598,7 +701,17 @@ class AsyncPage(Actions):
     async def _send(self, method: str, params: dict | None = None, **options) -> dict:
         return await self.send(method, params, **options)
 
+    async def _to_front(self) -> None:
+        """A tab behind another one of its window takes input only after seconds, and is
+        drawn by nobody: this one comes to the front first. Only pages that opened windows,
+        and those windows, have tabs to switch between."""
+        window = self._window
+        if window is not None and window.front is not self:
+            window.front = self
+            await self.send("Page.bringToFront")
+
     async def _input(self, method: str, params: dict) -> dict:
+        await self._to_front()
         return await self.send(method, params)
 
     async def add_init_script(self, script: str, *, url_pattern: str | None = None) -> str:
@@ -717,6 +830,7 @@ class AsyncPage(Actions):
         device pixels per CSS pixel. Written to `path` too when it is given."""
         area = selector or ("full" if full_page else "viewport")
         options = shot({"area": area, "format": format, "quality": quality, "scale": scale})
+        await self._to_front()
         data = await capture(self._sent, options, self._box if selector else None)
         if path is not None:
             await asyncio.to_thread(Path(path).write_bytes, data)
@@ -745,6 +859,11 @@ class AsyncPage(Actions):
 
     async def close(self) -> None:
         if self._close_task is None:
+            if self._window is not None and self._window.front is self:
+                self._window.front = None  # Chromium shows another tab: which, it decides.
+            for popup in tuple(self._popups):
+                with contextlib.suppress(Exception):
+                    await popup.close()
             if self._har is not None:
                 self._har.close()
                 self._har = None
@@ -837,6 +956,7 @@ class AsyncFrame(Actions):
         return await self.page._cdp.send(method, params, self._session, **options)
 
     async def _input(self, method: str, params: dict) -> dict:
+        await self.page._to_front()
         return await self.page.send(method, params)  # Input goes to the page as a whole.
 
     async def _run(self, params: dict, timeout: float | None = None) -> dict:
@@ -1012,3 +1132,181 @@ async def _frame_by_selector(page, scope, selector: str) -> AsyncFrame | None:
     if session is None:
         session = scope._session if isinstance(scope, AsyncFrame) else page.session_id
     return AsyncFrame(page, frame_id, session, scope if isinstance(scope, AsyncFrame) else None)
+
+
+def _wait_until_check(wait_until: str) -> None:
+    if wait_until not in {"domcontentloaded", "load", "commit", "networkidle", "settled"}:
+        raise ValueError(
+            "wait_until must be domcontentloaded, load, commit, networkidle or settled"
+        )
+
+
+async def _discover(cdp) -> None:
+    """Have Chromium tell of new pages: once per connection. Nobody listens otherwise, and
+    events nobody listens to are dropped unparsed."""
+    task = getattr(cdp, "_discovering", None)
+    if task is None:
+
+        async def start():
+            try:
+                await cdp.send(
+                    "Target.setDiscoverTargets", {"discover": True, "filter": [{"type": "page"}]}
+                )
+            except ProtocolError:  # An older Chromium without filters.
+                await cdp.send("Target.setDiscoverTargets", {"discover": True})
+
+        task = cdp._discovering = asyncio.ensure_future(start())
+    try:
+        await asyncio.shield(task)
+    except BaseException:
+        if task.done() and (task.cancelled() or task.exception() is not None):
+            cdp._discovering = None
+        raise
+
+
+class _Window:
+    """The tabs of one window: only the one in front takes input at once."""
+
+    __slots__ = ("front",)
+
+    def __init__(self):
+        self.front = None
+
+
+class _PopupWaiter:
+    def __init__(self, page, timeout: float):
+        self.page = page
+        self.timeout = timeout
+        self.found: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.remove = None
+
+    async def prepare(self) -> None:
+        await _discover(self.page._cdp)
+        self.remove = self.page._cdp.on("Target.targetCreated", self._created)
+
+    def _created(self, event: dict) -> None:
+        info = event.get("targetInfo", {})
+        if (
+            info.get("type") == "page"
+            and info.get("openerId") == self.page.target_id
+            and not self.found.done()
+        ):
+            self.found.set_result(info["targetId"])
+
+    async def wait(self):
+        try:
+            async with compat.timeout(self.timeout):
+                target = await asyncio.shield(self.found)
+            popup = await self.page._adopt(target)
+            self.page._popups.add(popup)
+            # Opened as a tab of the same window, it is in front and its opener behind.
+            window = self.page._window or _Window()
+            self.page._window = popup._window = window
+            window.front = popup
+            return popup
+        finally:
+            self.cancel()
+
+    def cancel(self) -> None:
+        if self.remove is not None:
+            self.remove()
+            self.remove = None
+
+
+@dataclass(frozen=True)
+class PageDownload:
+    """A file a page downloaded: where it is, where it came from, the name the site gave
+    it, and its size in bytes."""
+
+    path: Path
+    url: str
+    filename: str
+    size: int
+
+
+class _DownloadWaiter:
+    # Contexts that take downloads right now, and how many waiters each: the last one to
+    # go refuses them again.
+    open: dict = {}
+
+    def __init__(self, page, path, timeout: float):
+        self.page = page
+        self.path = Path(path) if path is not None else None
+        self.timeout = timeout
+        self.folder = Path(tempfile.mkdtemp(prefix="leanpage-download-"))
+        self.context = None
+        self.guid = None
+        self.begun = None
+        self.done: asyncio.Future = asyncio.get_running_loop().create_future()
+        self.removers: list = []
+
+    async def prepare(self) -> None:
+        cdp = self.page._cdp
+        info = await cdp.send("Target.getTargetInfo", {"targetId": self.page.target_id})
+        self.context = info["targetInfo"].get("browserContextId")
+        key = (id(cdp), self.context)
+        self.removers = [
+            cdp.on("Browser.downloadWillBegin", self._begins),
+            cdp.on("Browser.downloadProgress", self._progress),
+        ]
+        _DownloadWaiter.open[key] = _DownloadWaiter.open.get(key, 0) + 1
+        params = {
+            "behavior": "allowAndName",
+            "downloadPath": str(self.folder),
+            "eventsEnabled": True,
+        }
+        if self.context:
+            params["browserContextId"] = self.context
+        await cdp.send("Browser.setDownloadBehavior", params)
+
+    def _begins(self, event: dict) -> None:
+        page = self.page
+        mine = event.get("frameId") in {page._frame_id, *page._frames}
+        if self.guid is None and mine:
+            self.guid = event["guid"]
+            self.begun = event
+
+    def _progress(self, event: dict) -> None:
+        if event.get("guid") != self.guid or self.done.done():
+            return
+        if event.get("state") == "completed":
+            self.done.set_result(event)
+        elif event.get("state") == "canceled":
+            self.done.set_exception(LeanpageError(f"The download of {self.begun['url']} stopped"))
+
+    async def wait(self) -> PageDownload:
+        try:
+            async with compat.timeout(self.timeout):
+                await asyncio.shield(self.done)
+            name = Path(self.begun.get("suggestedFilename") or "download").name or "download"
+            target = self.path or self.folder / name
+            if target.is_dir():
+                target = target / name
+            await asyncio.to_thread(shutil.move, str(self.folder / self.guid), str(target))
+            size = (await asyncio.to_thread(target.stat)).st_size
+            return PageDownload(target, self.begun["url"], name, size)
+        finally:
+            await self._close()
+
+    async def _close(self) -> None:
+        for remove in self.removers:
+            remove()
+        self.removers = []
+        cdp = self.page._cdp
+        key = (id(cdp), self.context)
+        left = _DownloadWaiter.open.get(key, 0) - 1
+        if left > 0:
+            _DownloadWaiter.open[key] = left
+        else:
+            _DownloadWaiter.open.pop(key, None)
+            params = {"behavior": "deny"}
+            if self.context:
+                params["browserContextId"] = self.context
+            with contextlib.suppress(LeanpageError, TimeoutError):
+                await cdp.send("Browser.setDownloadBehavior", params, timeout=5)
+        if self.path is not None:  # The file is where it was asked for: the folder can go.
+            await asyncio.to_thread(shutil.rmtree, self.folder, True)
+
+    def cancel(self) -> None:
+        spawn = asyncio.ensure_future(self._close())
+        spawn.add_done_callback(lambda task: task.cancelled() or task.exception())

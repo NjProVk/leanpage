@@ -73,6 +73,15 @@ class _ResponseExpectation:
         return self._page._owner._call(result())
 
 
+class _PopupExpectation(_ResponseExpectation):
+    @property
+    def value(self) -> "Page":
+        async def result():
+            return await self._manager.value
+
+        return Page(self._page._owner, self._page._owner._call(result()))
+
+
 class _Blocking:
     """Blocking twins of the reading and input methods of a page or a frame."""
 
@@ -215,6 +224,23 @@ class Page(_Blocking):
 
     def expect_response(self, pattern, **kwargs):
         return _ResponseExpectation(self, self._page.expect_response(pattern, **kwargs))
+
+    def expect_popup(self, **kwargs):
+        """As AsyncPage.expect_popup; `value` is a blocking page."""
+        return _PopupExpectation(self, self._page.expect_popup(**kwargs))
+
+    def expect_download(self, path=None, **kwargs):
+        return _ResponseExpectation(self, self._page.expect_download(path, **kwargs))
+
+    def reload(self, **kwargs):
+        self._run(self._page.reload(**kwargs))
+        return self
+
+    def go_back(self, **kwargs):
+        return self if self._run(self._page.go_back(**kwargs)) is not None else None
+
+    def go_forward(self, **kwargs):
+        return self if self._run(self._page.go_forward(**kwargs)) is not None else None
 
     def wait_for_response(self, pattern, **kwargs):
         return self._run(self._page.wait_for_response(pattern, **kwargs))

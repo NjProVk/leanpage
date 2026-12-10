@@ -726,6 +726,7 @@ class AsyncSession:
         scroll = options.pop("scroll", None)
         collect = options.pop("collect", None)
         document = options.pop("_document", None)  # From mode="auto": see _auto.
+        save_to = options.pop("_save_to", None)  # From download(): the body goes there.
         if (
             scroll is not None
             and scroll != "end"
@@ -842,6 +843,7 @@ class AsyncSession:
             blocked=blocked,
             block_urls=block_urls,
             frames=frames,
+            save_to=save_to,
             viewport=page_size,
             evaluate=evaluate,
             screenshot=screenshot,
@@ -1589,6 +1591,31 @@ class AsyncSession:
                 spawn(cdp.send("Target.closeTarget", {"targetId": target}, timeout=5))
                 page = None
                 raise
+
+            async def adopt(opened: str) -> AsyncPage:
+                """A window the page opened, as a page of this session. It loads its first
+                document before it is dressed: that one goes as Chrome's own."""
+                joined = await cdp.send(
+                    "Target.attachToTarget", {"targetId": opened, "flatten": True}
+                )
+                popup = AsyncPage(
+                    cdp,
+                    opened,
+                    joined["sessionId"],
+                    timeout=self._timeout,
+                    on_close=self._pages.discard,
+                    block_resources=blocked,
+                    proxy=proxy,
+                    humanize=page.humanize,
+                    seed=self._next_seed(),
+                )
+                await popup._initialize(None)
+                await self._dress(popup, identity, persona)
+                popup._adopt = adopt
+                self._pages.add(popup)
+                return popup
+
+            page._adopt = adopt
             self._pages.add(page)
             if url is not None:
                 site = _site(url)
@@ -1610,6 +1637,20 @@ class AsyncSession:
                     await page.close()
             release(page)
             raise
+
+    async def download(self, url: str, path, **options: "Unpack[RequestOptions]") -> Response:
+        """Save the body of `url` to the file `path` as it arrives, in parts: memory stays
+        small however large the file. It goes as the session, with its cookies and proxy,
+        through Chrome's network stack (raw mode). The file appears only once it is
+        complete; an answer of 400 or above is not saved, and its body is the response's
+        text. Returns the response, its body empty."""
+        target = Path(path).expanduser().absolute()
+        if target.is_dir():
+            raise IsADirectoryError(target)
+        if not target.parent.is_dir():
+            raise FileNotFoundError(f"No folder {target.parent} to save into")
+        options = {**options, "mode": "raw", "_save_to": target}
+        return await self.request("GET", url, **options)
 
     async def _dress_workers(self, engine, session: str, target: str, persona) -> None:
         """The workers a page starts, and frames of other sites in processes of their own,
@@ -1905,6 +1946,10 @@ class Session:
 
     def get(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return self._call(self._async.request("GET", url, **options))
+
+    def download(self, url: str, path, **options: "Unpack[RequestOptions]") -> Response:
+        """See `AsyncSession.download`."""
+        return self._call(self._async.download(url, path, **options))
 
     def map(self, urls, **options: "Unpack[ManyOptions]") -> list:
         """Load many addresses at once; see `AsyncSession.map`."""

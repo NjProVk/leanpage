@@ -374,6 +374,7 @@ class AsyncBrowser:
                 await self._engine.workers.register(
                     page.session_id, target_id, self.fingerprint, identity
                 )
+            page._adopt = self._attach_page  # The windows it opens are pages of this browser.
             self._pages.add(page)
             return page
         except BaseException:
