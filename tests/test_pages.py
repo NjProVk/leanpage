@@ -203,3 +203,12 @@ def test_blocking_pages_take_windows_and_history():
                 page.goto(origin.url("/article"))
                 assert page.go_back() is page and page.url.endswith("/opener")
                 assert page.reload() is page
+
+
+def test_visible_html_leaves_out_what_a_visitor_does_not_see():
+    with Served() as origin, Session() as session:
+        with session.open(origin.url("/hidden")) as page:
+            html = page.visible_html()
+    assert "Shown paragraph for every visitor." in html and "<title>Hidden</title>" in html
+    for hidden in ("Gone by", "Hidden from readers", "Transparent", "Not displayed", "<script"):
+        assert hidden not in html

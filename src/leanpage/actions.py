@@ -19,6 +19,7 @@ from . import compat, human
 from .errors import JavaScriptError, LeanpageError, ProtocolError
 from .human import InputState
 from .locators import OUTLINE, is_ref, query
+from .visible import SCRIPT as VISIBLE
 
 _groups = itertools.count(1)
 
@@ -278,6 +279,18 @@ class Actions:
     async def content(self) -> str:
         """The current HTML of the document."""
         return await self.evaluate("document.documentElement?.outerHTML ?? ''")
+
+    async def visible_html(self) -> str:
+        """The document's HTML without what a visitor does not see: what its styles hide
+        (display, visibility, opacity, a zero font size, moved off the page or clipped to
+        nothing), `hidden`, `aria-hidden` and `inert`, and scripts, styles and frames. For
+        text a language model reads, which hidden text could give orders to.
+
+        A stylesheet the page is still loading is waited for first, 3 seconds at most. It
+        runs in leanpage's own JavaScript world, where the page's scripts cannot change what
+        it uses. Markdown of it: `leanpage.extract.markdown(html, page.url)`."""
+        params = {"expression": VISIBLE, "returnByValue": True, "awaitPromise": True}
+        return value_of(raise_for(await self._isolated(params))) or ""
 
     async def title(self) -> str:
         return await self.evaluate("document.title")

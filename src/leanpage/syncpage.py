@@ -125,6 +125,9 @@ class _Blocking:
     def outline(self, **kwargs):
         return self._run(self._target.outline(**kwargs))
 
+    def visible_html(self):
+        return self._run(self._target.visible_html())
+
     def click(self, selector, **kwargs):
         return self._run(self._target.click(selector, **kwargs))
 

@@ -185,6 +185,8 @@ def _answer(response, with_text: bool = True) -> dict:
             answer["content_base64"] = base64.b64encode(response.content).decode("ascii")
         else:
             answer["text"] = response.text
+    if with_text and response.visible_html is not None:
+        answer["visible_html"] = response.visible_html
     if response.screenshot is not None:
         answer["screenshot"] = base64.b64encode(response.screenshot).decode("ascii")
     if response.pdf is not None:
@@ -192,7 +194,16 @@ def _answer(response, with_text: bool = True) -> dict:
     return answer
 
 
-_MARKDOWN_OPTIONS = ("main", "max_chars", "chunks", "query", "references", "include", "exclude")
+_MARKDOWN_OPTIONS = (
+    "main",
+    "max_chars",
+    "chunks",
+    "query",
+    "references",
+    "include",
+    "exclude",
+    "visible",
+)
 
 
 def _conversions(options: dict) -> dict:

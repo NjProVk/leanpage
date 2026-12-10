@@ -80,6 +80,7 @@ Session(
     dns=None,
     humanize=False,
     shadow_dom=False,
+    visible=False,
     mobile=False,
     geolocation=None,
     geo=None,
@@ -123,6 +124,7 @@ Session(
 | `dns` | DNS servers to look names up with instead of the system's: `"1.1.1.1"`, a list, or DNS over HTTPS, `"https://.../dns-query"`. See [proxies.md](proxies.md#dns-servers-of-your-own). |
 | `humanize` | `True`: pages from `open()` get a person's mouse paths and typing (see [pages.md](pages.md#like-a-person-humanize)), and every page `get()` renders is looked around with the mouse and the wheel before it is read. See [Looking around first](#looking-around-first). |
 | `shadow_dom` | `True`: every rendered page is read with its open shadow roots. See [Shadow DOM, scrolling, phones](#shadow-dom-scrolling-phones). |
+| `visible` | `True`: every request also reads only what a visitor sees. See [What a visitor sees](#what-a-visitor-sees). |
 | `mobile` | `True`: Chrome on an Android phone: its screen, touch, User-Agent and client hints. Not with `mode="http"`. |
 | `geolocation` | `(latitude, longitude)` that `navigator.geolocation` answers with, the permission given. `"auto"`: where the proxy sends from. |
 | `auto_first` | How `mode="auto"` reads a page first: `"http"` (without a tab, the default where curl_cffi is installed) or `"raw"` (through a tab). See [speed.md](speed.md#auto-mode). |
@@ -159,6 +161,7 @@ response = session.request("GET", url, ...)
 | `extract` | A spec of the fields to pick from the page; the result is `response.data`. See [parsing.md](parsing.md). |
 | `humanize` | Look around the page with the mouse and the wheel before reading it, or not, whatever the session says. See [Looking around first](#looking-around-first). |
 | `shadow_dom` | `True`: open shadow roots go into the HTML in their hosts' place, slots filled. See [Shadow DOM, scrolling, phones](#shadow-dom-scrolling-phones). |
+| `visible` | `True`: `markdown()` gives only what a visitor sees, and in fast and full mode `response.visible_html` holds it. See [What a visitor sees](#what-a-visitor-sees). |
 | `scroll` | `"end"`, or a number of screens to scroll down before the page is read. |
 | `collect` | A CSS selector: the HTML of what it matches at every screen, once each, in `response.collected`. |
 
@@ -608,6 +611,32 @@ before the timeout. A number scrolls that many screens. With `humanize` the whee
 client hints of Chrome on Android; pages without a viewport tag lay themselves out 980 pixels
 wide, as on a phone. In `mode="http"` it raises `ValueError`: that mode sends desktop Chrome's
 request. `geolocation=` answers `navigator.geolocation` with that place, the permission given.
+
+## What a visitor sees
+
+A page can hold text its visitors never see: a paragraph a stylesheet hides, a menu kept
+off screen, or instructions meant for a language model. With `visible=True` that text is
+left out of what you read.
+
+```python
+response = session.get(url, visible=True)
+response.markdown()        # only what a visitor sees
+response.visible_html      # fast and full mode: the HTML of it
+response.text              # still the whole document, for meta, json_ld() and the rest
+```
+
+In fast and full mode the page's stylesheets are loaded (fast mode skips them otherwise),
+and the page is read as it is shown: what is `display: none`, `visibility: hidden`,
+transparent, of font size 0, placed off the page, clipped to nothing, `hidden`,
+`aria-hidden` or `inert` is left out. A stylesheet still on its way is waited for, 3 seconds
+at most. This runs in a JavaScript world of leanpage's own, which the page's scripts cannot
+tamper with.
+
+Raw and http mode run no browser, so only what the HTML says itself is known: the `hidden`
+and `aria-hidden` attributes and inline styles. `markdown(visible=True)` does the same
+for any response, and `markdown(visible=False)` reads the whole document of one that asked
+for `visible`. Text the same colour as its background, and text covered by another
+element, still pass.
 
 ## Timeouts
 

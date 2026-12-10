@@ -140,6 +140,9 @@ class Response:
                  with url, method, status, headers, and json or text
     screenshot   PNG bytes, if a screenshot was requested
     pdf          PDF bytes, if a PDF was requested
+    visible_html with `visible=True` in fast and full mode: the HTML of what a visitor
+                 sees, without what the page's styles hide; else None. `text` stays the
+                 whole document, for `meta`, `json_ld()` and the rest
 
     Names used by other HTTP clients work too: `status` (aiohttp), `reason_phrase`
     (httpx), `is_success`, `is_redirect`, `is_error`, `content_type`.
@@ -152,6 +155,7 @@ class Response:
         "_body",
         "_reason",
         "_tree",
+        "_visible",
         "attempts",
         "blocked",
         "captured",
@@ -172,6 +176,7 @@ class Response:
         "text",
         "transferred",
         "url",
+        "visible_html",
     )
 
     def __init__(
@@ -211,6 +216,8 @@ class Response:
         self._body = body
         self._reason = reason
         self._tree = None
+        self.visible_html: str | None = None
+        self._visible = False  # The request asked for visible=True: markdown() follows it.
         # Rendered text is re-encoded as UTF-8; raw bytes keep the server's encoding.
         self.encoding = (
             "utf-8" if body is None else charset_of(body, headers.get("content-type", ""))
@@ -338,11 +345,18 @@ class Response:
 
         return page_data(self._html_text())
 
-    def markdown(self, main: "bool | str" = True, **options) -> "str | list[str]":
+    def markdown(
+        self, main: "bool | str" = True, *, visible: bool | None = None, **options
+    ) -> "str | list[str]":
         """The page as Markdown; `main=True` keeps only its main content, `main="auto"`
         always finds it by scoring. `include` and `exclude` take simple selectors. Options
         for language models: `max_chars`, `chunks`, `query`, `references`; see
         `extract.markdown`.
+
+        `visible=True`, the default when the request asked for it: only what a visitor
+        sees. From `visible_html` where the page was rendered with `visible=True`, with the
+        page's real styles; otherwise what the HTML itself hides is left out (`hidden`,
+        `aria-hidden`, inline styles), as stylesheet rules are not known without a browser.
 
         A PDF gives its text, page by page with `---` between pages; it needs pypdfium2
         (`leanpage[pdf]`). Raw and http mode keep a PDF's bytes; fast and full mode do not,
@@ -355,7 +369,12 @@ class Response:
 
         options.pop("pdf_pages", None)
         options.pop("pdf_bytes", None)
-        return markdown(self._html_text(), self.url, main, **options)
+        if visible is None:
+            visible = self._visible
+        html = self.visible_html if visible and self.visible_html is not None else None
+        if html is None:
+            html = self._html_text()
+        return markdown(html, self.url, main, visible=bool(visible), **options)
 
     def __repr__(self) -> str:
         return f"<Response [{self.status_code}]>"

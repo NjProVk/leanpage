@@ -148,6 +148,8 @@ def _to_dict(response: Response) -> dict:
         "captured": response.captured,
         "screenshot": _bytes(response.screenshot),
         "pdf": _bytes(response.pdf),
+        "visible_html": response.visible_html,
+        "visible": response._visible,
         "history": [
             [hop.url, hop.status_code, hop._reason, hop.headers] for hop in response.history
         ],
@@ -170,6 +172,8 @@ def _from_dict(saved: dict) -> Response:
     response.result = saved.get("result")
     response.data = saved.get("data")
     response.captured = saved.get("captured") or []
+    response.visible_html = saved.get("visible_html")
+    response._visible = bool(saved.get("visible"))
     for name in ("screenshot", "pdf"):
         if saved.get(name):
             setattr(response, name, base64.b64decode(saved[name]))

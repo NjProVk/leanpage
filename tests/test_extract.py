@@ -932,3 +932,14 @@ def test_specs_agree_in_the_page_and_in_python():
                 await session.get(origin.url("/article"), evaluate=compile_spec({"x": "p["}))
 
     run(scenario)
+
+
+def test_markdown_can_leave_out_what_the_html_hides():
+    html = (
+        '<main><p>Shown</p><p aria-hidden="true">Read aloud never</p>'
+        '<p style="opacity: 0">Clear text</p><p style="font-size:0px">Tiny text</p>'
+        '<p style="visibility: hidden">Invisible text</p></main>'
+    )
+    plain = markdown(html, "https://example.test/")
+    assert "Read aloud never" in plain and "Clear text" in plain
+    assert markdown(html, "https://example.test/", visible=True).strip() == "Shown"

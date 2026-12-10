@@ -443,7 +443,10 @@ leanpage watch pages.txt             # what changed since the last run
 ```
 
 `page.outline()` lists what a page offers with refs (`@e3`) that work as selectors, and
-`markdown(max_chars=..., chunks=..., query=...)` cuts a page down for a language model. There
+`markdown(max_chars=..., chunks=..., query=...)` cuts a page down for a language model.
+`get(url, visible=True)` reads only what a visitor sees, so text a page hides with its styles
+cannot give a model orders
+([docs/sessions.md](https://njprovk.github.io/leanpage/sessions/#what-a-visitor-sees)). There
 is a Scrapy download handler, LangChain and LlamaIndex loaders, and OpenTelemetry spans; see
 [docs/mcp.md](https://njprovk.github.io/leanpage/mcp/) and [docs/integrations.md](https://njprovk.github.io/leanpage/integrations/).
 

@@ -1583,6 +1583,7 @@ def markdown(
     references: bool = False,
     include: "str | list[str] | None" = None,
     exclude: "str | list[str] | None" = None,
+    visible: bool = False,
 ) -> "str | list[str]":
     """The page as readable Markdown.
 
@@ -1616,9 +1617,23 @@ def markdown(
                 best first
     references  links and images as numbered references, `[text][1]`, with the addresses
                 listed at the end (of each piece, with `chunks`)
+    visible     leave out as well what the HTML hides from people in other ways:
+                `aria-hidden="true"`, and an inline style with `visibility: hidden`,
+                `opacity: 0` or `font-size: 0`. Hidden text could give a model orders.
+                Rules of a stylesheet are not known here: for those, read a rendered page
+                with `get(url, visible=True)` or `page.visible_html()`
     """
     return _markdown(
-        html, base_url, main, max_chars, chunks, query, references, include=include, exclude=exclude
+        html,
+        base_url,
+        main,
+        max_chars,
+        chunks,
+        query,
+        references,
+        strict=visible,
+        include=include,
+        exclude=exclude,
     )
 
 

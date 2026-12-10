@@ -460,6 +460,8 @@ class AsyncSession:
     max_bytes        a traffic budget: once the session's responses have brought this many
                      bytes (see `Response.transferred`), it refuses to start more requests
                      with `TrafficLimitExceeded`. `stats()` shows what was spent.
+    visible          True: every request reads only what a visitor sees as well (see the
+                     request option `visible`).
     impersonate      accepted for curl_cffi compatibility and ignored: this is a real Chromium.
     """
 
@@ -500,6 +502,7 @@ class AsyncSession:
         dns=None,
         humanize: bool = False,
         shadow_dom: bool = False,
+        visible: bool = False,
         mobile: bool = False,
         geolocation=None,
         auto_first: str | None = None,
@@ -515,6 +518,7 @@ class AsyncSession:
         # With `seed`, each page and tab moves the mouse the same way on every run.
         self._seed = seed
         self._shadow_dom = bool(shadow_dom)  # Pages read with their open shadow roots.
+        self._visible = bool(visible)  # Pages read as a visitor sees them, as well.
         self._mobile = bool(mobile)  # Chrome on an Android phone instead of a desktop.
         self._auto_first = _auto_first(auto_first, self._mobile)
         if geo not in (None, "auto"):
@@ -805,6 +809,8 @@ class AsyncSession:
         pdf = pdf_params(options.pop("pdf", False))
         humanize = options.pop("humanize", None)
         shadow_dom = options.pop("shadow_dom", None)
+        visible = options.pop("visible", None)
+        visible = bool(self._visible if visible is None else visible)
         scroll = options.pop("scroll", None)
         collect = options.pop("collect", None)
         document = options.pop("_document", None)  # From mode="auto": see _auto.
@@ -885,6 +891,8 @@ class AsyncSession:
                 blocked = frozenset()  # A picture of a page without its images helps nobody.
             else:
                 blocked = FAST_RESOURCES if fast else _FULL_RESOURCES
+                if visible:  # What a page hides, its stylesheets say.
+                    blocked = blocked - {"Stylesheet"}
         if block_urls is None:
             block_urls = self._block_urls
         if block_urls is None:
@@ -942,6 +950,7 @@ class AsyncSession:
             static_cache=self._static,
             # Raw, status and http modes have no page to move over: there it does nothing.
             shadow_dom=bool(self._shadow_dom if shadow_dom is None else shadow_dom),
+            visible=visible,
             scroll=scroll,
             collect=collect,
             mobile=self._mobile,
@@ -980,6 +989,11 @@ class AsyncSession:
                     requests still on their way. Without a match the page is read as usual.
         evaluate    JavaScript run in the loaded page; its value becomes `response.result`.
                     A promise is awaited. A script that throws raises `JavaScriptError`.
+        visible     True: only what a visitor sees, for text a language model reads. Fast
+                    and full mode load the page's stylesheets and fill
+                    `response.visible_html`, the HTML without what its styles hide; then
+                    `markdown()` reads that. In raw and http mode `markdown()` leaves out
+                    what the HTML itself hides. `Session(visible=True)` for every request.
         capture     URL patterns (`*` wildcards) of the page's own requests whose responses
                     to keep: `response.captured` lists them with url, method, status,
                     headers and the body as `json` (when it parses) or `text`. Use it to
@@ -1095,6 +1109,7 @@ class AsyncSession:
                 self._http.note(proxy, response.url, response.headers)
             response.attempts = attempt
             response.proxy = proxy.label if proxy else None
+            response._visible = plan.visible
             again = response.status_code in policy.statuses or (
                 response.blocked is not None and policy.blocks
             )
@@ -1208,6 +1223,8 @@ class AsyncSession:
                         reason=reason,
                     )
                     response.result = result
+                    if plan.visible:
+                        response.visible_html = await tab.visible()
                     if collected is not None:
                         response.collected = collected
                     if plan.extract is not None:

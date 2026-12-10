@@ -123,3 +123,22 @@ they cost next to nothing. Without `opentelemetry-api`, requests are not wrapped
 A failed request records its exception and ends the span with an error status, as does a
 status of 400 or above. Requests of the synchronous `Session` run on its own thread, so
 their spans start new traces rather than continuing the caller's.
+
+## Building a tool on leanpage
+
+Besides `leanpage` itself, a few helpers in its modules are meant for tools that drive
+pages of their own, such as another MCP server. Their names and what they do stay as they
+are; a change to any of them is listed in the changelog first.
+
+| Name | What it is |
+| --- | --- |
+| `Page.visible_html()` | The page's HTML without what a visitor does not see, read in leanpage's own JavaScript world after the page's stylesheets have arrived. |
+| `leanpage.extract.markdown(html, url, visible=True)` | Markdown without what the HTML itself hides (`hidden`, `aria-hidden`, inline styles), for pages read without a browser. |
+| `leanpage.locators.is_ref(selector)` | Whether a selector is a ref from `outline()`, such as `"@e3"`. |
+| `leanpage.locators.query(selector, every=False)` | A JavaScript expression for the first element a selector matches (CSS, `text=`, `role=`, XPath), or with `every` all of them. |
+| `leanpage.mobile.as_phone(identity)` | The User-Agent override of Chrome on Android, made from a desktop one (`Emulation.setUserAgentOverride` parameters). |
+| `leanpage.mobile.PHONE_SIZE`, `PHONE_SCALE` | The window of the phone `mobile=True` stands for, in CSS pixels, and its device pixel ratio. |
+| `leanpage.mobile.geolocation_of(value)` | `(latitude, longitude)` from what `geolocation=` takes, checked. |
+
+The script behind `outline()` and its refs is not among them: its output is meant for
+reading, and its format may change. Ask a page for its outline with `page.outline()`.

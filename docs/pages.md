@@ -116,6 +116,7 @@ the elements listed (`None` lists all; the last line says how many were left out
 | `attribute(selector, name)` | An attribute of the first match, or `None` |
 | `value(selector)` | The current value of an input, textarea or select |
 | `content()` | The current HTML |
+| `visible_html()` | The HTML without what a visitor does not see, after the page's stylesheets have arrived; for text a language model reads. See [sessions.md](sessions.md#what-a-visitor-sees) |
 | `evaluate(js)` | The value of a JavaScript expression; a promise is awaited |
 | `call(function, *args)` | `function` called with JSON arguments, without building code from strings |
 | `snapshot()` | A `Document` of the current DOM, with `css()` (needs `leanpage[parse]`) |

@@ -32,6 +32,7 @@ from .picture import capture, print_pdf
 from .proxy import Proxy
 from .staticcache import KINDS as CACHED
 from .staticcache import LARGEST_KEPT, keepable
+from .visible import SCRIPT as VISIBLE
 from .waits import SETTLED
 
 LIFECYCLE = {
@@ -253,6 +254,7 @@ class Plan:
     frames: Any = True  # False: no frame is loaded; "same-site": only those of the page's site.
     save_to: Any = None  # A Path: raw mode writes the body there instead of keeping it.
     init_scripts: tuple[str, ...] = ()  # Run in every document before the page's own.
+    visible: bool = False  # Also read the HTML of what a visitor sees (visible.py).
 
 
 class Tab:
@@ -1140,6 +1142,29 @@ class Tab:
             if attempt < 2:
                 await asyncio.sleep(0.1)  # Mid-navigation; the next document is a moment away.
         raise NavigationError("The page was replaced while its content was being read")
+
+    async def visible(self) -> str:
+        """The page's HTML without what a visitor does not see, read in leanpage's own
+        JavaScript world, where the page's scripts cannot change what it uses."""
+        made = await self._send(
+            "Page.createIsolatedWorld", {"frameId": self.frame, "worldName": "leanpage"}
+        )
+        reply = await self._send(
+            "Runtime.evaluate",
+            {
+                "expression": VISIBLE,
+                "contextId": made["executionContextId"],
+                "awaitPromise": True,
+                "returnByValue": True,
+            },
+            timeout=15,
+        )
+        self._alive()
+        details = reply.get("exceptionDetails")
+        if details:
+            thrown = details.get("exception", {})
+            raise JavaScriptError(thrown.get("description") or details.get("text", "error"))
+        return reply.get("result", {}).get("value") or ""
 
     async def _sent(self, method: str, params: dict | None, timeout: float) -> dict:
         return await self._send(method, params, timeout=timeout)

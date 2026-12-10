@@ -214,6 +214,21 @@ i.onerror = () => document.title = 'no image';</script></body></html>"""
             return _response(200, page, [html])
         if path == "/style.css":
             return _response(200, b"p { color: green }", [("Content-Type", "text/css")])
+        if path == "/hidden":  # Text a visitor never sees, one part hidden by a late stylesheet.
+            page = b"""<!doctype html><html><head><title>Hidden</title>
+<link rel="stylesheet" href="/delay/1500/hiding.css"></head><body><main>
+<h1>Shown heading</h1><p id="shown">Shown paragraph for every visitor.</p>
+<p class="gone">Gone by the stylesheet.</p>
+<p aria-hidden="true">Hidden from readers.</p>
+<p style="opacity: 0">Transparent text.</p>
+<p style="display: none">Not displayed.</p>
+</main></body></html>"""
+            return _response(200, page, [html])
+        if path == "/hiding.css":
+            return _response(200, b".gone { display: none }", [("Content-Type", "text/css")])
+        if path == "/to-hidden":
+            page = b"""<!doctype html><html><body><a id="go" href="/hidden">go</a></body></html>"""
+            return _response(200, page, [html])
         if path == "/tracker.js":
             script = b"document.documentElement.setAttribute('data-tracked', 'yes');"
             return _response(200, script, [("Content-Type", "application/javascript")])

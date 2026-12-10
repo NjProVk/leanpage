@@ -116,7 +116,8 @@ instructions in an invisible paragraph. In what the tools return, text a visitor
 see is left out: elements that are `hidden`, `display: none`, `visibility: hidden`,
 transparent (`opacity: 0`), `aria-hidden="true"`, `inert`, with a font size of 0, placed outside
 the page, or clipped to a box of a pixel. On a rendered page this is judged from
-the styles the page really has, in a JavaScript world of leanpage's own that the page's
+the styles the page really has, once its stylesheets have arrived (a page an action led to
+is read after them), in a JavaScript world of leanpage's own that the page's
 scripts cannot tamper with. With `render=False` only what the HTML says itself is known:
 the `hidden` and `aria-hidden` attributes and inline styles. Text the same colour as its
 background, and text covered by another element, still pass. `extract` returns what its

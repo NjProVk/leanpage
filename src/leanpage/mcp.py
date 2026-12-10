@@ -27,6 +27,7 @@ from urllib.parse import urljoin, urlsplit
 
 from . import __version__
 from .errors import JavaScriptError, LeanpageError, ProtocolError
+from .visible import SCRIPT as VISIBLE
 
 log = logging.getLogger(__name__)
 
@@ -118,60 +119,12 @@ async def fence(page, patterns) -> None:
 
 # --- What a visitor sees -------------------------------------------------------------------
 
-# The page's HTML without what a visitor does not see, computed from the styles the page
-# really has. Runs in leanpage's own JavaScript world, where the page's scripts cannot change
-# the functions it uses.
-_VISIBLE_HTML = r"""(() => {
-  const SKIPPED = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'LINK', 'META', 'IFRAME',
-    'OBJECT', 'EMBED', 'CANVAS']);
-  const width = Math.max(document.documentElement.scrollWidth, innerWidth);
-  const hidden = (e) => {
-    if (e.hidden || e.getAttribute('aria-hidden') === 'true' || e.hasAttribute('inert'))
-      return true;
-    const style = getComputedStyle(e);
-    if (style.display === 'contents') return false;
-    if (e.checkVisibility && !e.checkVisibility({checkOpacity: true, checkVisibilityCSS: true,
-        opacityProperty: true, visibilityProperty: true})) return true;
-    if (style.display === 'none' || style.visibility !== 'visible' || +style.opacity === 0
-        || parseFloat(style.fontSize) === 0) return true;
-    const r = e.getBoundingClientRect();
-    const left = r.left + scrollX, top = r.top + scrollY;
-    if ((r.width || r.height) && (left + r.width <= 0 || top + r.height <= 0 || left >= width))
-      return true;
-    const clipped = style.overflow === 'hidden' || style.overflow === 'clip'
-      || style.clip !== 'auto' || (style.clipPath && style.clipPath !== 'none');
-    return clipped && r.width <= 1 && r.height <= 1;
-  };
-  const copy = (from, into) => {
-    for (const node of from.childNodes) {
-      if (node.nodeType === 3) into.appendChild(document.createTextNode(node.data));
-      if (node.nodeType !== 1 || SKIPPED.has(node.tagName) || hidden(node)) continue;
-      const clone = node.cloneNode(false);
-      into.appendChild(clone);
-      if (node.shadowRoot) copy(node.shadowRoot, clone);
-      copy(node, clone);
-    }
-  };
-  const root = document.documentElement.cloneNode(false);
-  const head = document.createElement('head');
-  const base = document.createElement('base');
-  base.setAttribute('href', document.baseURI);
-  head.appendChild(base);
-  const source = document.body || document.documentElement;
-  const body = document.createElement('body');
-  copy(source, body);
-  root.append(head, body);
-  return '<!doctype html>' + root.outerHTML;
-})()"""
+_VISIBLE_HTML = VISIBLE  # The script `Page.visible_html` runs; the old name, kept.
 
 
 async def visible_html(page) -> str:
-    """The HTML of a live page, without what a visitor does not see."""
-    params = {"expression": _VISIBLE_HTML, "returnByValue": True, "awaitPromise": True}
-    reply = await page._isolated(params)
-    if "exceptionDetails" in reply:
-        raise JavaScriptError(reply["exceptionDetails"].get("text", "the page could not be read"))
-    return reply.get("result", {}).get("value") or ""
+    """The HTML of a live page, without what a visitor does not see: `page.visible_html()`."""
+    return await page.visible_html()
 
 
 # --- Tools ---------------------------------------------------------------------------------

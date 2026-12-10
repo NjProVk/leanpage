@@ -344,6 +344,34 @@ def test_init_scripts_and_local_storage_in_the_state_file(tmp_path):
     run(scenario)
 
 
+def test_visible_reads_only_what_a_visitor_sees():
+    hidden = ("Gone by", "Hidden from readers", "Transparent", "Not displayed")
+
+    async def scenario(origin):
+        async with AsyncSession(mode="fast") as session:
+            plain = await session.get(origin.url("/hidden"))
+            # Fast mode reads at DOMContentLoaded; the hiding stylesheet takes 1.5 s.
+            seen = await session.get(origin.url("/hidden"), visible=True)
+            raw = await session.get(origin.url("/hidden"), mode="raw", visible=True)
+        async with AsyncSession(mode="raw", visible=True) as session:  # For every request.
+            every = await session.get(origin.url("/hidden"))
+        assert "Hidden from readers" not in every.markdown()
+        assert plain.visible_html is None and "Gone by" in plain.markdown()
+        assert "Gone by" in seen.text and seen.title == "Hidden", "text stays the whole page"
+        assert "Shown paragraph" in seen.visible_html
+        written = seen.markdown()
+        assert "Shown paragraph for every visitor." in written
+        assert not [phrase for phrase in hidden if phrase in written], written
+        assert "Gone by" in seen.markdown(visible=False)
+        # Without a browser, what the HTML itself hides; the stylesheet's rules are unknown.
+        assert raw.visible_html is None
+        written = raw.markdown()
+        assert "Gone by" in written and "Shown paragraph" in written
+        assert not [phrase for phrase in hidden[1:] if phrase in written], written
+
+    run(scenario)
+
+
 def test_consent_reject_answers_google_before_it_asks():
     async def scenario(origin):
         async with AsyncSession(consent="reject") as session:

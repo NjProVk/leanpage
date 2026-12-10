@@ -206,6 +206,32 @@ def test_tools_read_pages_without_their_hidden_text():
     run(scenario)
 
 
+def test_a_page_a_click_led_to_is_read_with_its_late_stylesheet():
+    async def scenario(origin):
+        server = Server(allow_private=True)
+
+        async def use(name, **arguments):
+            message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+            message["params"] = {"name": name, "arguments": arguments}
+            reply = await server.handle(message)
+            assert "result" in reply and not reply["result"].get("isError"), reply
+            return reply["result"]
+
+        try:
+            opened = await use("page_open", url=origin.url("/to-hidden"))
+            page = opened["structuredContent"]["page"]
+            await use("page_act", page=page, action="click", target="#go")
+            # The stylesheet that hides one paragraph is still on its way (1.5 s).
+            text = (await use("page_read", page=page))["content"][0]["text"]
+            assert "Shown paragraph for every visitor." in text, text
+            for hidden in ("Gone by", "Hidden from readers", "Transparent", "Not displayed"):
+                assert hidden not in text, text
+        finally:
+            await server.close()
+
+    run(scenario)
+
+
 class FakeSession:
     """Answers every address with the same HTML, without a browser."""
 
