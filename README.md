@@ -90,6 +90,7 @@ The two commands at the top are all most machines need. What each package brings
 | `leanpage[parse]` | `response.css()` selectors; `extract=` in raw mode | `selectolax` |
 | `leanpage[http]` | `mode="http"`: Chrome's request without a tab | `curl_cffi` 0.17 or newer |
 | `leanpage[full]` | all of the above, and the interactive `Browser` API with its plain-HTTP mode | `curl_cffi`, `selectolax` |
+| `leanpage[pdf]` | `response.markdown()` of a PDF: its text, page by page | `pypdfium2` |
 
 leanpage needs Python 3.10 or newer and a Chrome, Chromium or Edge. It finds one installed on
 the system, or uses the one `leanpage install` downloaded: Google's Chrome for Testing for
@@ -276,6 +277,7 @@ response.meta                    # title, description, canonical, lang, OpenGrap
 response.json_ld()               # schema.org data: products, prices, breadcrumbs
 response.tables()                # every table as rows of cell texts
 response.markdown()              # the main content as Markdown, for search indexes and LLMs
+response.page_data()             # the JSON the page carries: __NEXT_DATA__, Nuxt, Apollo...
 ```
 
 In fast and full mode a spec runs in the page, on the live DOM, in one call; in raw mode it runs
@@ -583,7 +585,7 @@ here):
 
 ```json
 {
-  "leanpage": "0.7.1",
+  "leanpage": "0.8.0",
   "browser": "/home/app/.cache/leanpage/browsers/chrome-158.0.8127.107-linux64/chrome-linux64/chrome",
   "sandbox": "on",
   "shared_memory": "ok",

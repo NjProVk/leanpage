@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from helpers import TEMP, Served, child_path
+from leanpage.session import _has_curl
 
 pytestmark = pytest.mark.child
 
@@ -134,7 +135,8 @@ def test_fetch_writes_a_json_line_per_address(tmp_path):
     lines = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
     by_url = {line["url"].rsplit("/", 1)[-1]: line for line in lines}
     assert len(lines) == 4 and done.returncode == 1, "one address failed"
-    assert by_url["static-list"]["mode"] == "raw" and by_url["static-list"]["title"] == "Shop"
+    plain = "http" if _has_curl() else "raw"  # How auto mode reads a page it need not render.
+    assert by_url["static-list"]["mode"] == plain and by_url["static-list"]["title"] == "Shop"
     assert by_url["shell"]["mode"] == "fast", "a script builds it: rendered"
     assert by_url["404"]["status"] == 404
     assert by_url["not-a-url"]["error"]["type"] == "ValueError"

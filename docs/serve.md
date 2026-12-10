@@ -259,19 +259,20 @@ links = app.map("https://example.com").links
 | Field | |
 | --- | --- |
 | `url` | Required. |
-| `formats` | `markdown` (the default), `html`, `rawHtml`, `links`, `images`, `screenshot` (also `{"type": "screenshot", "fullPage": true}` and `screenshot@fullPage`). `html` and `rawHtml` are both the document as the browser has it, not cleaned; `images` are the addresses of the page's images (`<img>` `src`, `data-src` and `srcset`, `<source srcset>`, the Open Graph and Twitter image), absolute and each once; a screenshot is a `data:image/png;base64,...` address. Other formats, such as `json`, `summary` or `changeTracking`, need Firecrawl's own services and are refused with 400. |
+| `formats` | `markdown` (the default), `html`, `rawHtml`, `links`, `images`, `screenshot` (also `{"type": "screenshot", "fullPage": true}` and `screenshot@fullPage`). `html` and `rawHtml` are both the document as the browser has it, not cleaned; `images` are the addresses of the page's images (`<img>` `src`, `data-src` and `srcset`, `<source srcset>`, the Open Graph and Twitter image), absolute and each once; a screenshot is a `data:image/png;base64,...` address, or JPEG with `{"type": "screenshot", "quality": 70}`. Other formats, such as `json`, `summary` or `changeTracking`, need Firecrawl's own services and are refused with 400. |
 | `onlyMainContent` | Default `true`: Markdown of the main content only, as `response.markdown(main=True)`. |
 | `includeTags`, `excludeTags` | Selectors of what the Markdown keeps, or leaves out, as `markdown(include=..., exclude=...)`: a tag, `.class`, `#id`, `[attr]`, `[attr=value]` and combinations such as `div.note` ([parsing.md](parsing.md)). They do not change `html`. |
 | `waitFor` | Milliseconds to wait once the page is ready, before it is read. |
 | `timeout` | Milliseconds for the page load. |
 | `headers`, `skipTlsVerification` | As in Firecrawl. |
 | `mobile` | `true`: Chrome on an Android phone, as the session option `mobile=True`. |
+| `blockAds` | Default `true`, as in Firecrawl: cookie-consent banners are left out (`block_consent=True`), as trackers and ads already are in fast mode. |
 | `location` | `{"country": "DE", "languages": ["de-DE"]}`: pages report the country's timezone and the first language (without `languages`, the country's own), as the session options `timezone=` and `locale=`. Some 60 common countries are known; for another, only `languages` counts. Requests still leave from the server, or its proxy: choose a proxy in that country for the address. |
 | `actions` | Done on the page before it is read; see below. |
 | `maxAge`, `storeInCache` | See [the cache](#the-cache-maxage) below. |
 | `leanpage` | leanpage's own request options, such as `{"mode": "raw"}` or `{"wait_for": ".price"}`. |
 
-Other fields (`proxy`, `blockAds`, `parsers`, ...) are accepted and ignored. `metadata` holds
+Other fields (`proxy`, `parsers`, ...) are accepted and ignored. `metadata` holds
 `title`, `description`, `language`, `robots`, Open Graph properties (`ogTitle`, `ogImage`,
 ...), Twitter properties (`twitter:card`), `sourceURL`, `url` (after redirects), `statusCode`
 and `contentType`. A page that answered 404 is a document with `statusCode` 404, as in

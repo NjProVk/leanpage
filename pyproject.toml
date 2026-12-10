@@ -57,6 +57,7 @@ dev = [
     "psutil>=5.9",
     "curl_cffi>=0.17",
     "selectolax>=0.4",
+    "pypdfium2>=4.30",
 ]
 
 [project.scripts]

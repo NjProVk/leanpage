@@ -526,3 +526,17 @@ def test_firecrawls_own_sdk_works_against_leanpage():
                 await asyncio.to_thread(app.scrape, origin.url("/"), formats=["summary"])
 
     run(scenario)
+
+
+def test_block_ads_and_screenshot_quality_reach_the_page_load():
+    session = FakeSession()
+    body = {"url": "https://example.com/fruit", "formats": [{"type": "screenshot", "quality": 60}]}
+    asyncio.run(firecrawl.scrape(session, body))
+    asked = session.asked[0][1]
+    assert asked["block_consent"] is True, "blockAds is on by default, as in Firecrawl"
+    assert asked["screenshot"] == {"area": "viewport", "format": "jpeg", "quality": 60}
+    session = FakeSession()
+    asyncio.run(firecrawl.scrape(session, {"url": "https://example.com/", "blockAds": False}))
+    assert "block_consent" not in session.asked[0][1]
+    with pytest.raises(firecrawl.Failure):
+        firecrawl.Scrape({"formats": [{"type": "screenshot", "quality": "high"}]})

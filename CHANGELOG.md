@@ -42,8 +42,32 @@ Pages and files:
 - `init_script=` for a session and for a request: scripts that run before a page's own.
 - `state=` keeps the localStorage of the sites the session read, and puts it back.
 
+Reading:
+
+- `response.page_data()`: the JSON a page carries for its own scripts, Next.js
+  `__NEXT_DATA__`, Nuxt's `__NUXT_DATA__`, `window.__INITIAL_STATE__` and the like, read
+  without rendering; `leanpage api` lists it.
+- `markdown()` finds the main content of a page without `<main>` or `<article>` by its text
+  and link density, and takes `include=` and `exclude=` selectors.
+- PDFs as text: `response.markdown()` of a PDF, with `leanpage[pdf]` (pypdfium2), in the MCP
+  server and the Firecrawl endpoint too.
+- Markdown from the command line and the HTTP API: `leanpage get --markdown`,
+  `leanpage fetch --markdown`, `leanpage crawl --markdown -o DIR`, and `"markdown"`,
+  `"links"`, `"meta"`, `"json_ld"` in `POST /fetch`.
+
+Firecrawl endpoint:
+
+- `actions` (wait, click, write, press, scroll, screenshot, scrape, executeJavascript, pdf),
+  `includeTags` and `excludeTags`, `mobile`, `location`, the `images` format, `blockAds`,
+  screenshot `quality`, `POST /v2/batch/scrape`, and `maxAge` from a bounded cache.
+- Crawl and batch results wait in a temporary file and are paged with `next`, instead of
+  thousands of documents held in memory for an hour.
+
 ### Fixed
 
+- The Firecrawl endpoint and the MCP server turned pages into Markdown on the event loop,
+  holding up every other tab's traffic on big pages; the MCP server did it twice for most
+  pages. It is done once, in a thread.
 - `crawl(scope="domain")` took the last two labels of a host for its site, so every
   `*.github.io` site was one, and `127.0.0.1` was `0.1`. It knows the common suffixes of
   more than one label now (`co.uk`, `gov.uk`, `com.au`, hosting platforms).

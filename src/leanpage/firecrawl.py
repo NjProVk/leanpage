@@ -270,7 +270,7 @@ class Scrape:
     def __init__(self, body: dict, actions: bool = True):
         if not isinstance(body, dict):
             raise Failure(400, "The scrape options must be a JSON object")
-        self.formats, self.full_page = self._formats(body.get("formats"))
+        self.formats, self.full_page, self.quality = self._formats(body.get("formats"))
         self.main = _flag(body, "onlyMainContent", True)
         self.include = _tags(body, "includeTags")
         self.exclude = _tags(body, "excludeTags")
@@ -314,7 +314,9 @@ class Scrape:
             self.page_options = own
         else:
             if "screenshot" in self.formats:
-                options["screenshot"] = "full" if self.full_page else True
+                options["screenshot"] = self.shot()
+            if _flag(body, "blockAds", True):  # Firecrawl's: ads and cookie banners left out.
+                options["block_consent"] = True
             if self.wait:  # A pause after the page is ready, before it is read.
                 pause = round(self.wait * 1000)
                 options["evaluate"] = f"new Promise(done => setTimeout(done, {pause}))"
@@ -326,17 +328,29 @@ class Scrape:
             keyed = {name: body.get(name) for name in _KEYED}
             self.key = json.dumps(keyed, sort_keys=True, ensure_ascii=False, default=str)
 
+    def shot(self, full_page: bool | None = None) -> dict:
+        """The screenshot option: JPEG at the quality asked for, else PNG."""
+        area = "full" if (self.full_page if full_page is None else full_page) else "viewport"
+        if self.quality is None:
+            return {"area": area}
+        return {"area": area, "format": "jpeg", "quality": self.quality}
+
     @staticmethod
-    def _formats(value) -> tuple[set[str], bool]:
+    def _formats(value) -> tuple[set[str], bool, int | None]:
         if value is None:
-            return {"markdown"}, False
+            return {"markdown"}, False, None
         if not isinstance(value, list):
             raise Failure(400, '"formats" must be a list')
-        wanted, full_page = set(), False
+        wanted, full_page, quality = set(), False, None
         for item in value:
             kind = item.get("type") if isinstance(item, dict) else item
             if isinstance(item, dict) and kind == "screenshot":
                 full_page = full_page or bool(item.get("fullPage"))
+                if item.get("quality") is not None:
+                    quality = item["quality"]
+                    if isinstance(quality, bool) or not isinstance(quality, int):
+                        raise Failure(400, "a screenshot's quality is a whole number, 0 to 100")
+                    quality = max(0, min(100, quality))
             if kind == "screenshot@fullPage":
                 kind, full_page = "screenshot", True
             if kind not in FORMATS:
@@ -346,7 +360,7 @@ class Scrape:
                     "UNSUPPORTED_FORMAT",
                 )
             wanted.add(kind)
-        return wanted or {"markdown"}, full_page
+        return wanted or {"markdown"}, full_page, quality
 
     def document(self, response, url: str) -> dict:
         """Firecrawl's document for a loaded page. Slow for a big page: call it in a thread."""
@@ -371,7 +385,8 @@ class Scrape:
             found["images"] = _image_urls(response._html_text(), response.url)
         if "screenshot" in self.formats:
             shot = response.screenshot
-            found["screenshot"] = _data_url("image/png", shot) if shot else None
+            kind = "image/png" if self.quality is None else "image/jpeg"
+            found["screenshot"] = _data_url(kind, shot) if shot else None
         found["metadata"] = metadata(response, url)
         return found
 
@@ -470,8 +485,17 @@ async def _one_action(page, action: dict, timeout: float | None, found: dict) ->
         if not await page.call(_SCROLL, selector, action.get("direction", "down") == "down"):
             raise ValueError(f"nothing matches {selector!r}")
     elif kind == "screenshot":
-        shot = await page.screenshot(full_page=bool(action.get("fullPage")))
-        found["screenshots"].append(_data_url("image/png", shot))
+        quality = action.get("quality")
+        if isinstance(quality, int) and not isinstance(quality, bool):
+            shot = await page.screenshot(
+                full_page=bool(action.get("fullPage")),
+                format="jpeg",
+                quality=max(0, min(100, quality)),
+            )
+            found["screenshots"].append(_data_url("image/jpeg", shot))
+        else:
+            shot = await page.screenshot(full_page=bool(action.get("fullPage")))
+            found["screenshots"].append(_data_url("image/png", shot))
     elif kind == "scrape":
         address = await page.evaluate("location.href")
         found["scrapes"].append({"url": address, "html": await page.content()})
@@ -531,7 +555,12 @@ async def _with_actions(session, url: str, wanted: Scrape) -> dict:
             shown.url, shown.status_code, shown.headers, shown.text, shown.elapsed, mode="full"
         )
         if "screenshot" in wanted.formats:
-            response.screenshot = await page.screenshot(full_page=wanted.full_page)
+            options = wanted.shot()
+            response.screenshot = await page.screenshot(
+                full_page=options["area"] == "full",
+                format=options.get("format", "png"),
+                quality=options.get("quality"),
+            )
     finally:
         await page.close()
     document = await asyncio.to_thread(wanted.document, response, url)
