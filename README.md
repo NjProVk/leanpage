@@ -255,10 +255,13 @@ with Session(proxy=pool, retry=3, max_bytes=2_000_000_000, detect_blocks=True,
 answer with, retries them through another proxy, and rests that proxy for that site only.
 `static_cache=True` keeps scripts, styles, fonts and images that their servers mark as never
 changing, per proxy and per site, and serves them to later sessions without a request.
-`frames=False` loads no frames, and `block_consent=True` no cookie banners. A rotating
-gateway becomes many identities with `ProxyPool.sticky("http://user-session-{id}:pw@gw:7777",
-50)`, each with its own address and cookies, replaced when a site turns it away. See
-[docs/sessions.md](https://njprovk.github.io/leanpage/sessions/#traffic).
+`frames=False` loads no frames, and `block_consent=True` no cookie banners.
+`consent="reject"` answers Google's and YouTube's consent page before it is shown, so
+addresses in the EU, the UK and Switzerland get the results. A rotating gateway becomes
+many identities with `ProxyPool.sticky("http://user-session-{id}:pw@gw:7777", 50)`, each
+with its own address and cookies, replaced when a site turns it away. See
+[docs/sessions.md](https://njprovk.github.io/leanpage/sessions/#traffic) and
+[Google's consent page](https://njprovk.github.io/leanpage/sessions/#googles-consent-page).
 
 ### Reading data
 
@@ -512,6 +515,26 @@ Starting Chrome and loading the first page took about 0.5 s. It happens once per
 with the first request or with `session.warm()`. The very first start on a new machine takes
 longer, for every tool alike: Chrome reads its files from disk and builds its font cache,
 which took 10 s on a fresh GitHub runner.
+
+**On your own server**, with your network and your pages: the first request starts Chrome,
+the second finds it running and only opens a new session.
+
+```python
+import time
+from leanpage import Session
+
+url = "https://example.com"
+with Session() as first:
+    started = time.perf_counter()
+    first.get(url, mode="fast")  # Without warm-up: Chrome starts, then the page loads.
+    cold = time.perf_counter() - started
+    with Session() as second:  # Warm: Chrome runs; its own cookies and cache, none shared.
+        started = time.perf_counter()
+        second.get(url, mode="fast")
+        warm = time.perf_counter() - started
+
+print(f"without warm-up {cold:.2f} s, warm {warm:.2f} s")
+```
 
 **Memory**, `python benchmarks/memory.py --sessions 40` and `--sessions 100`: every session
 through its own account on an authenticated proxy, PSS summed over all Chrome processes.
