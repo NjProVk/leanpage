@@ -547,7 +547,12 @@ class Server:
         try:
             if not self.allow_private:
                 await fence(page, PRIVATE_PATTERNS)
-            await page.goto(address, wait_until="load")
+            try:
+                await page.goto(address, wait_until="load")
+            except TimeoutError:
+                if page.url in ("", "about:blank"):
+                    raise  # Nothing arrived.
+                log.info("%s was still loading at the timeout: read as it is", address)
             await self._still_allowed(page)
         except BaseException:
             await page.close()

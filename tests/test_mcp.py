@@ -275,3 +275,17 @@ def test_redirects_are_checked_before_they_are_followed(monkeypatch):
             await server.close()
 
     run(scenario)
+
+
+def test_a_page_that_never_finishes_loading_is_read_as_it_is():
+    async def scenario(origin):
+        server = Server(allow_private=True, timeout=2)
+        try:
+            message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}
+            message["params"] = {"name": "fetch", "arguments": {"url": origin.url("/never-loads")}}
+            result = (await server.handle(message))["result"]
+            assert not result.get("isError") and "early" in result["content"][0]["text"]
+        finally:
+            await server.close()
+
+    run(scenario)
