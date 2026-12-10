@@ -504,6 +504,8 @@ addEventListener('pointermove', e => {
             sheet = ("Content-Type", "text/csv")
             saved = ("Content-Disposition", 'attachment; filename="report.csv"')
             return _response(200, b"name,count\napple,2\npear,3\n", [sheet, saved])
+        if path == "/denied-page":  # A refusal only this site shows, with status 200.
+            return _response(200, b"<html><body>Access denied for you</body></html>", [html])
         if path == "/busy":  # A script that never ends holds the page before it is done.
             page = b"""<!doctype html><html><head><title>Busy</title></head><body>
 <p id="before">Before the loop</p><script>while (true) {}</script></body></html>"""

@@ -5,7 +5,7 @@
 validates them itself, with clearer messages than a type checker gives.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, TypedDict
 
 from .retry import Retry
@@ -95,7 +95,7 @@ class SessionOptions(TypedDict, total=False):
     dev_cache: Any
     dev_cache_ttl: float
     max_bytes: int
-    detect_blocks: bool
+    detect_blocks: bool | Callable[[Any], Any]
     static_cache: Any
     dns: str | Sequence[str]
     humanize: bool

@@ -206,3 +206,52 @@ def test_picking_from_a_large_pool_does_not_walk_it_all():
     seen = [pool._pick() for _ in range(100)]
     assert len(set(seen)) == 100, "round robin"
     assert looked < 1000, f"{looked} proxies looked at for 100 picks"
+
+
+class _Anyone(dict):
+    """Every user name logs in with "pw": a gateway takes any session id."""
+
+    def get(self, user, default=None):
+        return "pw"
+
+
+def test_a_sticky_pool_replaces_identities_that_are_turned_away():
+    pool = ProxyPool.sticky("http://user-session-{id}:pw@gw.test:7777", 3)
+    first, second, third = (pool._pick() for _ in range(3))
+    assert len({first.username, second.username, third.username}) == 3
+    pool._report(first, False, status=403)
+    seen, gone = pool.retired_since(0)
+    assert gone == [first] and seen == 1 and len(pool) == 3
+    assert first not in [state.proxy for state in pool._states], "a new id took its place"
+    pool._report(second, True, status=200)
+    assert pool.retired_since(seen) == (1, [])
+    with pytest.raises(ValueError, match="needs \\{id\\}"):
+        ProxyPool.sticky("http://gw.test:7777", 2)
+
+
+def test_sessions_drop_the_cookies_of_replaced_identities():
+    async def scenario(origin):
+        proxy = await AuthProxy(_Anyone()).start()
+        try:
+            gateway = f"http://flagged{{id}}:pw@127.0.0.1:{proxy.port}"
+            pool = ProxyPool.sticky(gateway, 2)
+            judged = []
+
+            def turned_away(response):
+                judged.append(response.url)
+                return "own-rule" if "denied" in response.text else None
+
+            async with AsyncSession(proxy=pool, detect_blocks=turned_away) as session:
+                await session.get(origin.url("/headers"))
+                await session.get(origin.url("/headers"))
+                assert len(session._contexts) == 2
+                answer = await session.get(origin.url("/denied-page"))
+                assert answer.blocked == "own-rule" and judged
+                assert len(session._contexts) == 1, "the refused identity's context is gone"
+                assert pool.retired_since(0)[0] == 1
+            with pytest.raises(ValueError, match="detect_blocks"):
+                AsyncSession(detect_blocks="yes")
+        finally:
+            await proxy.close()
+
+    run(scenario)

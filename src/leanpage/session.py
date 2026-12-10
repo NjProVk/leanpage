@@ -16,6 +16,7 @@ session closes.
 
 import asyncio
 import contextlib
+import inspect
 import itertools
 import json as json_module
 import logging
@@ -493,7 +494,7 @@ class AsyncSession:
         dev_cache=None,
         dev_cache_ttl: float | None = None,
         max_bytes: int | None = None,
-        detect_blocks: bool = False,
+        detect_blocks=False,
         static_cache=None,
         dns=None,
         humanize: bool = False,
@@ -562,7 +563,12 @@ class AsyncSession:
         ):
             raise ValueError("max_bytes must be a whole number of bytes, 0 or more")
         self._max_bytes = max_bytes
-        self._detect_blocks = bool(detect_blocks)
+        if detect_blocks is not None and not isinstance(detect_blocks, bool):
+            if not callable(detect_blocks):
+                raise ValueError("detect_blocks takes True, False or a function of a response")
+        # True, or a function of a response that names a block (or returns None).
+        self._detect_blocks = detect_blocks if callable(detect_blocks) else bool(detect_blocks)
+        self._retired_seen = 0  # The last identity a sticky pool replaced that is dropped.
         if static_cache is True:
             static_cache = shared_cache()
         elif static_cache is False:
@@ -702,6 +708,17 @@ class AsyncSession:
                 if old != proxy and not self._busy[old]:
                     self._dispose(engine, cdp, self._contexts.pop(old))
             return context
+
+    def _forget_retired(self, engine: Engine) -> None:
+        """Drop the browser contexts, cookies with them, of identities a sticky pool has
+        replaced; one still at work goes when it is the oldest unused."""
+        if self._pool._template is None:
+            return
+        self._retired_seen, gone = self._pool.retired_since(self._retired_seen)
+        cdp = engine.cdp
+        for proxy in gone:
+            if proxy in self._contexts and not self._busy[proxy] and cdp is not None:
+                self._dispose(engine, cdp, self._contexts.pop(proxy))
 
     def _dispose(self, engine: Engine, cdp, context: str) -> None:
         self._seeded = {seeded for seeded in self._seeded if seeded[0] != context}
@@ -1026,6 +1043,12 @@ class AsyncSession:
                 response.blocked = detect(
                     response.status_code, response.headers, text, response.url
                 )
+                if response.blocked is None and callable(self._detect_blocks):
+                    found = self._detect_blocks(response)
+                    if inspect.isawaitable(found):
+                        found = await found
+                    if found:
+                        response.blocked = found if isinstance(found, str) else "custom"
             self._count(proxy, response)
             if proxy and self._pool:
                 accepted = response.status_code not in _REFUSED and not response.blocked
@@ -1038,6 +1061,7 @@ class AsyncSession:
                     site=host,
                     blocked=response.blocked,
                 )
+                self._forget_retired(engine)
             if response.mode in ("fast", "full"):
                 # The client hints this page asked Chrome for, for later mode="http" requests.
                 # Raw and status loads end before the page is in place: Chrome keeps none.

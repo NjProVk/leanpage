@@ -1,8 +1,10 @@
 """A list of proxies that takes care of itself: rotation, failure counting, time-outs."""
 
+import collections
 import itertools
 import random
 import re
+import secrets
 import threading
 import time
 import weakref
@@ -19,6 +21,7 @@ _SMOOTHING = 0.2
 # user:password@ inside an address, wherever an error message quotes one.
 _CREDENTIALS = re.compile(r"(?<=//)([^/\s:@]*):[^/\s@]*@")
 _LONGEST_ERROR = 300
+_RETIRED_KEPT = 1000  # Replaced identities remembered for sessions to catch up with.
 
 
 def _size(count: int) -> str:
@@ -181,10 +184,55 @@ class ProxyPool:
         self._cursor = 0
         self._lock = threading.Lock()
         self._clock = time.monotonic
+        # sticky(): the gateway address with {id}, and when an identity is replaced.
+        self._template: str | None = None
+        self._renew_on: frozenset = frozenset()
+        # Identities replaced so far, numbered, for sessions to drop what they kept of them.
+        self._retired: collections.deque = collections.deque(maxlen=_RETIRED_KEPT)
+        self._retirements = 0
         for proxy in proxies:
             self.add(proxy)
         with _live_lock:
             _live.add(self)
+
+    @classmethod
+    def sticky(
+        cls, template: str, size: int = 10, *, renew_on=(403, 429), **options
+    ) -> "ProxyPool":
+        """Identities from one rotating gateway, as residential and mobile providers sell
+        them: `{id}` in the address is a session id of the provider's, and each identity
+        gets its own, so its own exit address and, in a session, its own cookies:
+
+            pool = ProxyPool.sticky("http://user-session-{id}-country-de:pw@gw.example:7777", 50)
+
+        An identity a site answers with a status in `renew_on`, or with a page that
+        `detect_blocks` recognises, is replaced by a new one, a new address, and a session
+        forgets the cookies it had there. Other options as for ProxyPool."""
+        if "{id}" not in template:
+            raise ValueError("sticky() needs {id} in the address, where the session id goes")
+        if size < 1:
+            raise ValueError("size must be at least 1")
+        pool = cls((), **options)
+        pool._template = template
+        pool._renew_on = frozenset(renew_on)
+        for _ in range(size):
+            pool.add(pool._fresh())
+        return pool
+
+    def _fresh(self) -> str:
+        return self._template.replace("{id}", secrets.token_hex(5))
+
+    def _retire(self, state: _State) -> None:
+        """Give an identity of a sticky pool a new id; with the lock held."""
+        old = state.proxy
+        state.__init__(Proxy.lenient(self._fresh()))
+        self._retirements += 1
+        self._retired.append((self._retirements, old))
+
+    def retired_since(self, seen: int) -> tuple[int, list[Proxy]]:
+        """(the latest number, the identities replaced after number `seen`)."""
+        with self._lock:
+            return self._retirements, [proxy for number, proxy in self._retired if number > seen]
 
     @classmethod
     def from_file(cls, path: str | Path, **options) -> "ProxyPool":
@@ -350,6 +398,12 @@ class ProxyPool:
         blocked   what answered instead of `site` (see `leanpage.blocks`): the proxy rests
                   for that site only, longer each time, and stays in use for others
         """
+        if self._template is not None and (blocked or status in self._renew_on):
+            with self._lock:
+                state = next((state for state in self._states if state.proxy == proxy), None)
+                if state is not None:
+                    self._retire(state)  # Refused: a new identity takes its place.
+            return
         if blocked and site:
             with self._lock:
                 state = next((state for state in self._states if state.proxy == proxy), None)
