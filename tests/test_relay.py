@@ -78,11 +78,13 @@ def test_socks4_and_socks4a():
     async def scenario(origin):
         socks = await SocksProxy().start()
         try:
-            for scheme in ("socks4", "socks4a"):
+            # SOCKS4 carries an address, SOCKS4a the name; how many connections is Chromium's to decide.
+            for scheme, asked in (("socks4", "127.0.0.1"), ("socks4a", "localhost")):
+                socks.served.clear()
                 async with AsyncSession(proxy=socks.url(scheme)) as session:
                     answer = await session.get(origin.url("/headers", host="localhost"), mode="raw")
                 assert answer.status_code == 200
-            assert [host for _user, host, _port in socks.served] == ["127.0.0.1", "localhost"]
+                assert {host for _user, host, _port in socks.served} == {asked}
         finally:
             await socks.close()
 
