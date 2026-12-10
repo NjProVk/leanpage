@@ -230,11 +230,25 @@ A11Y = r"""
 
 _TEXT = r"""((needle, exact, every) => {
   const words = (s) => (s || '').replace(/\s+/g, ' ').trim();
-  const own = (e) => e.localName === 'input' && /^(button|submit|reset)$/i.test(e.type)
-    ? e.value : e.textContent;
+  const skipped = new Set(['script', 'style', 'noscript', 'template', 'head', 'title']);
+  // The text an element shows: textContent would also give the source of its scripts and
+  // styles, and <body> would then "hold" whatever a script says.
+  const known = new Map();
+  const own = (e) => {
+    if (e.localName === 'input' && /^(button|submit|reset)$/i.test(e.type)) return e.value;
+    if (known.has(e)) return known.get(e);
+    let text = '';
+    const walker = document.createTreeWalker(e, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => node.nodeType === 1 && skipped.has(node.localName)
+        ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+    });
+    for (let node = walker.nextNode(); node; node = walker.nextNode())
+      if (node.nodeType === 3) text += node.data;
+    known.set(e, text);
+    return text;
+  };
   const holds = (e) => (exact ? words(own(e)) : words(own(e)).toLowerCase()).includes(needle);
   const fits = (e) => exact ? words(own(e)) === needle : holds(e);
-  const skipped = new Set(['script', 'style', 'noscript', 'template', 'head', 'title']);
   const shown = (e) => {
     const r = e.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && getComputedStyle(e).visibility !== 'hidden';

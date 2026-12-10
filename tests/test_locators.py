@@ -155,7 +155,7 @@ def test_blocking_pages_have_outlines():
             with session.open(origin.url("/locators")) as page:
                 page.wait_for("text=Arrived later")  # Added 300 ms after the load.
                 lines = page.outline(limit=1).splitlines()
-                assert lines[0] == '@e1 link "Home"' and lines[-1].startswith("… 7 more")
+                assert lines[0] == '@e1 link "Home"' and lines[-1].startswith("… 8 more")
                 page.click("@e1")
 
 
@@ -168,5 +168,16 @@ def test_frames_are_found_by_any_selector():
                 await same.fill("#field", "found")
                 await same.click("text=Press")
                 assert await same.text("#said") == "inner:found"
+
+    run(scenario)
+
+
+def test_text_in_scripts_and_styles_is_not_page_text():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/locators")) as page:
+                # Only the page's <script> says this; <body> holds it in textContent alone.
+                assert await page.count("text=setTimeout") == 0
+                assert await page.count("text=Account") == 1
 
     run(scenario)
