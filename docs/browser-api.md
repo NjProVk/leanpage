@@ -193,7 +193,8 @@ browser.load_storage_state("state.json")
 ```
 
 The two transports keep separate cookies until you copy them. A state file contains session
-secrets; store it accordingly.
+secrets; store it accordingly. `load_storage_state` also takes a file a `Session(state=...)`
+wrote, and a Session loads the cookies of one saved here.
 
 ## Profile directory
 

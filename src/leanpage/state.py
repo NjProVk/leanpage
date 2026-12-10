@@ -72,6 +72,15 @@ def _validate_cookie(cookie) -> dict:
 
 
 def _validate_state(state) -> dict:
+    if isinstance(state, dict) and state.get("leanpage") == 1 and "version" not in state:
+        # A Session's state= file: its cookies, and no storage of origins.
+        cookies = state.get("cookies")
+        state = {
+            "version": 1,
+            "cookies": cookies if isinstance(cookies, list) else None,
+            "origins": [],
+            "omitted_partitioned_cookies": 0,
+        }
     if (
         not isinstance(state, dict)
         or type(state.get("version")) is not int

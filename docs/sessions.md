@@ -381,7 +381,9 @@ with Session(state="shop-login.json") as session:
 The file holds the session's cookies as JSON. It is read when the session starts and written
 when it closes, but only if the session loaded something, so an unused session never empties
 it. `session.save_state(path)` writes it at any moment. Keep the file private: it is as good as
-a password. Local storage is not part of it.
+a password. Local storage is not part of it. A file the Browser API saved
+(`save_storage_state`) loads here too, its cookies, and `load_storage_state` takes this one,
+so a login moves between the two.
 
 ## Evidence of failures
 

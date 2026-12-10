@@ -235,3 +235,28 @@ def test_browser_api_chromium_stays_quiet():
         assert "--disable-component-extensions-with-background-pages" in args
 
     run(scenario)
+
+
+def test_a_login_moves_between_session_and_browser_state_files(tmp_path):
+    # One format each: a login kept by a Session could not be loaded by a Browser.
+    import json as json_module
+
+    session_file, browser_file = tmp_path / "session.json", tmp_path / "browser.json"
+
+    async def scenario(origin):
+        async with AsyncSession(state=session_file) as session:
+            await session.get(origin.url("/cookie"))
+        async with AsyncBrowser(temp_dir=TEMP) as browser:
+            async with await browser.new_page() as page:  # State goes into an open browser.
+                loaded = await browser.load_storage_state(session_file)
+                assert loaded["cookies"] == 1
+                await page.goto(origin.url("/headers"))
+                echo = await page.evaluate("JSON.parse(document.body.innerText)")
+                assert echo["headers"]["cookie"].startswith("sid=")
+                await browser.save_storage_state(browser_file)
+        assert json_module.loads(browser_file.read_text())["version"] == 1
+        async with AsyncSession(state=browser_file) as session:
+            echo = (await session.get(origin.url("/headers"))).json()
+            assert echo["headers"]["cookie"].startswith("sid=")
+
+    run(scenario)
