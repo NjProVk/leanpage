@@ -191,8 +191,10 @@ class ProcessTree:
             _wait(-group, patience)
             if sys.platform == "darwin":
                 # A killed helper of the group can still be running a moment, and write into
-                # the profile after it was removed: it is removed once none is left.
-                _gone(lambda: os.killpg(group, 0), patience * 2)
+                # the profile after it was removed: it is removed once none is left. One that
+                # was being forked as the group was killed can have missed the signal, so the
+                # group is killed again until it is empty.
+                _gone(lambda: os.killpg(group, signal.SIGKILL), patience * 2)
         with self._guard:
             job, self._job = self._job, None
         if job:
@@ -413,14 +415,18 @@ def _ended(pid: int) -> None:
 
 def kill_strays(profile: Path, adopted: list[int]) -> None:
     """End what a group kill missed (the detached crash handler) and collect what is ours."""
-    strays = [pid for pid, _ in _of_profile(profile)]
-    for pid in strays:
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGKILL)
-    if sys.platform == "darwin":
-        # On macOS the crash handler writes into the profile: gone before it is removed.
+    # On macOS the crash handler writes into the profile: gone before it is removed. It can
+    # start a second one to watch itself, perhaps just as it is killed: looked for again.
+    for _ in range(5 if sys.platform == "darwin" else 1):
+        strays = [pid for pid, _ in _of_profile(profile)]
+        if not strays:
+            break
         for pid in strays:
-            _gone(lambda pid=pid: _ended(pid), 2.0)
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+        if sys.platform == "darwin":
+            for pid in strays:
+                _gone(lambda pid=pid: _ended(pid), 2.0)
     for pid in adopted:
         # Still unreaped children, so the pid cannot have been reused by anything else.
         with contextlib.suppress(OSError):

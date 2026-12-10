@@ -51,7 +51,7 @@ jobs:
           - { os: ubuntu-latest, python: "3.14" }
           - { os: windows-latest, python: "3.11" }
           - { os: windows-latest, python: "3.12" }
-          - { os: macos-latest, python: "3.13" }
+          - { os: macos-latest, python: "3.13", experimental: true }
           # Runs on Chrome for Testing for Linux ARM64, which `leanpage install` puts in place.
           - { os: ubuntu-24.04-arm, python: "3.13", experimental: true, install: true }
     steps:

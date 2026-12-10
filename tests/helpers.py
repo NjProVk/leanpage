@@ -1,6 +1,7 @@
 """Shared test plumbing: a private temp dir, process inspection, loopback servers on threads."""
 
 import asyncio
+import contextlib
 import os
 import shutil
 import subprocess
@@ -38,7 +39,38 @@ def worker_threads() -> list[str]:
 def assert_idle() -> None:
     assert not engine_module._engines, "an engine outlived its sessions"
     assert not worker_threads(), "the background thread outlived its sessions"
-    assert not profiles(), f"profile directories were left behind: {profiles()}"
+    left = profiles()
+    if left:
+        report = "\n".join(_left_behind(profile) for profile in left)
+        for profile in left:  # One leak fails one test, not every test after it.
+            shutil.rmtree(profile, ignore_errors=True)
+        raise AssertionError(f"profile directories were left behind:\n{report}")
+
+
+def _left_behind(profile: Path) -> str:
+    """What a leftover profile holds and who still uses it, to tell what wrote it."""
+    now = time.time()
+    lines = [str(profile)]
+    try:
+        entries = sorted(profile.rglob("*"))[:40]
+    except OSError:
+        entries = []
+    for path in entries:
+        try:
+            age = f"written {now - path.stat().st_mtime:.2f}s ago"
+        except OSError:
+            age = "gone"
+        lines.append(f"  {path.relative_to(profile)}  {age}")
+    if sys.platform != "win32":
+        import psutil
+
+        for process in psutil.process_iter(["pid", "ppid", "cmdline"]):
+            command = " ".join(process.info["cmdline"] or ())
+            if str(profile) in command:
+                lines.append(f"  process {process.info['pid']} ({process.info['ppid']}): {command}")
+                with contextlib.suppress(psutil.Error):
+                    process.kill()
+    return "\n".join(lines)
 
 
 def _stat(entry: Path) -> list[str] | None:
