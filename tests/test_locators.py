@@ -125,6 +125,7 @@ def test_an_outline_lists_what_can_be_used_with_refs_that_act():
                     is False
                 )
 
+                await page.wait_for("text=Arrived later")  # Added 300 ms after the load.
                 short = await page.outline(limit=2)
                 assert short.splitlines()[-1].startswith("… 7 more")
                 await page.goto(origin.url("/locators"))
@@ -152,6 +153,20 @@ def test_blocking_pages_have_outlines():
     with Served() as origin:
         with Session() as session:
             with session.open(origin.url("/locators")) as page:
+                page.wait_for("text=Arrived later")  # Added 300 ms after the load.
                 lines = page.outline(limit=1).splitlines()
                 assert lines[0] == '@e1 link "Home"' and lines[-1].startswith("… 7 more")
                 page.click("@e1")
+
+
+def test_frames_are_found_by_any_selector():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/form")) as page:
+                same = await page.frame("xpath=//iframe[@name='same']")
+                assert same.name == "same"
+                await same.fill("#field", "found")
+                await same.click("text=Press")
+                assert await same.text("#said") == "inner:found"
+
+    run(scenario)

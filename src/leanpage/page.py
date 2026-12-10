@@ -21,6 +21,7 @@ from .emulation import apply_identity
 from .errors import BrowserClosedError, LeanpageError, NavigationError, ProtocolError
 from .fingerprint import Fingerprint
 from .human import InputState, glide, jump
+from .locators import query
 from .proxy import Proxy
 from .turnstile import ChallengeStatus, Turnstile
 from .waits import SETTLED, Navigation, NetworkIdle
@@ -861,7 +862,7 @@ async def _frame_by_selector(page, scope, selector: str) -> AsyncFrame | None:
     """The frame shown by the element `selector` in `scope`, once it has one."""
     group = f"leanpage-frame-{id(scope)}"
     try:
-        element = await scope._object(f"document.querySelector({json.dumps(selector)})", group)
+        element = await scope._object(query(selector), group)  # CSS, text=, role=, xpath=
         if element is None:
             return None
         node = (await scope._send("DOM.describeNode", {"objectId": element}))["node"]
