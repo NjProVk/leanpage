@@ -149,3 +149,57 @@ def test_blocking_site_urls():
         with Session() as session:
             found = session.site_urls(origin.url("/site/"), links=False)
     assert len(found) == 6
+
+
+def test_registrable_domains_and_dropped_parameters():
+    from leanpage.crawl import _domain, dropper, normal
+
+    assert _domain("news.bbc.co.uk") == "bbc.co.uk"
+    assert _domain("www.gov.uk") == "www.gov.uk", "gov.uk is a suffix, as co.uk is"
+    assert _domain("tax.service.gov.uk") == "service.gov.uk"
+    assert _domain("me.github.io") != _domain("you.github.io"), "a site per name there"
+    assert _domain("127.0.0.1") == "127.0.0.1"
+    assert normal("https://a.test/p?id=1&utm_source=x&gclid=2", dropper(True)) == (
+        "https://a.test/p?id=1"
+    )
+    assert normal("https://a.test/p?id=1&b=%20", dropper("*")) == "https://a.test/p"
+
+
+def test_a_crawl_follows_chosen_links_with_options_per_address():
+    async def scenario(origin):
+        chosen = await crawled(origin, follow='a[href^="/site/a"]')
+        assert sorted(paths(chosen)) == ["/site/", "/site/a", "/site/a/deep"]
+        ruled = await crawled(origin, rules={"*/site/a": {"mode": "status"}})
+        modes = {path: response.mode for path, (_, response) in zip(paths(ruled), ruled)}
+        assert modes["/site/a"] == "status" and modes["/site/b"] == "raw"
+        assert "/site/a/deep" not in modes, "a status read has no links to follow"
+        tidy = await crawled(origin, sitemaps=True, max_depth=0, ignore_params=["x"])
+        assert "/site/orphan?y=2" in paths(tidy)
+        filed = await crawled(origin, sitemaps=True, max_depth=0, files=["pdf"])
+        assert "/site/report.pdf" in paths(filed)
+        with pytest.raises(ValueError, match="simple selectors"):
+            await crawled(origin, follow="a > b")
+        with pytest.raises(TypeError, match="Unknown request option"):
+            await crawled(origin, rules={"*": {"colour": "red"}})
+
+    run(scenario)
+
+
+def test_sitemaps_since_a_date():
+    import datetime
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            recent = await session.site_urls(origin.url("/site/"), since="2026-06-01")
+            assert "/site/" not in ["/" + url.split("/", 3)[3] for url in recent]
+            assert "/site/b" in ["/" + url.split("/", 3)[3] for url in recent], "no lastmod: kept"
+            older = await session.site_urls(origin.url("/site/"), since=datetime.date(2025, 1, 1))
+            assert origin.url("/site/") in older
+            with pytest.raises(ValueError, match="since takes"):
+                await session.site_urls(origin.url("/site/"), since="last week")
+            many = await session.map(
+                [origin.url("/site/a"), (origin.url("/site/b"), {"mode": "status"})], mode="raw"
+            )
+            assert [response.mode for response in many] == ["raw", "status"]
+
+    run(scenario)

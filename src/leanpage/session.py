@@ -1208,8 +1208,9 @@ class AsyncSession:
         `urls` can be any iterable, also a generator: addresses are taken as workers free
         up, so a long list costs no memory up front. A failed load yields its exception
         instead of a response; with `return_exceptions=False` it is raised and the rest is
-        cancelled. Request options apply to every load. `concurrency` defaults to the
-        browser's `max_pages`; more only queues.
+        cancelled. Request options apply to every load; an item `(url, {options})` adds
+        options of its own, such as a POST body or an extract spec. `concurrency` defaults
+        to the browser's `max_pages`; more only queues.
         """
         async for _index, url, outcome in self._many(
             urls, concurrency, method, return_exceptions, options
@@ -1229,6 +1230,11 @@ class AsyncSession:
         concurrency: int | None = None,
         sitemaps: bool = False,
         checkpoint=None,
+        follow=None,
+        rules=None,
+        ignore_params=None,
+        since=None,
+        files=False,
         **options: "Unpack[RequestOptions]",
     ):
         """Follow a site's links from `start`; yield `(url, response)` as pages finish.
@@ -1255,6 +1261,16 @@ class AsyncSession:
         sitemaps     True: also start from every page the site's sitemaps list
         checkpoint   a file that keeps the queue: a crawl that was stopped goes on from
                      where it stopped when it is started again with the same file
+        follow       links only from inside these elements: simple selectors such as
+                     ".pagination a, .product-list a" (tag, .class, #id, [attr], nested)
+        rules        request options per address: {"*/product/*": {"extract": spec},
+                     "*/category/*": {"mode": "http"}}; the first pattern that matches wins
+        ignore_params  query parameters that do not make another page: True for the
+                     tracking ones (utm_*, gclid, fbclid, ...), or patterns ("sessionid",
+                     "*" for all); they are left out of the addresses loaded
+        since        with sitemaps=True: only the sitemap pages changed since then (a
+                     datetime, a date or "2026-12-01"), by their <lastmod>
+        files        True, or extensions such as ["pdf"]: follow links to those files too
         """
         from .crawl import crawl
 
@@ -1270,6 +1286,11 @@ class AsyncSession:
             concurrency=concurrency,
             sitemaps=sitemaps,
             checkpoint=checkpoint,
+            follow=follow,
+            rules=rules,
+            ignore_params=ignore_params,
+            since=since,
+            files=files,
             options=options,
         ):
             yield item
@@ -1284,17 +1305,19 @@ class AsyncSession:
         deny=None,
         links: bool = True,
         timeout: float | None = None,
+        since=None,
     ) -> list[str]:
         """A site's addresses without rendering anything: those its sitemaps list (found
         through robots.txt or at /sitemap.xml; indexes and gzip files included), then the
         start page and its links that the sitemaps lack (`links=False`: not those). Within
-        `scope`, `allow` and `deny`, as for `crawl()`; at most `limit` (None: all)."""
+        `scope`, `allow` and `deny`, as for `crawl()`; at most `limit` (None: all). `since`
+        (a datetime, a date or "2026-12-01") keeps only the sitemap pages changed since."""
         from .sitemaps import site_urls
 
         options = {} if timeout is None else {"timeout": timeout}
         return await site_urls(
             self, start, limit=limit, scope=scope, allow=allow, deny=deny, links=links,
-            options=options,
+            options=options, since=since,
         )  # fmt: skip
 
     async def map(
@@ -1327,8 +1350,12 @@ class AsyncSession:
         async def worker() -> None:
             # One shared iterator: each worker takes the next address when it is free.
             for index, url in source:
+                own = options
+                if isinstance(url, tuple):  # (url, {options}): options of this one's own.
+                    url, extra = url
+                    own = {**options, **extra}
                 try:
-                    outcome = await self.request(method, url, **options)
+                    outcome = await self.request(method, url, **own)
                 except Exception as exc:
                     outcome = exc
                 await done.put((index, url, outcome))
