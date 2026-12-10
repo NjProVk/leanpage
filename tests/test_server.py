@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -257,6 +258,52 @@ def test_fetch_answers_like_a_response():
             metrics = (await client.call("GET", "/metrics")).body.decode()
             assert 'leanpage_server_pages_total{outcome="timeout"} ' in metrics
             assert 'leanpage_server_requests_total{endpoint="fetch",code="504"}' in metrics
+
+    run(scenario)
+
+
+def test_fetch_and_batch_convert_pages_off_the_event_loop(monkeypatch):
+    threads = []
+    convert = server_module._converted
+
+    def spy(response, wanted):
+        threads.append(threading.current_thread())
+        return convert(response, wanted)
+
+    monkeypatch.setattr(server_module, "_converted", spy)
+
+    async def scenario(origin):
+        async with serving() as client:
+            asked = {"markdown": True, "links": True, "meta": True, "json_ld": True, "text": False}
+            answer = (await client.fetch(url=origin.url("/article"), **asked)).json()
+            assert answer["markdown"].startswith("# Pears & apples\n\nFruit is **good**")
+            assert origin.url("/shop?x=1") in answer["links"]
+            assert answer["meta"]["description"] == "Everything about fruit."
+            assert [item["@type"] for item in answer["json_ld"]] == ["Product", "BreadcrumbList"]
+            assert "text" not in answer
+            plain = (await client.fetch(url=origin.url("/article"))).json()
+            assert not {"markdown", "links", "meta", "json_ld"} & plain.keys(), "only when asked"
+            options = {"max_chars": 16, "main": False, "exclude": ["nav"]}
+            short = (await client.fetch(url=origin.url("/article"), markdown=options)).json()
+            assert short["markdown"] == "# Pears & apples"
+            found = await client.fetch(url=origin.url("/article"), markdown={"query": "price"})
+            assert "| Pear | 1.20 |" in found.json()["markdown"]
+
+            for wrong in ({"markdown": {"nope": 1}}, {"markdown": {"max_chars": 0}},
+                          {"markdown": {"include": ["a > b"]}}, {"markdown": "yes"},
+                          {"links": "yes"}):  # fmt: skip
+                refused = await client.fetch(url=origin.url("/article"), **wrong)
+                assert refused.status == 400, wrong
+            assert len(threads) == 3, "refused before anything was loaded"
+
+            _, lines = await client.batch(
+                urls=[origin.url("/article"), origin.url("/static-list")],
+                options={"markdown": True, "text": False},
+            )
+            assert all(line["markdown"].startswith("#") for line in lines), lines
+            bad, _ = await client.batch(urls=[origin.url("/")], options={"meta": 1})
+            assert bad.status == 400
+            assert threads and threading.main_thread() not in threads, "converted on the loop"
 
     run(scenario)
 

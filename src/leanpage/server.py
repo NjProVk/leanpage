@@ -190,6 +190,58 @@ def _answer(response, with_text: bool = True) -> dict:
     return answer
 
 
+_MARKDOWN_OPTIONS = ("main", "max_chars", "chunks", "query", "references", "include", "exclude")
+
+
+def _conversions(options: dict) -> dict:
+    """Take the fields that ask for the page converted (markdown, links, meta, json_ld) out
+    of `options`, checked: {field: its options}. Empty when none is asked for."""
+    wanted: dict = {}
+    asked = options.pop("markdown", False)
+    if isinstance(asked, dict):
+        unknown = asked.keys() - {*_MARKDOWN_OPTIONS, "pdf_pages", "pdf_bytes"}
+        if unknown:
+            raise _Refusal(
+                400,
+                f'Unknown "markdown" option(s): {", ".join(sorted(unknown))}; there are '
+                + ", ".join(_MARKDOWN_OPTIONS),
+            )
+        for name in ("pdf_pages", "pdf_bytes"):
+            value = asked.get(name, 1)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise _Refusal(400, f'"markdown": {name} must be a whole number, 1 or more')
+        from .extract import markdown
+
+        checked = {name: value for name, value in asked.items() if name in _MARKDOWN_OPTIONS}
+        try:  # On an empty page: the options are checked as a page would check them.
+            markdown("", "http://127.0.0.1/", **checked)
+        except (TypeError, ValueError) as error:
+            raise _Refusal(400, f'"markdown": {error}', kind=type(error).__name__) from None
+        wanted["markdown"] = asked
+    elif not isinstance(asked, bool):
+        raise _Refusal(400, '"markdown" must be true, false or an object of options')
+    elif asked:
+        wanted["markdown"] = {}
+    for name in ("links", "meta", "json_ld"):
+        if _flag(options.pop(name, False), name):
+            wanted[name] = True
+    return wanted
+
+
+def _converted(response, wanted: dict) -> dict:
+    """The fields `_conversions` asked for. Long for a big page: run it in a thread."""
+    found: dict = {}
+    if "markdown" in wanted:
+        found["markdown"] = response.markdown(**wanted["markdown"])
+    if "links" in wanted:
+        found["links"] = response.links()
+    if "meta" in wanted:
+        found["meta"] = response.meta
+    if "json_ld" in wanted:
+        found["json_ld"] = response.json_ld()
+    return found
+
+
 def _status_of(error: BaseException) -> int:
     if isinstance(error, RequestTimeout):
         return 504
@@ -738,9 +790,12 @@ class _Server:
         with_text = _flag(options.pop("text", True), "text")
         name = _name(options.pop("session", None))
         proxy = _proxy_field(options.pop("proxy", None))
+        wanted = _conversions(options)
         try:
             async with self._session(name, proxy) as session:
                 response = await session.request(method, url, **options)
+            # Markdown of a big page takes a while: in a thread, other tabs' traffic goes on.
+            extra = await asyncio.to_thread(_converted, response, wanted) if wanted else {}
         except _Refusal:
             raise
         except Exception as error:
@@ -748,7 +803,8 @@ class _Server:
             body = _dumps({"error": self._error(error, proxy)})
             return await _send(writer, request, _status_of(error), body, _JSON)
         server_counters.page("ok")
-        return await _send(writer, request, 200, _dumps(_answer(response, with_text)), _JSON)
+        answer = _answer(response, with_text) | extra
+        return await _send(writer, request, 200, _dumps(answer), _JSON)
 
     async def _batch(self, request: _Request, writer) -> int:
         fields = _object(request.body)
@@ -778,6 +834,7 @@ class _Server:
             raise _Refusal(400, f'"concurrency" must be a number from 1 to {MAX_CONCURRENCY}')
         method = _method(options.pop("method", "GET"))
         with_text = _flag(options.pop("text", True), "text")
+        wanted = _conversions(options)
         name = _name(fields.get("session"))
         proxy = _proxy_field(fields.get("proxy"))
         async with self._session(name, proxy) as session:
@@ -796,6 +853,7 @@ class _Server:
                 with_text=with_text,
                 concurrency=concurrency,
                 proxy=proxy,
+                wanted=wanted,
             )
             return 200
 
@@ -838,7 +896,18 @@ class _Server:
         return await _send(writer, request, status, _dumps(answer), _JSON)
 
     async def _stream(
-        self, request, writer, session, urls, options, *, method, with_text, concurrency, proxy
+        self,
+        request,
+        writer,
+        session,
+        urls,
+        options,
+        *,
+        method,
+        with_text,
+        concurrency,
+        proxy,
+        wanted,
     ) -> None:
         chunked = request.version == "HTTP/1.1"
         if not chunked:
@@ -857,12 +926,13 @@ class _Server:
             for index, url in todo:  # One shared iterator: each worker takes the next address.
                 try:
                     response = await session.request(method, url, **options)
+                    extra = await asyncio.to_thread(_converted, response, wanted) if wanted else {}
                 except Exception as error:
                     server_counters.page(_outcome_of(error))
                     line = {"index": index, "url": url, "error": self._error(error, proxy)}
                 else:
                     server_counters.page("ok")
-                    line = {"index": index, **_answer(response, with_text)}
+                    line = {"index": index, **_answer(response, with_text), **extra}
                 finished.put_nowait(line)
 
         workers = [asyncio.ensure_future(load()) for _ in range(min(len(urls), concurrency))]

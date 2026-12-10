@@ -5,10 +5,12 @@ import asyncio
 import json
 import os
 import platform
+import re
 import shutil
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from . import __version__
 from .install import missing_libraries, outdated
@@ -66,6 +68,9 @@ def _parser() -> argparse.ArgumentParser:
     get.add_argument("--capture", action="append", metavar="PATTERN",
                      help="print the page's own responses whose URL matches (* wildcards) as "
                           "JSON instead of the HTML; repeatable")  # fmt: skip
+    get.add_argument("--markdown", action="store_true",
+                     help="print the page's main content as Markdown instead of the HTML "
+                          "(a PDF: its text, with leanpage[pdf])")  # fmt: skip
 
     fetch = commands.add_parser("fetch", help="load many addresses, one JSON line per result")
     fetch.add_argument("source", help="a file with one address per line, or - for stdin")
@@ -279,6 +284,8 @@ def _get(args) -> int:
     elif args.selector:
         found = [node.text() for node in response.css(args.selector)]
         content = json.dumps(found, ensure_ascii=False, indent=2)
+    elif args.markdown:
+        content = response.markdown()
     else:
         content = response.text
     if args.output:
@@ -440,6 +447,44 @@ def _watch(args) -> int:
     return EXIT_BAD_ANSWER if counts["new"] or counts["changed"] else EXIT_OK
 
 
+_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(1, 10))}
+)
+_PAGE_SUFFIX = re.compile(r"\.(?:html?|php|aspx?|jsp)$", re.IGNORECASE)
+_UNSAFE_NAME = re.compile(r"[^\w.-]+")
+
+
+class _MarkdownFiles:
+    """A .md file per page in a folder, named after the page's address; no two pages get
+    the same name. With `keep`, files already there are not overwritten either."""
+
+    def __init__(self, folder: Path, start: str, keep: bool):
+        folder.mkdir(parents=True, exist_ok=True)
+        self.folder = folder
+        self.host = urlsplit(start).hostname
+        self.keep = keep
+        self.used: set[str] = set()  # In lower case: some file systems ignore case.
+
+    def path_for(self, url: str) -> Path:
+        parts = urlsplit(url)
+        path = _PAGE_SUFFIX.sub("", unquote(parts.path))
+        segments = [part for part in path.split("/") if part not in ("", ".", "..")]
+        stem = "_".join(segments) or "index"
+        if parts.query:
+            stem += "_" + unquote_plus(parts.query)
+        if parts.hostname and parts.hostname != self.host:
+            stem = f"{parts.hostname}_{stem}"
+        stem = _UNSAFE_NAME.sub("_", stem).strip("._-")[:100].rstrip("._-") or "index"
+        if stem.split(".", 1)[0].lower() in _RESERVED_NAMES:
+            stem += "_"  # Windows keeps these names for devices.
+        name, number = stem, 1
+        while name.lower() in self.used or (self.keep and (self.folder / f"{name}.md").exists()):
+            number += 1
+            name = f"{stem}-{number}"
+        self.used.add(name.lower())
+        return self.folder / f"{name}.md"
+
+
 def _write_lines(args, results, total: int | None) -> int:
     """Run `results(session, request options)` and write one JSON line per outcome."""
     from .proxypool import ProxyPool
@@ -468,19 +513,21 @@ def _write_lines(args, results, total: int | None) -> int:
     if args.extract:
         request["extract"] = _spec(args.extract)
     going_on = getattr(args, "checkpoint", None) is not None  # A crawl adds to its output.
-    out = (
-        args.output.open("a" if going_on else "w", encoding="utf-8") if args.output else sys.stdout
-    )
+    files = None  # crawl --markdown -o DIR: a Markdown file per page in DIR.
+    if args.markdown and args.output and getattr(args, "url", None):
+        files = _MarkdownFiles(args.output, args.url, keep=going_on)
+        out = sys.stdout
+    elif args.output:
+        out = args.output.open("a" if going_on else "w", encoding="utf-8")
+    else:
+        out = sys.stdout
     failed = done = 0
     try:
         with Session(**options) as session:
             for url, outcome in results(session, request):
                 done += 1
                 line: dict = {"url": url}
-                if isinstance(outcome, Exception):
-                    failed += 1
-                    line["error"] = {"type": type(outcome).__name__, "message": str(outcome)}
-                else:
+                if not isinstance(outcome, Exception):
                     line |= {
                         "status": outcome.status_code,
                         "final_url": outcome.url,
@@ -496,6 +543,21 @@ def _write_lines(args, results, total: int | None) -> int:
                         line["captured"] = outcome.captured
                     if args.text:
                         line["text"] = outcome.text
+                    if args.markdown:
+                        try:
+                            text = outcome.markdown()
+                        except Exception as error:  # A PDF without pypdfium2, a broken one.
+                            outcome = error
+                        else:
+                            if files is None:
+                                line["markdown"] = text
+                            else:
+                                path = files.path_for(url)
+                                path.write_text(text, encoding="utf-8")
+                                line["file"] = str(path)
+                if isinstance(outcome, Exception):
+                    failed += 1
+                    line["error"] = {"type": type(outcome).__name__, "message": str(outcome)}
                 out.write(json.dumps(line, ensure_ascii=False) + "\n")
                 out.flush()
                 if done % 25 == 0 or done == total:
@@ -799,7 +861,9 @@ def _install(args) -> int:
 
 def _many_options(command) -> None:
     """The options `fetch` and `crawl` share."""
-    command.add_argument("-o", "--output", type=Path, help="JSON Lines file (default: stdout)")
+    command.add_argument("-o", "--output", type=Path,
+                         help="JSON Lines file (default: stdout); for crawl --markdown, the "
+                              "folder of .md files")  # fmt: skip
     command.add_argument("-c", "--concurrency", type=int, default=None,
                          help="loads at the same time (default: the browser's max_pages)")  # fmt: skip
     command.add_argument("--mode", default="auto", choices=MODES,
@@ -818,6 +882,9 @@ def _many_options(command) -> None:
     command.add_argument("--capture", action="append", metavar="PATTERN",
                          help="add the page's own responses matching this to each line")  # fmt: skip
     command.add_argument("--text", action="store_true", help="add the page's HTML to each line")
+    command.add_argument("--markdown", action="store_true",
+                         help="add the page as Markdown to each line; crawl with -o DIR: a "
+                              ".md file per page in DIR")  # fmt: skip
     command.add_argument("--extract", metavar="SPEC",
                          help="an extraction spec, as JSON or a .json file: adds `data`")  # fmt: skip
 

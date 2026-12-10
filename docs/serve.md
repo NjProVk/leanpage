@@ -87,6 +87,8 @@ The body is a JSON object. `url` is required; everything else is optional.
 | `session` | A name. Calls with the same name share one session: its cookies, cache and proxy. See [Sessions](#sessions). |
 | `proxy` | A proxy, or a list of proxies, for a new session. Without it the server's `proxy` is used. |
 | `text` | `false` leaves the page out of the answer: no `text`, no `content_base64`. Default `true`. |
+| `markdown` | `true` adds `markdown`, the page's main content as Markdown. An object of options sets how: `main` (`true`, `false` or `"auto"`), `max_chars`, `chunks`, `query`, `references`, `include`, `exclude`, and for a PDF `pdf_pages` and `pdf_bytes`; see [parsing.md](parsing.md). A PDF gives its text in raw and http mode, with `leanpage[pdf]` on the server. |
+| `links`, `meta`, `json_ld` | `true` adds the page's links, its metadata and its JSON-LD, as `response.links()`, `response.meta` and `response.json_ld()` give them. |
 | any other | A request option, given to `AsyncSession.request` as it is: `headers`, `params`, `data`, `json`, `cookies`, `timeout`, `mode`, `wait_until`, `wait_for`, `evaluate`, `screenshot`, `pdf`, `viewport`, `block_resources`, `block_urls`, `fresh`, `allow_redirects`, `retry`, `verify`, `extract`, `capture`. See [sessions.md](sessions.md) and [capture.md](capture.md). An unknown option is an error, not ignored. |
 
 ```bash
@@ -146,9 +148,18 @@ The answer:
 | `text` | The page: in fast and full mode the document after its scripts ran; in raw mode the body as sent; in status mode empty. |
 | `content_base64` | Instead of `text`, in raw mode, when the body is not text (an image, a PDF). |
 | `screenshot`, `pdf` | Base64 PNG and PDF, when asked for. |
+| `markdown`, `links`, `meta`, `json_ld` | When asked for. |
 
 The HTTP status of the answer is 200 whenever the page answered, whatever its own status was:
 a 404 page is `{"status": 404, ...}` with HTTP 200.
+
+```bash
+curl -s 127.0.0.1:8000/fetch -d '{"url": "https://example.com/post", "text": false,
+  "markdown": {"max_chars": 8000, "main": "auto"}, "links": true, "meta": true}'
+```
+
+The page is converted in a thread of its own, so that a large page does not hold up the
+traffic of the other tabs. A wrong option is answered with 400 before the page is loaded.
 
 ### POST /batch
 
@@ -164,7 +175,7 @@ a 404 page is `{"status": 404, ...}` with HTTP 200.
 | Field | Meaning |
 | --- | --- |
 | `urls` | The addresses to load. |
-| `options` | Request options for every address, as for `/fetch`, including `method` and `text`. |
+| `options` | Request options for every address, as for `/fetch`, including `method`, `text`, `markdown`, `links`, `meta` and `json_ld`. |
 | `concurrency` | Pages loading at once for this batch, 1 to 64. Default 8. `max_pages` still bounds the whole process. |
 | `session`, `proxy` | As for `/fetch`. Without `session` the batch gets one new session of its own, closed at the end. |
 
