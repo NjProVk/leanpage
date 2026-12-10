@@ -31,8 +31,8 @@ class RequestOptions(TypedDict, total=False):
     evaluate: str
     extract: Mapping[str, Any] | type  # A spec, or a pydantic model with selector() fields.
     capture: str | Sequence[str]
-    screenshot: bool | Literal["viewport", "full"]
-    pdf: bool
+    screenshot: bool | str | Mapping[str, Any]
+    pdf: bool | Mapping[str, Any]
     viewport: tuple[int, int]
     verify: bool
     block_resources: Sequence[Resource]

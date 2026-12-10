@@ -51,6 +51,8 @@ from .keep import DevCache, keep_evidence, load_state, save_state
 from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone, geolocation_of
 from .persona import Persona, geo_services, zone_from
 from .persona import apply as apply_persona
+from .picture import pdf as pdf_params
+from .picture import shot
 from .proxy import Proxy
 from .proxypool import ProxyPool
 from .relay import Relay, Resolver
@@ -717,8 +719,8 @@ class AsyncSession:
         fetch_from = options.pop("fetch_from", None)
         if extract is not None:
             compile_spec(extract)  # A wrong spec fails here, before anything is sent.
-        screenshot = options.pop("screenshot", False)
-        pdf = bool(options.pop("pdf", False))
+        screenshot = shot(options.pop("screenshot", False))
+        pdf = pdf_params(options.pop("pdf", False))
         humanize = options.pop("humanize", None)
         shadow_dom = options.pop("shadow_dom", None)
         scroll = options.pop("scroll", None)
@@ -736,14 +738,6 @@ class AsyncSession:
         url = self._address(url)
         if params:
             url += ("&" if "?" in url else "?") + urlencode(params, doseq=True)
-        if screenshot in (True, "viewport"):
-            screenshot = "viewport"
-        elif screenshot == "full":
-            pass
-        elif not screenshot:
-            screenshot = None
-        else:
-            raise ValueError('screenshot must be True, "viewport" or "full"')
         if mode in EARLY or mode == "http":
             asked = {
                 "wait_for": wait_for,

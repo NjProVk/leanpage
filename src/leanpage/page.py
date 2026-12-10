@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import contextlib
 import fnmatch
 import inspect
@@ -14,7 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import compat
-from .actions import Actions, raise_for, value_of
+from .actions import Actions, _script, raise_for, value_of
 from .cdp import CDP
 from .document import Document
 from .emulation import apply_identity
@@ -33,6 +32,8 @@ from .network import (
     url_matcher,
     vanished,
 )
+from .picture import BOX, capture, print_pdf, shot
+from .picture import pdf as pdf_params
 from .proxy import Proxy
 from .turnstile import ChallengeStatus, Turnstile
 from .waits import SETTLED, Navigation, NetworkIdle
@@ -692,20 +693,39 @@ class AsyncPage(Actions):
         await self._cdp.send("Page.enable", None, session)
         return session
 
-    async def screenshot(self, path: str | Path | None = None, *, full_page=False) -> bytes:
-        params: dict = {"format": "png", "captureBeyondViewport": full_page}
-        if full_page:
-            metrics = await self.send("Page.getLayoutMetrics")
-            size = metrics["cssContentSize"]
-            params["clip"] = {
-                "x": 0,
-                "y": 0,
-                "width": size["width"],
-                "height": size["height"],
-                "scale": 1,
-            }
-        result = await self.send("Page.captureScreenshot", params)
-        data = base64.b64decode(result["data"])
+    async def _sent(self, method: str, params: dict | None, timeout: float) -> dict:
+        return await self.send(method, params, timeout=timeout)
+
+    async def _box(self, selector: str):
+        """Where the element `selector` finds is on the page; None when there is none."""
+        return await self._js(
+            _script(f"{BOX}(document.querySelector(SELECTOR))", SELECTOR=selector)
+        )
+
+    async def screenshot(
+        self,
+        path: str | Path | None = None,
+        *,
+        full_page=False,
+        selector: str | None = None,
+        format: str = "png",
+        quality: int | None = None,
+        scale: float | None = None,
+    ) -> bytes:
+        """A picture of the visible part, the whole page (`full_page`) or one element
+        (`selector`), as PNG, JPEG or WebP (`format`, with `quality` 0 to 100), at `scale`
+        device pixels per CSS pixel. Written to `path` too when it is given."""
+        area = selector or ("full" if full_page else "viewport")
+        options = shot({"area": area, "format": format, "quality": quality, "scale": scale})
+        data = await capture(self._sent, options, self._box if selector else None)
+        if path is not None:
+            await asyncio.to_thread(Path(path).write_bytes, data)
+        return data
+
+    async def pdf(self, path: str | Path | None = None, **options) -> bytes:
+        """The page printed as PDF: format ("A4", "Letter"), landscape, margin, scale,
+        background, pages, header and footer; see docs/capture.md. Headless Chrome only."""
+        data = await print_pdf(self._sent, pdf_params(options or True))
         if path is not None:
             await asyncio.to_thread(Path(path).write_bytes, data)
         return data

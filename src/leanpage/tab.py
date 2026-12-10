@@ -26,6 +26,7 @@ from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone
 from .network import HarRecorder, vanished
 from .persona import Persona
 from .persona import apply as apply_persona
+from .picture import capture, print_pdf
 from .proxy import Proxy
 from .staticcache import KINDS as CACHED
 from .staticcache import LARGEST_KEPT, keepable
@@ -225,8 +226,8 @@ class Plan:
     block_urls: tuple[str, ...]
     viewport: tuple[int, int] | None
     evaluate: str | None
-    screenshot: str | None  # "viewport" or "full"
-    pdf: bool
+    screenshot: dict | None  # What picture.shot makes of the option.
+    pdf: dict | None  # Page.printToPDF's parameters.
     # What `screen.width`/`height` report. Headless says 800x600, smaller than the window,
     # and only newer Chromium versions take `--screen-info`; this works on all of them.
     screen: tuple[int, int] = SCREEN
@@ -1094,26 +1095,15 @@ class Tab:
                 await asyncio.sleep(0.1)  # Mid-navigation; the next document is a moment away.
         raise NavigationError("The page was replaced while its content was being read")
 
+    async def _sent(self, method: str, params: dict | None, timeout: float) -> dict:
+        return await self._send(method, params, timeout=timeout)
+
     async def screenshot(self) -> bytes:
-        params: dict = {"format": "png"}
-        if self.plan.screenshot == "full":
-            size = (await self._send("Page.getLayoutMetrics", timeout=15))["cssContentSize"]
-            params["captureBeyondViewport"] = True
-            params["clip"] = {
-                "x": 0,
-                "y": 0,
-                "width": size["width"],
-                "height": size["height"],
-                "scale": 1,
-            }
-        reply = await self._send("Page.captureScreenshot", params, timeout=60)
-        return base64.b64decode(reply["data"])
+        """The screenshot the plan asks for; the visible part as PNG when it asks none."""
+        return await capture(self._sent, self.plan.screenshot if self.plan else None)
 
     async def pdf(self) -> bytes:
-        reply = await self._send(
-            "Page.printToPDF", {"printBackground": True, "preferCSSPageSize": True}, timeout=60
-        )
-        return base64.b64decode(reply["data"])
+        return await print_pdf(self._sent, self.plan.pdf)
 
     async def empty(self) -> None:
         """Drop the page it holds: its memory, timers and connections. Then it can wait."""

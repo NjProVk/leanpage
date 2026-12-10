@@ -270,6 +270,9 @@ class Page(_Blocking):
     def screenshot(self, path=None, **kwargs):
         return self._run(self._page.screenshot(path, **kwargs))
 
+    def pdf(self, path=None, **kwargs):
+        return self._run(self._page.pdf(path, **kwargs))
+
     def snapshot(self):
         return self._run(self._page.snapshot())
 
