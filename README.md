@@ -1,6 +1,4 @@
-# leanpage
-
-<img src="https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/assets/logo.png" alt="leanpage" width="96" height="96" align="right">
+<p align="center"><a href="https://njprovk.github.io/leanpage/"><img src="https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/assets/banner.png" alt="leanpage: a real Chrome, as simple as an HTTP client" width="100%"></a></p>
 
 [![Documentation](https://img.shields.io/badge/docs-njprovk.github.io%2Fleanpage-blue)](https://njprovk.github.io/leanpage/)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue)](https://pypi.org/project/leanpage/)
