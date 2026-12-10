@@ -555,13 +555,13 @@ How it is measured and what each row does:
 | A request is cancelled or times out | its tab is closed | n/a |
 | Sessions never closed, interpreter exits | stopped at exit | removed at exit |
 | Sessions never closed, their event loop ended | stopped by the next request | removed then |
-| Python is killed on Linux (`SIGKILL`, `SIGTERM`, OOM killer) | stopped by the watchdog | removed by the watchdog |
+| Python is killed on Linux or macOS (`SIGKILL`, `SIGTERM`, OOM killer) | stopped by the watchdog | removed by the watchdog |
 | Python is killed on Windows | stopped by the OS (job object) | removed by a later start |
 | Chrome itself is killed | replaced on the next request | removed |
 
 Every row is covered by a test, most of them in
 [tests/test_cleanup.py](https://github.com/NjProVk/leanpage/blob/main/tests/test_cleanup.py), and the suite passes on
-Windows and Linux, on Python 3.10 to 3.14. When Python runs as PID 1, as in a container
+Linux, Windows and macOS, on Python 3.10 to 3.14. When Python runs as PID 1, as in a container
 without an init process, leanpage also reaps the orphaned processes it inherits. How it all
 works: [docs/cleanup.md](https://njprovk.github.io/leanpage/cleanup/).
 
@@ -667,9 +667,8 @@ Session(dev_cache=".leanpage-cache")    # each page asked for once while you wri
   read raw when it should have been rendered. Ask for `mode="fast"` there.
 - The HTTP API speaks plain HTTP: put a reverse proxy with TLS in front when it leaves the
   machine.
-- macOS is not supported yet: the test suite runs there on CI and does not pass (leftover
-  processes and profiles, Cmd instead of Ctrl shortcuts). Linux ARM64 works; there
-  `leanpage install` takes Chrome for Testing 153 or newer, which has no WebGL.
+- On Linux ARM64 `leanpage install` takes Chrome for Testing 153 or newer, which has no
+  WebGL.
 - For an API that needs no browser, `mode="http"` answers at HTTP-client speed as the
   session's identity. Nothing on the page runs then, and HTTP/3 is not used; the details are
   in [docs/http-mode.md](https://njprovk.github.io/leanpage/http-mode/#limits).

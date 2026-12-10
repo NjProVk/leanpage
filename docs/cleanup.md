@@ -12,11 +12,12 @@ judge it rather than trust it.
 | A request is cancelled or times out | its tab is closed | n/a |
 | Sessions never closed, interpreter exits | stopped at exit | removed at exit |
 | Sessions never closed, their event loop ended | stopped by the next request | removed then |
-| Python is killed on Linux (`SIGKILL`, `SIGTERM`, OOM killer) | stopped by the watchdog | removed by the watchdog |
+| Python is killed on Linux or macOS (`SIGKILL`, `SIGTERM`, OOM killer) | stopped by the watchdog | removed by the watchdog |
 | Python is killed on Windows | stopped by the OS | removed by a later start |
 | Chromium itself is killed | replaced on the next request | removed |
 
 In the tests, a killed Python on Linux was cleaned up within a tenth of a second.
+The same tests run on Linux, Windows and macOS.
 
 ## The pieces
 
@@ -46,11 +47,14 @@ There are never more tabs than `max_pages`, waiting ones included.
 
 ### The process tree
 
-Chromium is started in a process group of its own on Linux and in a job object on Windows.
+Chromium is started in a process group of its own on Linux and macOS and in a job object on
+Windows.
 Stopping it kills that whole group or job, then waits for it, so nothing stays defunct.
 
 Chromium's crash handler deliberately leaves the process group. leanpage finds it by the
-profile path on its command line and stops it explicitly.
+profile path on its command line and stops it explicitly. On macOS it would otherwise outlive
+the browser and write into the profile again, so the profile is removed only once every
+process of the browser has ended.
 
 ### Sessions that were never closed
 
@@ -61,7 +65,7 @@ profile path on its command line and stops it explicitly.
 Closing sessions is still the right thing to do: it is what releases the browser's memory at a
 time of your choosing.
 
-### A killed Python: the watchdog (Linux)
+### A killed Python: the watchdog (Linux, macOS)
 
 Python cannot run cleanup code after `SIGKILL`, after the OOM killer, or after a `SIGTERM`
 it does not handle. One notification still arrives: the kernel closes the dead process's pipes.
@@ -73,13 +77,15 @@ shutdown, the watchdog:
 1. reads the Chromium pid it was given and checks that this pid still has the profile path
    on its command line, so a recycled pid is never touched,
 2. kills Chromium's process group,
-3. removes the profile directory.
+3. kills the crash handler, found by the profile path on its command line,
+4. removes the profile directory.
 
 It ignores `SIGTERM`, `SIGHUP` and `SIGINT`, so that it outlives a `systemctl stop` or a closed
 terminal long enough to do its job, and then exits.
 
-Limits: the watchdog needs `sh` and `/proc`. A process that inherited Python's file descriptors
-through a bare `os.fork()` keeps the pipe open and delays the watchdog until it exits too.
+Limits: the watchdog needs `sh`, and `/proc` or `ps` to read a command line. A process that
+inherited Python's file descriptors through a bare `os.fork()` keeps the pipe open and delays
+the watchdog until it exits too.
 
 ### A killed Python everywhere: the sweep
 
@@ -87,8 +93,8 @@ Each profile holds a lock file that its owner keeps locked for its whole life. T
 system releases the lock when the owner dies, however it dies.
 
 Every Chromium start looks at the temporary directory. A `leanpage-*` directory with a marker
-and a lock nobody holds belongs to a dead process. On Linux a Chromium still running from it
-is killed, after the same pid check as above; then the directory is removed.
+and a lock nobody holds belongs to a dead process. On Linux and macOS a Chromium still running
+from it is killed, after the same pid check as above; then the directory is removed.
 
 This is what removes the profile on Windows, and anywhere the watchdog could not run. To be
 safe against a process that is just starting, profiles younger than 30 seconds are left for
@@ -110,8 +116,6 @@ not steal the exit status of processes your own code started.
 
 ## What is not guaranteed
 
-- **macOS**: untested. There is no watchdog there: after Python is killed, Chromium keeps
-  running until it is stopped, and only its profile directory is removed by the next start.
 - **Windows after a kill**: processes are stopped at once, the profile directory waits for a
   later start in the same `temp_dir`.
 - **Power loss**: nothing runs. The next start sweeps.

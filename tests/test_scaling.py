@@ -299,8 +299,8 @@ def test_several_browsers_are_cleaned_up_at_exit():
 
 @pytest.mark.child
 @pytest.mark.skipif(
-    not sys.platform.startswith("linux"),
-    reason="the watchdog is Linux's; a job object ends the tree on Windows (test_cleanup)",
+    sys.platform == "win32",
+    reason="a job object ends the tree on Windows (test_cleanup)",
 )
 def test_several_browsers_of_a_killed_process_are_cleaned_up():
     with Served() as origin:

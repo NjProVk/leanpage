@@ -4,6 +4,7 @@
 
 ### Added
 
+- macOS is supported: the whole test suite passes there and runs on every push.
 - `consent="reject"`: Google and YouTube are told "Reject all" before they ask, so their
   consent page, which addresses in the EU, the UK and Switzerland get instead of the
   results, never comes.
