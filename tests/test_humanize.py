@@ -5,6 +5,7 @@ import json
 import random
 import re
 import statistics
+import time
 from itertools import pairwise
 
 import pytest
@@ -107,7 +108,7 @@ def test_a_busy_page_does_not_bunch_the_moves_up():
         times = []
 
         async def send(method, params):
-            times.append(asyncio.get_running_loop().time())
+            times.append(time.perf_counter())  # Exact on every platform, unlike loop.time().
             if len(times) == 3:
                 await asyncio.sleep(0.15)  # The page is busy for a moment.
 

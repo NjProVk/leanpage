@@ -363,7 +363,9 @@ the body as `json` (when it parses), `text`, or `base64` for binary data; `reque
 the page sent one. Only matching responses are held, each just long enough to read its body;
 nothing else is buffered. Bodies over 20 MB are skipped (`"skipped": true`). Wait for the data
 to arrive with `wait_for` or `wait_until="networkidle"`: in fast mode a page is read at
-`DOMContentLoaded`, before many of its requests have finished.
+`DOMContentLoaded`, before many of its requests have finished. `wait_for` answers the moment
+the element appears, so a call the page sends unawaited at that moment (tracking, say) is
+recorded only with `wait_until="networkidle"` as well.
 
 Once you know the address, ask it directly in raw mode, as the same identity, in a few
 milliseconds instead of rendering the page. `leanpage api URL` lists what a page fetches and

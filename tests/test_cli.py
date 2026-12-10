@@ -111,7 +111,7 @@ def test_exit_codes_tell_what_happened():
         assert "status 404" in missing.stdout, "the page is still printed"
 
         # Long enough for a fresh process to open its first tab, even on a slow CI machine.
-        partial = cli("get", origin.url("/never-loads"), "--mode", "full", "--timeout", "4")
+        partial = cli("get", origin.url("/never-loads"), "--mode", "full", "--timeout", "10")
         assert partial.returncode == 1 and "still loading" in partial.stderr
 
         silent = cli("get", origin.url("/hang"), "--timeout", "1")

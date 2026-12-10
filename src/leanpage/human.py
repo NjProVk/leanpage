@@ -19,6 +19,9 @@ NOTCH = 100  # Pixels one notch of the wheel scrolls: its deltaY in Chrome on Wi
 PRESSED = 0.5  # The pressure a mouse reports while a button is down; 0 when none is.
 BUTTONS = {"left": 1, "right": 2, "middle": 4}  # As in MouseEvent.buttons.
 _FRAME = 1 / 60  # Chrome hands mouse moves to a page once per frame.
+# No step is shorter: asyncio on Windows with Python 3.12 and older counts a timer that
+# is due within its clock's 15.6 ms as due now, and a shorter pause would be none.
+_SHORTEST = 0.016
 _WORD_ENDS = frozenset(" .,;:!?\n")
 
 
@@ -95,7 +98,7 @@ def _segment(start, end, width, rng, wait=0.0, bounds=None) -> list[tuple[int, i
         t = step / steps
         s = t * t * t * (10 - 15 * t + 6 * t * t)  # Minimum jerk: slow, quick, slow.
         u = 1 - s
-        pause += duration / steps * rng.uniform(0.8, 1.2)
+        pause += max(duration / steps * rng.uniform(0.8, 1.2), _SHORTEST)
         if step == steps:
             point = (round(x1), round(y1))
         else:

@@ -14,7 +14,11 @@ from leanpage.auto import needs_rendering, runs_scripts
 def test_capture_records_the_pages_own_api_calls():
     async def scenario(origin):
         async with AsyncSession() as session:
-            page = await session.get(origin.url("/spa"), wait_for=".item", capture="*/api/*")
+            # The tracking call goes out unawaited as the items appear: its answer is there
+            # once the network is quiet, not yet the moment .item is.
+            page = await session.get(
+                origin.url("/spa"), wait_for=".item", wait_until="networkidle", capture="*/api/*"
+            )
             only = await session.get(origin.url("/spa"), wait_for=".item", capture=["*/items*"])
             plain = await session.get(origin.url("/spa"), wait_for=".item")
         calls = {record["url"].rsplit("/", 1)[-1]: record for record in page.captured}
