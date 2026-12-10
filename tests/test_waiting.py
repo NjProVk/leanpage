@@ -89,3 +89,30 @@ def test_waiting_for_a_selector_watches_instead_of_asking_again(monkeypatch):
         assert len(asked) <= 4, f"{len(asked)} evaluations for two waits"
 
     run(scenario)
+
+
+def test_a_live_page_waits_for_an_element_by_watching(monkeypatch):
+    from leanpage.page import AsyncPage
+
+    asked = []
+    original = AsyncPage.send
+
+    async def send(self, method, params=None, **options):
+        if method == "Runtime.evaluate" and "#late" in (params or {}).get("expression", ""):
+            asked.append(method)
+        return await original(self, method, params, **options)
+
+    monkeypatch.setattr(AsyncPage, "send", send)
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/")) as page:
+                await page.goto(origin.url("/late"))
+                started = time.perf_counter()
+                await page.wait_for("#late", visible=True)
+                assert time.perf_counter() - started < 1.5
+                assert len(asked) <= 2, f"{len(asked)} evaluations for one wait"
+                with pytest.raises(Exception, match="SyntaxError|valid selector"):
+                    await page.wait_for("p[[", timeout=2)
+
+    run(scenario)

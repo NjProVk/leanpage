@@ -489,6 +489,8 @@ class AsyncBrowser:
                     if self._http:
                         await self._http.close()
                         self._http = None
+                    if self.resolver is not None:
+                        self.resolver.close()
 
     async def _close_engine(self):
         if self._pool:

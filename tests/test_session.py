@@ -263,3 +263,16 @@ def test_past_many_addresses_only_seen_ones_are_asked_fresh(monkeypatch):
             assert again["cache-control"] == "max-age=0"
 
     run(scenario)
+
+
+def test_a_page_stuck_in_a_script_is_still_read():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            started = time.perf_counter()
+            stuck = await session.get(origin.url("/busy"), timeout=3)
+            assert not stuck.complete and "Before the loop" in stuck.text
+            assert time.perf_counter() - started < 9, "reads did not wait behind the script"
+            again = await session.get(origin.url("/"))
+            assert again.ok, "the tab works after it"
+
+    run(scenario)

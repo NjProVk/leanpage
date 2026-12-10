@@ -14,11 +14,35 @@
 - HAR 1.2: `page.har_start(content=...)` and `page.har_save(path)` on live pages, and
   `get(url, har="page.har")` for one load.
 
+### Changed
+
+- A blocking page's route handler, `dialogs` and `file_filter` functions run on a thread of
+  their own and may use the page. A blocking call made on leanpage's own thread, from an
+  async page's callback, raises RuntimeError instead of waiting for itself forever.
+- `wait_for()`, and the clicks, typing and filling that wait through it, answer as soon as
+  the document changes, with one round trip a second instead of twenty.
+- Events of tabs nobody listens to are dropped before they are parsed: an open live page no
+  longer makes every other tab's network events cost a JSON parse.
+- mode="http" reads the browser's cookie jar again only after something changed it, not
+  for every request; DNS over HTTPS keeps its connections, and one lookup answers every
+  connection to a name opened at once; the relay checks a connection's owner off the event
+  loop; the static cache keeps files in the base64 Chromium sends.
+- `capture` and `wait_for_response` leave event streams and binary bodies of untold size
+  unread (`"skipped": true`), and a body that does not come is an `error` of its record.
+
 ### Fixed
 
 - With `humanize`, the first action on a page could put the mouse on its element without
   any travel: the mouse was placed in the window before every first action, a wheel turn
   needed or not. It is placed there only for a wheel turn now.
+- A live page's paused request whose answer failed, as one a navigation dropped while a
+  route handler ran, left an error that every later call raised and every later paused
+  request waited on. A dialog handler's error is now raised once.
+- A page stuck in a script that never ends is read after its timeout instead of making every
+  read wait 15 s or more and fail; a read that still takes too long is a `RequestTimeout`.
+- A browser pool closes the relay of a context it failed to make; mode="http" keeps a
+  bounded number of sites, client hints and preflights; a session forgets the sites given
+  its cookies with the context they were given in.
 
 ## 0.6.0
 

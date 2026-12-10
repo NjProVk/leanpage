@@ -131,6 +131,14 @@ class Origin:
                     await writer.drain()
                     await self._hang.wait()
                     return
+                if path == "/events":  # Server-sent events: a body that never ends.
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                        b"Cache-Control: no-cache\r\n\r\ndata: first\n\n"
+                    )
+                    await writer.drain()
+                    await self._hang.wait()
+                    return
                 if path.startswith("/delay/"):  # /delay/<milliseconds>/<what>: a slow resource.
                     _, _, wait, path = path.split("/", 3)
                     await asyncio.sleep(int(wait) / 1000)
@@ -478,6 +486,18 @@ addEventListener('pointermove', e => {
   onclick="said.textContent = 'inner:' + field.value">Press</button><div id="said"></div>
 <script>window.secret = 42;</script>
 <iframe id="leaf" src="/leaf" width="200" height="80"></iframe></body></html>"""
+            return _response(200, page, [html])
+        if path == "/busy":  # A script that never ends holds the page before it is done.
+            page = b"""<!doctype html><html><head><title>Busy</title></head><body>
+<p id="before">Before the loop</p><script>while (true) {}</script></body></html>"""
+            return _response(200, page, [html])
+        if path == "/live":  # Listens to a stream of events, and calls its API once.
+            page = b"""<!doctype html><html><head><title>Live</title></head><body><script>
+const events = new EventSource('/events');
+events.onmessage = () => { document.body.dataset.heard = 'yes'; };
+fetch('/api/meta', {method: 'POST', body: '{}'})
+  .then(() => { document.body.dataset.ready = 'yes'; });
+</script></body></html>"""
             return _response(200, page, [html])
         if path == "/spa":  # Its content comes from the site's own JSON API, fetched by a script.
             page = b"""<!doctype html><html><head><title>Shop app</title></head><body>

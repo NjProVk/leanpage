@@ -59,6 +59,7 @@ from .response import Response, decode
 from .retry import RateLimit, Retry, is_transient
 from .staticcache import StaticCache
 from .staticcache import shared as shared_cache
+from .syncpage import refuse_on_loop
 from .tab import _MATCHES, BLOCKABLE, EARLY, LIFECYCLE, SCREEN, Plan, Tab, fold
 
 if TYPE_CHECKING:
@@ -455,7 +456,8 @@ class AsyncSession:
         follow = _one_of("allow_redirects", allow_redirects, "follow_redirects", follow_redirects)
         self._follow = True if follow is None else bool(follow)
         self._cookie_pairs, self._cookie_records = _cookies(cookies)
-        self._seeded: set[tuple[str, str]] = set()  # (context, site) given the plain cookies.
+        # (context, site) given the plain cookies; dropped with the context.
+        self._seeded: set[tuple[str, str]] = set()
         # Cookies saved by `_snapshot` before the browser is restarted on purpose, per proxy;
         # the context made for that proxy in the new browser starts with them.
         self._carried: dict = {}
@@ -619,8 +621,9 @@ class AsyncSession:
                     self._dispose(engine, cdp, self._contexts.pop(old))
             return context
 
-    @staticmethod
-    def _dispose(engine: Engine, cdp, context: str) -> None:
+    def _dispose(self, engine: Engine, cdp, context: str) -> None:
+        self._seeded = {seeded for seeded in self._seeded if seeded[0] != context}
+        self._http.forget(context)
         engine.forget((context,))
         if engine.chromium is not None and engine.chromium.workers is not None:
             engine.chromium.workers.remove_context(context)
@@ -769,6 +772,8 @@ class AsyncSession:
             page_size = None  # Nothing is laid out, so there is nothing to size.
         if mode == "http" and har:
             raise ValueError('har records what a browser tab sends; mode="http" uses none')
+        if har is not None and not isinstance(har, (str, os.PathLike)):
+            raise ValueError("har is the path of the file to write")
         if mode == "http" and self._mobile:
             raise ValueError(
                 'mobile=True is for browser modes: mode="http" sends what desktop Chrome sends'
@@ -975,10 +980,13 @@ class AsyncSession:
         timings: dict = {"queued": clock() - mark}
         tab: Tab | None = None
         reusable = False
+        held = None  # The context whose cookies this tab may change.
         self._busy[proxy] += 1
         try:
             cdp = await engine.connect()
             context = await self._context(engine, cdp, proxy)
+            self._http.hold(context)
+            held = context
             cookies = self._cookies_for(plan, context)
             if cookies:
                 await cdp.send(
@@ -1047,25 +1055,38 @@ class AsyncSession:
                     final, status, headers, "", elapsed, complete, mode=plan.mode, reason=reason
                 )
             else:
-                result = await tab.evaluate() if plan.evaluate is not None else None
-                final, text = await tab.snapshot()
-                self._http.spoke(final, tab.protocol)  # For later mode="http" requests.
-                elapsed = time.perf_counter() - started
-                response = Response(
-                    final, status, headers, text, elapsed, complete, mode=plan.mode, reason=reason
-                )
-                response.result = result
-                if collected is not None:
-                    response.collected = collected
-                if plan.extract is not None:
-                    found = await tab.evaluate(compile_spec(plan.extract))
-                    response.data = typed(plan.extract, found)
-                if plan.capture:
-                    response.captured = await tab.captures_read()
-                if plan.screenshot:
-                    response.screenshot = await tab.screenshot()
-                if plan.pdf:
-                    response.pdf = await tab.pdf()
+                if not complete:
+                    await tab.unstick()  # A script that never ends would hold every read.
+                try:
+                    result = await tab.evaluate() if plan.evaluate is not None else None
+                    final, text = await tab.snapshot()
+                    self._http.spoke(final, tab.protocol)  # For later mode="http" requests.
+                    elapsed = time.perf_counter() - started
+                    response = Response(
+                        final,
+                        status,
+                        headers,
+                        text,
+                        elapsed,
+                        complete,
+                        mode=plan.mode,
+                        reason=reason,
+                    )
+                    response.result = result
+                    if collected is not None:
+                        response.collected = collected
+                    if plan.extract is not None:
+                        found = await tab.evaluate(compile_spec(plan.extract))
+                        response.data = typed(plan.extract, found)
+                    if plan.capture:
+                        response.captured = await tab.captures_read()
+                    if plan.screenshot:
+                        response.screenshot = await tab.screenshot()
+                    if plan.pdf:
+                        response.pdf = await tab.pdf()
+                except TimeoutError as error:  # Read waits of their own: as a timeout.
+                    message = f"{final} did not answer while being read"
+                    raise RequestTimeout(message) from error
             response.history = [
                 Response(address, code, said, "", 0.0, mode=plan.mode, body=b"", reason=phrase)
                 for address, code, phrase, said in tab.hops
@@ -1076,6 +1097,7 @@ class AsyncSession:
             if plan.mode in EARLY:  # Ended at the response, before Chrome counted it.
                 response.transferred = max(tab.transferred, _estimated(plan.mode, headers, tab))
             if tab.har is not None:
+                tab.har.answer(response.url, tab.status, tab.reason, tab.response_headers)
                 await tab.har.save(plan.har, title=response.title or "", url=response.url)
             if plan.method == "GET":
                 for address in (urldefrag(plan.url)[0], urldefrag(response.url)[0]):
@@ -1097,6 +1119,8 @@ class AsyncSession:
             raise
         finally:
             self._busy[proxy] -= 1
+            if held is not None:
+                self._http.release(held)
             if tab is None:
                 engine.slots.release()
             else:
@@ -1377,6 +1401,7 @@ class AsyncSession:
         cookies = self._cookies_for(plan, context)
         if cookies:
             await cdp.send("Storage.setCookies", {"cookies": cookies, "browserContextId": context})
+            self._http.forget(context)
         route = await self._curl_route(proxy)
         self._busy[proxy] += 1
         try:
@@ -1446,6 +1471,7 @@ class AsyncSession:
         await engine.take_slot((id(self), proxy))
         self._busy[proxy] += 1
         released = False
+        held: list[str] = []  # The context whose cookies the page may change.
 
         def release(page=None) -> None:
             nonlocal released
@@ -1453,12 +1479,16 @@ class AsyncSession:
                 released = True
                 self._pages.discard(page)
                 self._busy[proxy] -= 1
+                for context in held:
+                    self._http.release(context)
                 engine.slots.release()
 
         page = None
         try:
             cdp = await engine.connect()
             context = await self._context(engine, cdp, proxy)
+            self._http.hold(context)
+            held.append(context)
             identity = await engine.identity()
             if engine.tabs >= engine.options.max_pages:
                 engine._evict()  # A parked tab makes room, as for a request.
@@ -1667,6 +1697,8 @@ class AsyncSession:
         for tab in tuple(self._tabs):
             tab.abort(BrowserClosedError("Session was closed during the request"))
         await self._http.close()
+        if self._resolver is not None:
+            self._resolver.close()
         await asyncio.gather(*(page.close() for page in tuple(self._pages)), return_exceptions=True)
         if self._state is not None and self._contexts:
             try:
@@ -1678,6 +1710,7 @@ class AsyncSession:
             return
         contexts = tuple(self._contexts.values())
         self._contexts.clear()
+        self._seeded.clear()
         try:
             if contexts and engine.alive and self._bound == engine.generation:
                 engine.forget(contexts)
@@ -1783,6 +1816,7 @@ class Session:
         if self._closed:
             coroutine.close()
             raise BrowserClosedError("Session is closed; create a new one")
+        refuse_on_loop(self._loop, coroutine)
         future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
         try:
             return future.result()
@@ -1829,17 +1863,16 @@ class Session:
         """The items of the async generator `items()` makes, yielded on this thread."""
         if self._closed:
             raise BrowserClosedError("Session is closed; create a new one")
-        # One item at a time: the loads wait while this thread is busy with the last one.
-        arrived: queue.Queue = queue.Queue(maxsize=1)
+        # One item at a time: the loads wait while this thread has not taken the last one.
+        # Taking it wakes the loop, which does not ask again and again meanwhile.
+        arrived: queue.Queue = queue.Queue()
+        taken = asyncio.Event()
         finished = object()
 
         async def hand(item) -> None:
-            while True:
-                try:
-                    arrived.put_nowait(item)
-                    return
-                except queue.Full:
-                    await asyncio.sleep(0.005)
+            arrived.put_nowait(item)
+            await taken.wait()
+            taken.clear()
 
         async def pump() -> None:
             try:
@@ -1848,15 +1881,17 @@ class Session:
             except asyncio.CancelledError:
                 raise  # The reader went away: nobody waits for the rest.
             except BaseException as exc:  # Handed to the caller's thread to raise there.
-                await hand(_Raised(exc))
+                arrived.put_nowait(_Raised(exc))
                 return
-            await hand(finished)
+            arrived.put_nowait(finished)
 
         future = asyncio.run_coroutine_threadsafe(pump(), self._loop)
         try:
             while (item := arrived.get()) is not finished:
                 if isinstance(item, _Raised):
                     raise item.error
+                with contextlib.suppress(RuntimeError):  # A loop that is gone needs none.
+                    self._loop.call_soon_threadsafe(taken.set)
                 yield item
         finally:
             future.cancel()

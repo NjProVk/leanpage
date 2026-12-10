@@ -90,14 +90,17 @@ class StaticCache:
     def put(self, key: tuple, headers: dict[str, str], body: bytes, seconds: float) -> None:
         if len(body) > LARGEST_KEPT or len(body) > self.max_bytes:
             return
+        self.put_base64(key, headers, base64.b64encode(body).decode("ascii"), seconds)
+
+    def put_base64(self, key: tuple, headers: dict[str, str], encoded: str, seconds: float) -> None:
+        """As put(), for a body already in base64, as Chromium hands files over."""
+        if len(encoded) // 4 * 3 > LARGEST_KEPT or len(encoded) > self.max_bytes:
+            return
         kept = [
             {"name": name, "value": value}
             for name, value in headers.items()
             if name not in _DROPPED
         ]
-        encoded = base64.b64encode(body).decode("ascii")
-        if len(encoded) > self.max_bytes:
-            return
         entry = _Entry(
             kept,
             encoded,

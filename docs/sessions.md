@@ -363,7 +363,8 @@ for call in response.captured:
 Each entry has `url`, `method`, `status`, `type` (`xhr`, `fetch`, `script`...), `headers` and
 the body as `json` (when it parses), `text`, or `base64` for binary data; `request_body` when
 the page sent one. Only matching responses are held, each just long enough to read its body;
-nothing else is buffered. Bodies over 20 MB are skipped (`"skipped": true`). Wait for the data
+nothing else is buffered. Bodies over 20 MB are skipped (`"skipped": true`), as are event streams, whose body
+never ends, and audio, video and other binary bodies of a size the server does not tell. Wait for the data
 to arrive with `wait_for` or `wait_until="networkidle"`: in fast mode a page is read at
 `DOMContentLoaded`, before many of its requests have finished. `wait_for` answers the moment
 the element appears, so a call the page sends unawaited at that moment (tracking, say) is

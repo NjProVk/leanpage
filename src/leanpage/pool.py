@@ -129,43 +129,55 @@ class AsyncBrowserPool:
             else:
                 host = min(self._hosts, key=lambda candidate: len(candidate.clients))
             params = {"disposeOnDetach": True}
-            if relay_needed(browser.proxy, browser.resolver):
-                # A SOCKS login, SOCKS4a or the caller's DNS: what Chromium cannot do itself.
-                browser._relay = Relay(browser.proxy, browser.resolver)
-                server = await browser._relay.start()
-                params |= {"proxyServer": server, "proxyBypassList": "<-loopback>"}
-            elif browser.proxy:
-                params |= {"proxyServer": browser.proxy.server, "proxyBypassList": "<-loopback>"}
-            else:
-                params["proxyServer"] = "direct://"
-            # Cancelled before Chromium answers, the context is disposed when it does: it
-            # would otherwise live on with nobody knowing its id.
-            result = await create(
-                host.engine.cdp,
-                "Target.createBrowserContext",
-                params,
-                lambda made: (
-                    "Target.disposeBrowserContext",
-                    {"browserContextId": made["browserContextId"]},
-                ),
-            )
-            context_id = result["browserContextId"]
+            if browser._relay is not None:  # From an attempt that failed.
+                await browser._relay.close()
+                browser._relay = None
             try:
-                await host.engine.cdp.send(
-                    "Browser.setDownloadBehavior",
-                    {
-                        "behavior": "deny",
-                        "browserContextId": context_id,
-                    },
-                )
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    await host.engine.cdp.send(
+                if relay_needed(browser.proxy, browser.resolver):
+                    # A SOCKS login, SOCKS4a or the caller's DNS: what Chromium cannot do itself.
+                    browser._relay = Relay(browser.proxy, browser.resolver)
+                    server = await browser._relay.start()
+                    params |= {"proxyServer": server, "proxyBypassList": "<-loopback>"}
+                elif browser.proxy:
+                    params |= {
+                        "proxyServer": browser.proxy.server,
+                        "proxyBypassList": "<-loopback>",
+                    }
+                else:
+                    params["proxyServer"] = "direct://"
+                # Cancelled before Chromium answers, the context is disposed when it does: it
+                # would otherwise live on with nobody knowing its id.
+                result = await create(
+                    host.engine.cdp,
+                    "Target.createBrowserContext",
+                    params,
+                    lambda made: (
                         "Target.disposeBrowserContext",
+                        {"browserContextId": made["browserContextId"]},
+                    ),
+                )
+                context_id = result["browserContextId"]
+                try:
+                    await host.engine.cdp.send(
+                        "Browser.setDownloadBehavior",
                         {
+                            "behavior": "deny",
                             "browserContextId": context_id,
                         },
                     )
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await host.engine.cdp.send(
+                            "Target.disposeBrowserContext",
+                            {
+                                "browserContextId": context_id,
+                            },
+                        )
+                    raise
+            except BaseException:
+                if browser._relay is not None:  # Not left listening for a context that failed.
+                    await browser._relay.close()
+                    browser._relay = None
                 raise
             host.clients.add(browser)
             browser._pool_host = host

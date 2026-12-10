@@ -31,6 +31,7 @@ from .network import (
     fetch_pattern,
     run_handler,
     url_matcher,
+    vanished,
 )
 from .proxy import Proxy
 from .turnstile import ChallengeStatus, Turnstile
@@ -125,7 +126,9 @@ class AsyncPage(Actions):
         if self._closed:
             raise BrowserClosedError("Page is closed")
         if self._handler_error:
-            raise self._handler_error
+            # Told once: a dialog handler that failed must not fail every call after it.
+            error, self._handler_error = self._handler_error, None
+            raise error
 
     async def send(self, method: str, params: dict | None = None, **kwargs) -> dict:
         self._check()
@@ -226,7 +229,9 @@ class AsyncPage(Actions):
         self._routes = [
             route
             for route in self._routes
-            if not (route[0] == pattern and (handler is None or route[2] is handler))
+            if not (
+                route[0] == pattern and (handler is None or inspect.unwrap(route[2]) is handler)
+            )
         ]
         await self._intercept()
 
@@ -239,15 +244,16 @@ class AsyncPage(Actions):
 
         The record is that of `capture`: url, method, status, type, headers, and the body
         as `json`, `text` or `base64`."""
+        self._check()
         wait = self.timeout if timeout is None else timeout
-        return _Expectation(lambda: ResponseWaiter(self._cdp, self.session_id, pattern, wait))
+        return _Expectation(lambda: ResponseWaiter(self, pattern, wait))
 
     async def wait_for_response(self, pattern, *, timeout: float | None = None) -> dict:
         """The next response whose address matches, from now on; see `expect_response`
         for one an action of yours sets off."""
         self._check()
         wait = self.timeout if timeout is None else timeout
-        return await ResponseWaiter(self._cdp, self.session_id, pattern, wait).wait()
+        return await ResponseWaiter(self, pattern, wait).wait()
 
     async def har_start(self, *, content: bool = False) -> None:
         """Record every request of the page and its response from now on, for
@@ -324,8 +330,13 @@ class AsyncPage(Actions):
                 params = {"accept": bool(answer)}
             await self.send("Page.handleJavaScriptDialog", params, timeout=5)
         except Exception as exc:
-            if not self._closed:
+            if not self._closed and "No dialog is showing" not in str(exc):
                 self._handler_error = exc
+
+    async def _answer(self, method: str, params: dict) -> None:
+        """Answer a paused request. Not through send(): an error the caller has yet to be
+        told about must not stop the page's requests too."""
+        await self._cdp.send(method, params, self.session_id, timeout=10)
 
     async def _request_paused(self, event: dict) -> None:
         try:
@@ -333,7 +344,9 @@ class AsyncPage(Actions):
             url = event["request"]["url"]
             if self._file_filter is not None and url[:5].lower() == "file:":
                 if not await self._file_allowed(url):
-                    await self.send("Fetch.failRequest", params | {"errorReason": "AccessDenied"})
+                    await self._answer(
+                        "Fetch.failRequest", params | {"errorReason": "AccessDenied"}
+                    )
                     return
             for _pattern, test, handler in reversed(self._routes):
                 if test(url):
@@ -344,15 +357,23 @@ class AsyncPage(Actions):
                         log.warning("route handler failed for %s, sent on: %r", url, exc)
                         route = Route(Request(event))
                     method, decided = route.command()
-                    await self.send(method, params | decided)
+                    await self._answer(method, params | decided)
                     return
             if event.get("resourceType") in self._blocked:
-                await self.send("Fetch.failRequest", params | {"errorReason": "BlockedByClient"})
+                await self._answer("Fetch.failRequest", params | {"errorReason": "BlockedByClient"})
             else:
-                await self.send("Fetch.continueRequest", params)
+                await self._answer("Fetch.continueRequest", params)
         except Exception as exc:
-            if not self._closed:
-                self._handler_error = exc
+            # Gone with a navigation, or the page is: nothing is left to answer.
+            if self._closed or vanished(exc) or isinstance(exc, BrowserClosedError):
+                return
+            log.warning("request %s could not be answered: %r", event["request"]["url"], exc)
+            # Left paused, it would hold up the page until its timeout.
+            with contextlib.suppress(LeanpageError, TimeoutError):
+                await self._answer(
+                    "Fetch.failRequest",
+                    {"requestId": event["requestId"], "errorReason": "Failed"},
+                )
 
     async def _file_allowed(self, url: str) -> bool:
         """The file_filter's answer; a filter that fails denies, as a closed door should."""
@@ -381,16 +402,13 @@ class AsyncPage(Actions):
                     "password": self._proxy.password or "",
                 }
         try:
-            await self.send(
+            await self._answer(
                 "Fetch.continueWithAuth",
-                {
-                    "requestId": request_id,
-                    "authChallengeResponse": response,
-                },
+                {"requestId": request_id, "authChallengeResponse": response},
             )
         except Exception as exc:
-            if not self._closed:
-                self._handler_error = exc
+            if not (self._closed or vanished(exc) or isinstance(exc, BrowserClosedError)):
+                log.warning("proxy login for %s could not be answered: %r", request_id, exc)
 
     async def goto(
         self,

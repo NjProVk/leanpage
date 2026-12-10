@@ -1,11 +1,12 @@
 """A page's requests changed on their way, its responses waited for, its traffic as HAR."""
 
+import asyncio
 import json
 
 import pytest
 
 from helpers import Served, run
-from leanpage import AsyncSession, Session
+from leanpage import AsyncSession, BrowserClosedError, Session
 from leanpage.page import AsyncPage
 
 READY = "body[data-ready=yes]"
@@ -136,3 +137,141 @@ def test_blocking_pages_route_wait_and_record(tmp_path):
                 page.goto(origin.url("/"))
                 page.har_save(tmp_path / "blocking.har")
     assert (tmp_path / "blocking.har").exists()
+
+
+def test_a_dropped_or_refused_answer_leaves_the_page_working():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/")) as page:
+
+                async def slow(route):
+                    await asyncio.sleep(1)  # The page moves on meanwhile: Chrome drops it.
+                    route.continue_()
+
+                await page.route("*/api/items*", slow)
+                await page.evaluate("fetch('/api/items?page=1').catch(() => 0), 1")
+                await asyncio.sleep(0.2)
+                await page.goto(origin.url("/"))
+                await asyncio.sleep(1.2)
+                assert await page.evaluate("1 + 1") == 2, "no error left over from that request"
+
+                await page.unroute("*/api/items*")
+                await page.route(
+                    "*/api/items*", lambda route: route.fulfill(headers={"Bad Name": "x"})
+                )
+                fetched = "fetch('/api/items?page=1').then(() => 'answered', () => 'failed')"
+                assert await page.evaluate(fetched, timeout=10) == "failed"
+                assert await page.evaluate("1 + 1") == 2
+
+    run(scenario)
+
+
+def test_a_wait_for_a_response_ends_with_its_page():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            page = await session.open(origin.url("/"))
+            waiting = asyncio.ensure_future(page.wait_for_response("*/never*", timeout=30))
+            await asyncio.sleep(0.1)
+            await page.close()
+            with pytest.raises(BrowserClosedError):
+                await asyncio.wait_for(waiting, 5)
+            with pytest.raises(BrowserClosedError):
+                page.expect_response("*")
+
+    run(scenario)
+
+
+def test_blocking_handlers_may_use_their_page():
+    with Served() as origin:
+        with Session() as session:
+            with session.open() as page:
+
+                def items(route):
+                    total = page.evaluate("1 + 1")  # Would wait for itself on the loop thread.
+                    route.fulfill(json={"items": [{"name": f"From {total}"}]})
+
+                page.route("*/api/items*", items)
+                page.goto(origin.url("/spa"))
+                page.wait_for(READY)
+                assert page.texts(".item") == ["From 2 EUR"]
+                page.unroute("*/api/items*", items)
+                page.goto(origin.url("/spa"))
+                page.wait_for(READY)
+                assert page.texts(".item") == ["Apple EUR", "Pear EUR"]
+
+            async def nested():
+                return session.get(origin.url("/"))
+
+            with pytest.raises(RuntimeError, match="own thread"):
+                session._call(nested())
+
+
+class _Wire:
+    """Just enough of a CDP connection for a recorder fed by hand."""
+
+    def __init__(self, bodies):
+        self.listeners, self.bodies = {}, bodies
+
+    def on(self, method, callback, session=None):
+        self.listeners[method] = callback
+        return lambda: self.listeners.pop(method, None)
+
+    async def send(self, method, params=None, session=None, **options):
+        return self.bodies[params["requestId"]]
+
+
+def test_har_keeps_bodies_as_sent_and_requests_once(tmp_path):
+    from leanpage.network import HarRecorder
+
+    async def scenario():
+        sent = '{"n": 1e2,  "same": 1, "same": 2}'
+        wire = _Wire({"1": {"body": sent, "base64Encoded": False}})
+        har = HarRecorder(wire, "s", content=True)
+        request = {"url": "https://a.test/api", "method": "GET", "headers": {}}
+        response = {
+            "url": request["url"],
+            "status": 200,
+            "headers": {},
+            "mimeType": "application/json",
+        }
+        wire.listeners["Network.requestWillBeSent"]({"requestId": "1", "request": request})
+        wire.listeners["Network.requestWillBeSent"]({"requestId": "1", "request": request})
+        wire.listeners["Network.responseReceived"]({"requestId": "1", "response": response})
+        wire.listeners["Network.loadingFinished"]({"requestId": "1", "encodedDataLength": 40})
+        document = await har.save(tmp_path / "hand.har")
+        entries = document["log"]["entries"]
+        assert len(entries) == 1, "a request told twice is one entry"
+        assert entries[0]["response"]["content"]["text"] == sent, "the body as it came"
+        assert entries[0]["response"]["content"]["size"] == len(sent.encode())
+
+    asyncio.run(scenario())
+
+
+def test_har_of_a_raw_read_has_the_document_answer(tmp_path):
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            raw_file = tmp_path / "raw.har"
+            await session.get(origin.url("/styled"), mode="raw", har=raw_file)
+            first = json.loads(raw_file.read_text(encoding="utf-8"))["log"]["entries"][0]
+            assert first["response"]["status"] == 200
+            assert "_error" not in first["response"]
+            with pytest.raises(ValueError, match="path"):
+                await session.get(origin.url("/"), har=True)
+
+    run(scenario)
+
+
+def test_a_captured_stream_is_not_waited_for():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            read = await session.get(
+                origin.url("/live"),
+                capture=["*/events", "*/api/meta"],
+                wait_for="body[data-ready=yes]",
+                timeout=8,
+            )
+            calls = {record["url"].rsplit("/", 1)[-1]: record for record in read.captured}
+            assert calls["events"]["skipped"] and calls["meta"]["json"] == {"currency": "EUR"}
+            assert read.elapsed < 5, "a stream's body never ends: it is not read"
+
+    run(scenario)

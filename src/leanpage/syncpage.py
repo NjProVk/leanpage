@@ -1,5 +1,40 @@
 """Blocking pages and frames, for `Browser` and for `Session.open()`."""
 
+import asyncio
+import functools
+import inspect
+
+
+def refuse_on_loop(loop, coroutine) -> None:
+    """A blocking call made on leanpage's own thread, from a callback of an async page,
+    would wait for that thread forever: refuse it instead."""
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if running is loop:
+        coroutine.close()
+        raise RuntimeError(
+            "A blocking leanpage call cannot be made on leanpage's own thread, as from a "
+            "callback of an async page: it would wait for itself. Await the async method."
+        )
+
+
+def off_loop(callback):
+    """A blocking page's callback (route handler, dialogs, file_filter) runs on a thread
+    of its own: it may then call the page, and a slow one holds up no other page."""
+    if not callable(callback) or inspect.iscoroutinefunction(callback):
+        return callback
+
+    @functools.wraps(callback)
+    async def run(*args):
+        answer = await asyncio.to_thread(callback, *args)
+        if inspect.isawaitable(answer):
+            answer = await answer
+        return answer
+
+    return run
+
 
 class _PageExpectation:
     """Run an async expectation around synchronous actions on the owner's loop."""
@@ -153,6 +188,8 @@ class Page(_Blocking):
     def __init__(self, owner, page):
         super().__init__(owner, page)
         self._page = page
+        page.dialogs = off_loop(page.dialogs)
+        page._file_filter = off_loop(page._file_filter)
 
     @property
     def url(self):
@@ -170,8 +207,8 @@ class Page(_Blocking):
         return self._run(self._page.mouse_move(x, y, **kwargs))
 
     def route(self, pattern, handler):
-        """As AsyncPage.route; `handler` runs on leanpage's thread: keep it quick."""
-        return self._run(self._page.route(pattern, handler))
+        """As AsyncPage.route. `handler` runs on a thread of its own and may use the page."""
+        return self._run(self._page.route(pattern, off_loop(handler)))
 
     def unroute(self, pattern, handler=None):
         return self._run(self._page.unroute(pattern, handler))
@@ -190,11 +227,15 @@ class Page(_Blocking):
 
     @property
     def dialogs(self):
-        return self._page.dialogs
+        return (
+            inspect.unwrap(self._page.dialogs)
+            if callable(self._page.dialogs)
+            else (self._page.dialogs)
+        )
 
     @dialogs.setter
     def dialogs(self, policy):
-        self._page.dialogs = policy
+        self._page.dialogs = off_loop(policy)
 
     @property
     def last_dialog(self):

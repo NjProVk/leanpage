@@ -23,7 +23,7 @@ from .errors import (
     ProxyError,
 )
 from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone
-from .network import HarRecorder
+from .network import HarRecorder, vanished
 from .persona import Persona
 from .persona import apply as apply_persona
 from .proxy import Proxy
@@ -84,6 +84,11 @@ _NATIVE = {
 }
 _LAST = len(_NATIVE)
 CAPTURE_LIMIT = 20 * 1024 * 1024  # A recorded response larger than this keeps no body.
+# Bodies `capture` leaves unread: streams that never end, whose body would never come, and
+# binary kinds whose size is not told. A body comes in one message, and one past the
+# connection's limit would close it.
+_ENDLESS = ("text/event-stream", "multipart/x-mixed-replace")
+_BULKY = ("video/", "audio/", "application/octet-stream", "application/zip", "application/pdf")
 SCREEN = (1920, 1080)  # What a session's pages report as the screen, whatever the browser.
 _PROXY_FAILURES = ("ERR_PROXY", "ERR_TUNNEL", "ERR_SOCKS", "ERR_NO_SUPPORTED_PROXIES")
 # A response arrived, but there is no document to show: 204, a download, an empty error page.
@@ -176,12 +181,6 @@ def fold(*sources) -> dict[str, tuple[str, str]]:
         for name, value in (source or {}).items():
             merged[name.lower()] = (name, str(value))
     return merged
-
-
-def _vanished(error: Exception) -> bool:
-    """Chromium dropped a paused request before we answered it, as it does when a navigation
-    supersedes that request. There is nothing left to decide, and nothing went wrong."""
-    return isinstance(error, ProtocolError) and "InterceptionId" in str(error)
 
 
 @functools.lru_cache(maxsize=64)
@@ -657,7 +656,7 @@ class Tab:
                     return
             await self._send("Fetch.continueRequest", params)
         except Exception as exc:
-            if not self.closed and self.plan is plan and not _vanished(exc):
+            if not self.closed and self.plan is plan and not vanished(exc):
                 self.abort(exc)
                 # Still paused, the request would hold the navigation until the timeout.
                 # Ending it now lets the error surface at once.
@@ -707,14 +706,19 @@ class Tab:
         length = headers.get("content-length", "")
         if length.isdigit() and int(length) > LARGEST_KEPT:
             return  # Not kept anyway; and not read, which would cost one huge message.
-        reply = await self._send("Fetch.getResponseBody", {"requestId": event["requestId"]})
-        if reply.get("base64Encoded"):
-            body = base64.b64decode(reply.get("body", ""))
-        else:
-            charset = headers.get("content-type", "").lower()
-            if "charset=" in charset and "utf-8" not in charset:
-                return  # Text Chrome decoded from another charset: not kept as sent.
-            body = reply.get("body", "").encode("utf-8")
+        try:
+            reply = await self._send("Fetch.getResponseBody", {"requestId": event["requestId"]})
+        except (LeanpageError, TimeoutError):
+            return  # Not kept; the page has its file all the same.
+        if reply.get("base64Encoded"):  # Kept as it came: no decoding to encode it again.
+            self.plan.static_cache.put_base64(
+                self._cache_key(event), headers, reply.get("body", ""), seconds
+            )
+            return
+        charset = headers.get("content-type", "").lower()
+        if "charset=" in charset and "utf-8" not in charset:
+            return  # Text Chrome decoded from another charset: not kept as sent.
+        body = reply.get("body", "").encode("utf-8")
         self.plan.static_cache.put(self._cache_key(event), headers, body, seconds)
 
     async def _capture(self, event: dict, status: int) -> None:
@@ -742,8 +746,14 @@ class Tab:
         self._capturing += 1
         self._captured_all.clear()
         try:
-            size = int(headers.get("content-length") or 0)
-            if status in (204, 304) or size > CAPTURE_LIMIT:
+            length = headers.get("content-length", "")
+            kind = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if (
+                status in (204, 304)
+                or (length.isdigit() and int(length) > CAPTURE_LIMIT)
+                or kind.startswith(_ENDLESS)
+                or (not length.isdigit() and kind.startswith(_BULKY))
+            ):
                 record["skipped"] = status not in (204, 304)
                 return
             reply = await self._send("Fetch.getResponseBody", {"requestId": event["requestId"]})
@@ -762,8 +772,10 @@ class Tab:
                 except ValueError:
                     pass
             record["text"] = body
-        except LeanpageError as exc:
-            record["error"] = str(exc)  # The page went on meanwhile; the request is gone.
+        except (LeanpageError, TimeoutError) as exc:
+            # The page went on meanwhile and the request is gone, or its body never came:
+            # the rest of the page is read all the same.
+            record["error"] = str(exc) or "The body did not come in time"
         finally:
             self._capturing -= 1
             if not self._capturing:
@@ -842,7 +854,7 @@ class Tab:
                 "Fetch.continueWithAuth", {"requestId": request, "authChallengeResponse": reply}
             )
         except Exception as exc:
-            if not self.closed and plan is not None and self.plan is plan and not _vanished(exc):
+            if not self.closed and plan is not None and self.plan is plan and not vanished(exc):
                 self.abort(exc)
 
     async def navigate(self) -> None:
@@ -1012,6 +1024,18 @@ class Tab:
     async def stop(self) -> None:
         with contextlib.suppress(LeanpageError, TimeoutError):
             await self._send("Page.stopLoading", timeout=2)
+
+    async def unstick(self, patience: float = 2.0) -> None:
+        """After the time ran out: a page whose script never ends would make every read
+        wait behind it. One that does not answer at once has that script stopped. Not
+        sooner: stopping an idle page's scripts would stop the next one, which is ours."""
+        try:
+            await self._send("Runtime.evaluate", {"expression": "0"}, timeout=patience)
+        except TimeoutError:
+            with contextlib.suppress(LeanpageError, TimeoutError):
+                await self._send("Runtime.terminateExecution", timeout=2)
+        except LeanpageError:
+            pass
 
     async def evaluate(self, expression: str | None = None):
         """Run the caller's script in the page and return its JSON-serialisable value."""

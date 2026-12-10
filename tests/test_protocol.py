@@ -56,6 +56,32 @@ def test_unwanted_events_are_not_parsed(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_events_of_tabs_nobody_listens_to_are_not_parsed(monkeypatch):
+    parsed = []
+    real_loads = json.loads
+
+    def loads(raw, *args, **kwargs):
+        parsed.append(raw)
+        return real_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(cdp_module.json, "loads", loads)
+    mine = '{"method":"Network.responseReceived","params":{"requestId":"1"},"sessionId":"A"}'
+    other = '{"method":"Network.responseReceived","params":{"requestId":"2"},"sessionId":"B"}'
+    # Not in the form Chromium writes: parsed, to be safe.
+    odd = '{"method":"Network.responseReceived","sessionId":"B","params":{"requestId":"3"}}'
+
+    async def scenario():
+        seen = []
+        connection = cdp_module.CDP(FakeSocket([other, mine, odd]), 5)
+        connection.on("Network.responseReceived", seen.append, "A")
+        await asyncio.wait_for(asyncio.shield(connection._reader), 5)
+        assert seen == [{"requestId": "1"}]
+        assert parsed == [mine, odd], "another tab's event is dropped unparsed"
+        await connection.close()
+
+    asyncio.run(scenario())
+
+
 def test_importing_leaves_heavy_modules_until_they_are_used():
     # websockets alone took about 120 ms to import, with urllib.request, http.client and
     # email behind it; a session needs it only when its browser starts.

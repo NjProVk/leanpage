@@ -3,7 +3,7 @@ import threading
 
 from .browser import AsyncBrowser
 from .errors import BrowserClosedError
-from .syncpage import Page
+from .syncpage import Page, refuse_on_loop
 
 
 class Browser:
@@ -75,6 +75,7 @@ class Browser:
         except BaseException:
             coroutine.close()
             raise
+        refuse_on_loop(self._loop, coroutine)
         future = asyncio.run_coroutine_threadsafe(coroutine, self._loop)
         try:
             return future.result()

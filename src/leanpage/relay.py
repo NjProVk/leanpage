@@ -20,7 +20,9 @@ import os
 import random
 import socket
 import struct
+import threading
 import time
+from urllib.parse import urlsplit
 
 from . import compat
 from .proxy import Proxy
@@ -139,10 +141,13 @@ class Resolver:
         if isinstance(servers, str):
             servers = [servers]
         self.servers: list[tuple] = []
+        self._https: dict[str, _Https] = {}  # Kept connections to DNS-over-HTTPS services.
+        self._asking: dict[str, asyncio.Future] = {}  # Lookups under way, by name.
         for server in servers:
             server = str(server).strip()
             if server.startswith("https://"):
                 self.servers.append(("https", server))
+                self._https[server] = _Https(server)
                 continue
             host, port = server, 53
             if server.startswith("["):
@@ -174,6 +179,25 @@ class Resolver:
         kept = self._kept.get(name)
         if kept and kept[0] > time.monotonic():
             return kept[1]
+        # Chromium opens several connections to a host at once: one lookup answers them all.
+        asking = self._asking.get(name)
+        if asking is None:
+            asking = asyncio.ensure_future(self._lookup(name))
+            self._asking[name] = asking
+            asking.add_done_callback(lambda done: self._ended(name, done))
+        return list(await asyncio.shield(asking))
+
+    def _ended(self, name: str, done: asyncio.Future) -> None:
+        self._asking.pop(name, None)
+        if not done.cancelled():
+            done.exception()  # Read here too: every caller may have gone meanwhile.
+
+    def close(self) -> None:
+        """Close the connections kept to DNS-over-HTTPS services."""
+        for service in self._https.values():
+            service.close()
+
+    async def _lookup(self, name: str) -> list[str]:
         found, ttl = await self._ask(name, _A)
         if not found:
             found, ttl = await self._ask(name, _AAAA)
@@ -190,7 +214,7 @@ class Resolver:
             ident, question = _query(name, kind)
             try:
                 if server[0] == "https":
-                    reply = await asyncio.to_thread(_over_https, server[1], question)
+                    reply = await asyncio.to_thread(self._https[server[1]].ask, question)
                     found, ttl, _ = _answers(reply, ident, kind)
                 else:
                     found, ttl, truncated = await self._over_udp(server, question, ident, kind)
@@ -231,18 +255,65 @@ class Resolver:
             writer.close()
 
 
-def _over_https(url: str, question: bytes) -> bytes:
-    import urllib.request  # Only for DNS over HTTPS, and slow to import.
+class _Https:
+    """A DNS-over-HTTPS service, its connections kept open: a TLS handshake for every
+    name would cost more than the lookup. Straight to the service, never through the
+    proxies the environment names."""
 
-    request = urllib.request.Request(
-        url,
-        data=question,
-        headers={"Content-Type": "application/dns-message", "Accept": "application/dns-message"},
-    )
-    # Straight to the service: not through proxies the environment names.
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(request, timeout=5) as reply:
-        return reply.read()
+    _KEPT = 4  # Idle connections kept; more are opened while lookups overlap.
+
+    def __init__(self, url: str):
+        parts = urlsplit(url)
+        self.host, self.port = parts.hostname or "", parts.port or 443
+        self.path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        self._idle: list = []
+        self._lock = threading.Lock()
+
+    def ask(self, question: bytes) -> bytes:
+        import http.client  # Only for DNS over HTTPS, and slow to import.
+        import ssl
+
+        with self._lock:
+            connection = self._idle.pop() if self._idle else None
+        for attempt in range(2):
+            kept = connection is not None
+            if connection is None:
+                connection = http.client.HTTPSConnection(
+                    self.host, self.port, timeout=5, context=ssl.create_default_context()
+                )
+            try:
+                connection.request(
+                    "POST",
+                    self.path,
+                    body=question,
+                    headers={
+                        "Content-Type": "application/dns-message",
+                        "Accept": "application/dns-message",
+                    },
+                )
+                reply = connection.getresponse()
+                data = reply.read()
+                break
+            except (OSError, http.client.HTTPException) as error:
+                connection.close()
+                connection = None
+                if not kept or attempt:  # A kept one may have been closed by the service.
+                    raise OSError(f"DNS over HTTPS failed: {error!r}") from error
+        with self._lock:
+            if len(self._idle) < self._KEPT:
+                self._idle.append(connection)
+                connection = None
+        if connection is not None:
+            connection.close()
+        if reply.status != 200:
+            raise OSError(f"DNS over HTTPS answered {reply.status}")
+        return data
+
+    def close(self) -> None:
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for connection in idle:
+            connection.close()
 
 
 # The relay.
@@ -320,7 +391,8 @@ class Relay:
         # Chromium cannot log in to a SOCKS proxy, so this one takes no login. Where the
         # system says whose a connection is (Linux), another user's is turned away.
         peer, ours = writer.get_extra_info("peername"), writer.get_extra_info("sockname")
-        owner = _owner_uid(peer, ours) if hasattr(os, "getuid") else None
+        # Off the loop: the table lists every socket of the machine, and may be long.
+        owner = await asyncio.to_thread(_owner_uid, peer, ours) if hasattr(os, "getuid") else None
         if owner is not None and owner != os.getuid():
             log.warning("Relay refused a connection from another user (uid %d)", owner)
             return

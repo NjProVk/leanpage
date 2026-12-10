@@ -249,8 +249,10 @@ content_type=)` answers here and the network never sees the request; `abort(reas
 fails it ("failed", "aborted", "accessdenied", "blockedbyclient" and the other network
 errors); `continue_(url=, method=, headers=, post_data=)` sends it on with what is given
 changed (`headers` replace them all). A handler that decides nothing lets the request go
-as it was. Handlers may be async; in the blocking API they run on leanpage's thread, so
-keep them quick. The newest matching route decides, and `unroute(pattern)` removes routes.
+as it was. Handlers may be async. In the blocking API a handler runs on a thread of its
+own and may use the page, as `dialogs` and `file_filter` functions do; calling a blocking
+method from an async page's callback raises RuntimeError, as it would wait for itself. The
+newest matching route decides, and `unroute(pattern)` removes routes.
 A pattern takes `*` and `?`, or is a compiled regular expression or a function of the
 address (those two make every request stop, to be tested here).
 

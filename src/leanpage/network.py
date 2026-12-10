@@ -17,7 +17,7 @@ from pathlib import Path
 
 from . import __version__ as _version
 from . import compat
-from .errors import LeanpageError
+from .errors import BrowserClosedError, LeanpageError, ProtocolError
 
 _REASONS = {
     "failed": "Failed",
@@ -173,6 +173,13 @@ class Route:
         return self._decision or ("Fetch.continueRequest", {})
 
 
+def vanished(error: Exception) -> bool:
+    """Chromium dropped a paused request before it was answered, as it does when a
+    navigation supersedes that request. There is nothing left to decide, and nothing went
+    wrong."""
+    return isinstance(error, ProtocolError) and "InterceptionId" in str(error)
+
+
 async def run_handler(handler, route: Route) -> None:
     answer = handler(route)
     if inspect.isawaitable(answer):
@@ -201,26 +208,39 @@ class _Watch:
             remove()
         self._removers.clear()
 
-    async def body(self, request_id: str, content_type: str) -> dict:
+    async def raw(self, request_id: str) -> dict:
+        """The body as Chromium gives it: `body` and `base64Encoded`, or `error`."""
         try:
-            reply = await self.cdp.send(
+            return await self.cdp.send(
                 "Network.getResponseBody", {"requestId": request_id}, self.session, timeout=10
             )
         except (LeanpageError, TimeoutError) as error:
             return {"error": str(error)}  # A redirect, a 204, a body the page let go.
+
+    async def body(self, request_id: str, content_type: str) -> dict:
+        reply = await self.raw(request_id)
+        if "error" in reply:
+            return reply
         return body_fields(reply.get("body", ""), bool(reply.get("base64Encoded")), content_type)
 
 
 class ResponseWaiter:
     """Waits for the next response whose address matches; see `AsyncPage.expect_response`."""
 
-    def __init__(self, cdp, session: str, pattern, timeout: float):
+    def __init__(self, page, pattern, timeout: float):
+        page._check()
         self._match = url_matcher(pattern)
         self._timeout = timeout
-        self._watch = _Watch(cdp, session)
+        self._page = page
+        self._watch = _Watch(page._cdp, page.session_id)
         self._result: asyncio.Future = asyncio.get_running_loop().create_future()
         self._claimed = False  # The first matching response that finishes is the one.
         self._pending: dict[str, dict] = {}
+        # A closed page or a lost browser ends the wait at once: page.close() calls set().
+        page._wait_events.add(self)
+        self._reader = getattr(page._cdp, "_reader", None)
+        if self._reader is not None:
+            self._reader.add_done_callback(self._lost)
         self._watch.listen(
             {
                 "Network.requestWillBeSent": self._sent,
@@ -268,15 +288,31 @@ class ResponseWaiter:
         if not self._result.done():
             self._result.set_result(record)
 
+    def set(self) -> None:
+        """The page is closed."""
+        self._end(BrowserClosedError("Page is closed"))
+
+    def _lost(self, _reader=None) -> None:
+        self._end(BrowserClosedError("Chromium connection is closed"))
+
+    def _end(self, error: Exception) -> None:
+        if not self._result.done():
+            self._result.set_exception(error)
+
     async def wait(self) -> dict:
         try:
             async with compat.timeout(self._timeout):
                 return await asyncio.shield(self._result)
         finally:
-            self._watch.close()
+            self.cancel()
 
     def cancel(self) -> None:
         self._watch.close()
+        self._page._wait_events.discard(self)
+        if self._reader is not None:
+            self._reader.remove_done_callback(self._lost)
+        if self._result.done() and not self._result.cancelled():
+            self._result.exception()  # Seen: no warning about an exception nobody read.
 
 
 class _Expectation:
@@ -290,6 +326,8 @@ class _Expectation:
     async def __aenter__(self) -> "_Expectation":
         self._waiter = self._make()
         self._task = asyncio.ensure_future(self._waiter.wait())
+        # A value nobody awaits must not log its timeout as an unread task error.
+        self._task.add_done_callback(lambda task: task.cancelled() or task.exception())
         return self
 
     async def __aexit__(self, kind, error, traceback) -> None:
@@ -329,6 +367,8 @@ class HarRecorder:
     def _sent(self, event: dict) -> None:
         key = event["requestId"]
         redirect = event.get("redirectResponse")
+        if redirect is None and key in self._entries:
+            return  # Chromium tells some requests twice; DevTools keeps the first too.
         if redirect is not None and key in self._entries:
             # The same id goes on after a redirect: what came before is an entry of its own.
             earlier = self._entries.pop(key)
@@ -418,21 +458,36 @@ class HarRecorder:
 
     def _failed(self, event: dict) -> None:
         entry = self._entries.get(event["requestId"])
-        if entry is not None:
+        if entry is not None and not entry.get("_answered"):
             entry["response"]["_error"] = event.get("errorText", "failed")
 
+    def answer(self, url: str, status: int, reason: str, headers: dict) -> None:
+        """The document's answer, where the network has none to tell: when the request
+        was ended at its response, as in the raw and status modes."""
+        for key in reversed(self._order):
+            entry = self._entries[key]
+            if entry["_type"] == "Document" and entry["request"]["url"] == url:
+                if not entry["response"]["status"]:
+                    self._respond(
+                        entry, {"status": status, "statusText": reason, "headers": headers}, None
+                    )
+                    entry["_answered"] = True
+                return
+
     async def _body(self, key: str, entry: dict) -> None:
-        mime = entry["response"]["content"].get("mimeType", "")
-        found = await self._watch.body(key, mime)
+        reply = await self._watch.raw(key)
+        if "error" in reply:
+            return
         content = entry["response"]["content"]
-        if "base64" in found:
-            content |= {"text": found["base64"], "encoding": "base64"}
-        elif "json" in found:
-            content["text"] = _json_dumps(found["json"])
-        elif "text" in found:
-            content["text"] = found["text"]
-        if "text" in content:
-            content["size"] = len(content["text"])
+        body = reply.get("body", "")
+        if reply.get("base64Encoded"):
+            raw = base64.b64decode(body)
+            try:
+                content |= {"text": raw.decode("utf-8"), "size": len(raw)}
+            except UnicodeDecodeError:
+                content |= {"text": body, "encoding": "base64", "size": len(raw)}
+        else:  # As it came: a JSON body is not parsed and written again.
+            content |= {"text": body, "size": len(body.encode("utf-8"))}
 
     async def save(self, path, *, title: str = "", url: str = "") -> dict:
         """Stop listening and write the file; returns the HAR document."""
@@ -462,14 +517,18 @@ class HarRecorder:
                 "entries": entries,
             }
         }
-        text = json.dumps(document, ensure_ascii=False, indent=1)
-        await asyncio.to_thread(Path(path).write_text, text, encoding="utf-8")
+        # Off the loop: with bodies, the file can take long to encode.
+        await asyncio.to_thread(_write_json, Path(path), document)
         return document
 
     def close(self) -> None:
         self._watch.close()
         for task in self._bodies:
             task.cancel()
+
+
+def _write_json(path: Path, document: dict) -> None:
+    path.write_text(json.dumps(document, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
 def _iso(seconds) -> str:

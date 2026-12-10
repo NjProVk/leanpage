@@ -284,25 +284,56 @@ class Actions:
         hidden: bool = False,
     ) -> None:
         """Wait until an element matches (and is visible), or until none is visible."""
+        # The page answers as soon as the document changes, without a round trip each time;
+        # a timer covers what changes without a mutation (layout, styles). Each call waits
+        # up to a second there, so that a new document is asked again.
         expression = _script(
-            """(() => {
-          const e = document.querySelector(SELECTOR);
-          let shown = false;
-          if (e) {
-            const r = e.getBoundingClientRect(), s = getComputedStyle(e);
-            shown = r.width > 0 && r.height > 0 && s.visibility !== 'hidden'
-                    && s.display !== 'none';
-          }
-          if (HIDDEN) return !shown;
-          return VISIBLE ? shown : !!e;
-        })()""",
+            """new Promise((resolve, reject) => {
+          let observer = null, timer = 0, ticker = 0;
+          const met = () => {
+            const e = document.querySelector(SELECTOR);
+            let shown = false;
+            if (e) {
+              const r = e.getBoundingClientRect(), s = getComputedStyle(e);
+              shown = r.width > 0 && r.height > 0 && s.visibility !== 'hidden'
+                      && s.display !== 'none';
+            }
+            if (HIDDEN) return !shown;
+            return VISIBLE ? shown : !!e;
+          };
+          const finish = (value, error) => {
+            if (observer) observer.disconnect();
+            clearTimeout(timer);
+            clearInterval(ticker);
+            if (error) reject(error); else resolve(value);
+          };
+          const check = () => {
+            try {
+              if (met()) finish(true);
+            } catch (error) {
+              finish(false, error);
+            }
+          };
+          observer = new MutationObserver(check);
+          observer.observe(document, {childList: true, subtree: true, attributes: true,
+                                      characterData: true});
+          ticker = setInterval(check, 50);
+          timer = setTimeout(() => finish(false), 1000);
+          check();
+        })""",
             SELECTOR=selector,
             VISIBLE=visible,
             HIDDEN=hidden,
         )
         async with compat.timeout(self.timeout if timeout is None else timeout):
-            while not await self._js(expression):
-                await asyncio.sleep(0.05)
+            while True:
+                try:
+                    if await self._js(expression):
+                        return
+                except ProtocolError as error:
+                    if "context" not in str(error).lower():
+                        raise
+                    await asyncio.sleep(0.05)  # A navigation replaced the document: ask anew.
 
     # Input.
 

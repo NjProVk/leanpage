@@ -26,6 +26,9 @@ def _closed(error: BaseException) -> bool:
 MAX_MESSAGE = 256 * 1024 * 1024
 
 
+_SESSION = ',"sessionId":"'
+
+
 class CDP:
     """One multiplexed WebSocket, bounded command deadlines, flattened target sessions."""
 
@@ -121,8 +124,18 @@ class CDP:
                 # for is dropped unparsed: a page can send hundreds of them, network events
                 # above all, and parsing each would cost more than everything else here.
                 if isinstance(raw, str) and raw.startswith('{"method":"'):
-                    if raw[11 : raw.find('"', 11)] not in self._wanted:
+                    method = raw[11 : raw.find('"', 11)]
+                    if method not in self._wanted:
                         continue
+                    # Chromium appends the target's session last: ...,"sessionId":"ID"}. An
+                    # event of a tab nobody listens to is dropped unparsed too, as when one
+                    # page waits for responses while other tabs load whole sites.
+                    if raw.endswith('"}'):
+                        mark = raw.rfind(_SESSION, len(method) + 11)
+                        if mark > 0:
+                            session = raw[mark + len(_SESSION) : -2]
+                            if '"' not in session and (session, method) not in self._listeners:
+                                continue
                 message = json.loads(raw)
                 if "id" in message:
                     future = self._pending.get(message["id"])

@@ -121,6 +121,37 @@ def test_the_browser_and_http_mode_share_one_cookie_jar():
 
 
 @needs_curl
+def test_http_mode_reads_the_jar_again_only_after_a_change(monkeypatch):
+    from leanpage.cdp import CDP
+
+    reads = []
+    original = CDP.send
+
+    async def send(self, method, params=None, *args, **kwargs):
+        if method == "Storage.getCookies" and params and "browserContextId" in params:
+            reads.append(method)
+        return await original(self, method, params, *args, **kwargs)
+
+    monkeypatch.setattr(CDP, "send", send)
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            await session.get(origin.url("/headers?1"), mode="http")
+            await session.get(origin.url("/headers?2"), mode="http")
+            assert len(reads) == 1, "nothing changed the jar: it was not read again"
+            await session.get(origin.url("/cookie"), mode="http")  # Set-Cookie: changed.
+            await session.get(origin.url("/headers?3"), mode="http")
+            jar = {cookie["name"]: cookie["value"] for cookie in await session.get_cookies()}
+            assert origin.last["/headers"]["cookie"] == f"sid={jar['sid']}"
+            await session.get(origin.url("/cookie?browser"), mode="raw")  # A tab changed it.
+            await session.get(origin.url("/headers?4"), mode="http")
+            jar = {cookie["name"]: cookie["value"] for cookie in await session.get_cookies()}
+            assert origin.last["/headers"]["cookie"] == f"sid={jar['sid']}"
+
+    run(scenario)
+
+
+@needs_curl
 def test_requests_at_the_same_time_count_their_own_bytes():
     async def scenario(origin):
         async with AsyncSession() as session:

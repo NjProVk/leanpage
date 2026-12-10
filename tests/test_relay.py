@@ -218,3 +218,51 @@ def test_the_relay_knows_whose_connection_it_is():
             server.close()
 
     run(scenario)
+
+
+def test_one_lookup_answers_names_asked_at_once(monkeypatch):
+    resolver = Resolver("1.1.1.1")
+    asked = []
+
+    async def ask(name, kind):
+        asked.append(name)
+        await asyncio.sleep(0.05)
+        return ["192.0.2.7"], 300
+
+    monkeypatch.setattr(resolver, "_ask", ask)
+
+    async def scenario():
+        answers = await asyncio.gather(*(resolver.resolve("shop.test") for _ in range(5)))
+        assert answers == [["192.0.2.7"]] * 5
+        assert asked == ["shop.test"], "one question for five connections"
+
+    asyncio.run(scenario())
+
+
+def test_dns_over_https_keeps_its_connection(monkeypatch):
+    import http.client
+
+    from leanpage.relay import _Https
+
+    opened = []
+
+    class Connection:
+        def __init__(self, host, port, timeout, context):
+            opened.append((host, port))
+
+        def request(self, method, path, body, headers):
+            self.path = path
+
+        def getresponse(self):
+            reply = type("Reply", (), {"status": 200})()
+            reply.read = lambda: b"answer:" + self.path.encode()
+            return reply
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Connection)
+    service = _Https("https://dns.test/dns-query?ct=1")
+    assert [service.ask(b"q") for _ in range(3)] == [b"answer:/dns-query?ct=1"] * 3
+    assert opened == [("dns.test", 443)], "one TLS connection for three questions"
+    service.close()
