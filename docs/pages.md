@@ -135,7 +135,7 @@ person's paths and timing as well, see [Like a person](#like-a-person-humanize).
 | `click(selector, button="left", count=1)` | Clicks once the element is visible. `count=2` double-clicks. On a page, `wait_navigation=True` also waits for the page the click leads to |
 | `hover(selector)` | Moves the mouse over it |
 | `type(selector, text, delay=0)` | Focuses the element and presses a key for every character, `delay` seconds apart. Characters a US keyboard lacks (Cyrillic, emoji) arrive as typed text without key events. `selector=None` types into whatever has the focus |
-| `press(selector, key)` | Presses a key or a combination: `"Enter"`, `"Tab"`, `"Escape"`, `"ArrowDown"`, `"Backspace"`, `"a"`, `"Control+a"`, `"Shift+Tab"`. `selector=None` presses on whatever has the focus |
+| `press(selector, key)` | Presses a key or a combination: `"Enter"`, `"Tab"`, `"Escape"`, `"ArrowDown"`, `"Backspace"`, `"a"`, `"Control+a"`, `"ControlOrMeta+a"` (Cmd on a Mac, Ctrl elsewhere), `"Shift+Tab"`. `selector=None` presses on whatever has the focus |
 | `fill(selector, value)` | Sets an input or textarea at once, as autofill does, with `input` and `change` events |
 | `select(selector, value)` | Chooses options of a `<select>`: by `value`, `label=` or `index=`; a list for a multiple select. Returns the chosen values |
 | `check(selector)`, `uncheck(selector)` | Makes a checkbox or radio button checked or not, clicking it if needed. A hidden styled input is clicked through its label |

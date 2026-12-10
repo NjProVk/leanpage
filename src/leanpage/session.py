@@ -33,7 +33,7 @@ from urllib.parse import urldefrag, urlencode, urlsplit
 
 from . import compat
 from .auto import needs_rendering
-from .blocking import CONSENT, FAST_RESOURCES, TRACKERS
+from .blocking import CONSENT, FAST_RESOURCES, TRACKERS, consent_cookies
 from .blocks import detect
 from .engine import Engine, create, engine_for_running_loop, spawn
 from .errors import (
@@ -131,6 +131,7 @@ _SESSION_OPTIONS = frozenset(
         "viewport",
         "impersonate",
         "auto_first",
+        "consent",
     }
 )
 _RENDER_ONLY = (
@@ -506,6 +507,7 @@ class AsyncSession:
         block_consent: bool = False,
         init_script=None,
         geo=None,
+        consent=None,
     ):
         self._mode = _mode(mode)
         # A person's input on open() pages, and a look around each page get() renders.
@@ -534,6 +536,9 @@ class AsyncSession:
         self._block_urls = _urls(block_urls)
         self._frames = _frames(frames)
         self._block_consent = bool(block_consent)
+        if consent not in (None, "reject"):
+            raise ValueError('consent takes "reject": Google and YouTube are told no up front')
+        self._consent = consent
         self._fresh = bool(fresh)
         # Hashes of addresses that may be in the browser's cache, oldest first.
         self._seen: dict[int, None] = {}
@@ -700,6 +705,14 @@ class AsyncSession:
                     await cdp.send(
                         "Storage.setCookies",
                         {"cookies": list(self._cookie_records), "browserContextId": context},
+                    )
+                if self._consent:  # Google's consent page never comes: the answer is there.
+                    await cdp.send(
+                        "Storage.setCookies",
+                        {
+                            "cookies": consent_cookies(self._consent, time.time()),
+                            "browserContextId": context,
+                        },
                     )
                 if self._geolocation is not None or self._auto_place["geolocation"]:  # A yes.
                     await cdp.send(

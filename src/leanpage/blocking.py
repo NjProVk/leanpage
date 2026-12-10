@@ -63,6 +63,40 @@ _CONSENT_HOSTS = (
     "uniconsent.com",
     "fundingchoicesmessages.google.com",
 )
+# consent="reject": the domains where Google asks for consent, as visitors from the EU, the
+# EEA, the UK and Switzerland see them, and YouTube. Google's search and YouTube take the
+# answer from one cookie, SOCS; "CAI" is the one for "Reject all".
+GOOGLE_CONSENT_DOMAINS = (
+    "google.com", "youtube.com",
+    "google.at", "google.be", "google.bg", "google.ch", "google.com.cy", "google.com.mt",
+    "google.co.uk", "google.cz", "google.de", "google.dk", "google.ee", "google.es",
+    "google.fi", "google.fr", "google.gr", "google.hr", "google.hu", "google.ie",
+    "google.is", "google.it", "google.li", "google.lt", "google.lu", "google.lv",
+    "google.nl", "google.no", "google.pl", "google.pt", "google.ro", "google.se",
+    "google.si", "google.sk",
+)  # fmt: skip
+GOOGLE_REJECT_ALL = "CAI"
+
+
+def consent_cookies(answer: str, now: float) -> list[dict]:
+    """The cookies that give Google `answer` ("reject") before it asks, for Storage.setCookies."""
+    if answer != "reject":
+        return []
+    expires = now + 390 * 86400  # As long as Google keeps the answer itself: 13 months.
+    return [
+        {
+            "name": "SOCS",
+            "value": GOOGLE_REJECT_ALL,
+            "domain": f".{domain}",
+            "path": "/",
+            "secure": True,
+            "sameSite": "Lax",
+            "expires": expires,
+        }
+        for domain in GOOGLE_CONSENT_DOMAINS
+    ]
+
+
 CONSENT: tuple[str, ...] = tuple(
     pattern for host in _CONSENT_HOSTS for pattern in (f"*://{host}/*", f"*://*.{host}/*")
 )

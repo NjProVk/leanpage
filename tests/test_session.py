@@ -342,3 +342,25 @@ def test_init_scripts_and_local_storage_in_the_state_file(tmp_path):
         assert kept["origins"][0]["localStorage"] == [["token", "new"]], "as the page left it"
 
     run(scenario)
+
+
+def test_consent_reject_answers_google_before_it_asks():
+    async def scenario(origin):
+        async with AsyncSession(consent="reject") as session:
+            await session.get(origin.url("/"))
+            told = {
+                cookie["domain"]: cookie["value"]
+                for cookie in await session.get_cookies()
+                if cookie["name"] == "SOCS"
+            }
+            assert told[".google.de"] == told[".google.com"] == told[".youtube.com"] == "CAI"
+            assert ".google.co.uk" in told and ".google.ch" in told
+            async with await session.open(origin.url("/")) as page:
+                assert await page.evaluate("1 + 1") == 2  # Pages share the answer.
+        async with AsyncSession() as session:
+            await session.get(origin.url("/"))
+            assert not [c for c in await session.get_cookies() if c["name"] == "SOCS"]
+        with pytest.raises(ValueError, match="consent takes"):
+            AsyncSession(consent="accept")
+
+    run(scenario)

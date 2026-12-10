@@ -87,6 +87,7 @@ Session(
     frames=True,
     block_consent=False,
     init_script=None,
+    consent=None,
 )
 ```
 
@@ -127,6 +128,7 @@ Session(
 | `auto_first` | How `mode="auto"` reads a page first: `"http"` (without a tab, the default where curl_cffi is installed) or `"raw"` (through a tab). See [speed.md](speed.md#auto-mode). |
 | `frames` | `False`: the frames of a page are never loaded; `"same-site"`: only those of the page's own site. Default `True`. Only `get()`; see [Frames and banners](#frames-and-banners). |
 | `block_consent` | `True`: the scripts of cookie-consent platforms are never loaded, so no banner covers the page. See [Frames and banners](#frames-and-banners). |
+| `consent` | `"reject"`: Google and YouTube are told "Reject all" before they ask, so their consent page never comes instead of the results. See [Google's consent page](#googles-consent-page). |
 | `init_script` | JavaScript, or a list of scripts, run in every document before the page's own scripts, in `get()` pages and in pages from `open()`. A request can add its own. |
 | `impersonate` | Accepted and ignored, so that `curl_cffi` code runs unchanged. This is a real Chromium. |
 
@@ -422,6 +424,25 @@ Cookiebot, Didomi, Usercentrics, Quantcast, TrustArc, Sourcepoint, Iubenda, Cook
 Osano and others) the way `block_urls` does, in Chromium itself. Without them there is no
 banner over the page, its screenshot and its text. A site that shows nothing until consent
 is given then shows nothing.
+
+### Google's consent page
+
+From addresses in the EU, the EEA, the UK and Switzerland, Google and YouTube send a first
+visit to `consent.google.com` instead of the results: a page of its own, not a banner, so
+`block_consent` does not touch it. `consent="reject"` answers before Google asks: every new
+browser context of the session gets the cookie Google keeps the answer "Reject all" in
+(`SOCS`), for `google.com`, `youtube.com` and Google's domains in those countries, with one
+call to the browser. Requests, pages from `open()` and mode="http" share it; nothing else
+changes.
+
+```python
+with Session(proxy=german_proxy, consent="reject") as session:
+    results = session.get("https://www.google.de/search?q=leanpage")
+```
+
+The cookie's format is Google's own and may change. A response that still came from the
+consent page has an address that starts with `https://consent.`; answering it on a page
+from `open()` keeps the cookie Google sets, and `state=` keeps it between runs.
 
 ## A static cache
 

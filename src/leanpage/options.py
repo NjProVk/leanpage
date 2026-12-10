@@ -104,6 +104,7 @@ class SessionOptions(TypedDict, total=False):
     geolocation: tuple[float, float]
     auto_first: Literal["http", "raw"] | None
     geo: Literal["auto"] | None
+    consent: Literal["reject"] | None
     frames: bool | Literal["same-site"]
     block_consent: bool
     init_script: str | Sequence[str]

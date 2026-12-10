@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `consent="reject"`: Google and YouTube are told "Reject all" before they ask, so their
+  consent page, which addresses in the EU, the UK and Switzerland get instead of the
+  results, never comes.
+- `"ControlOrMeta+a"` in `press()`: Cmd on a Mac, Ctrl elsewhere.
+
+### Fixed
+
+- macOS: Chromium's crash handler, which leaves the browser's process group, outlived the
+  browser and wrote into the profile after it was removed, and profiles were left behind.
+  It is found and ended now, and a profile is removed once every process of the browser
+  has ended. The watchdog that cleans up after a killed Python works on macOS too.
+- macOS: shortcuts such as Cmd+A, Cmd+C and Alt+Backspace did nothing; Chrome there needs
+  the editing command named with the key, and gets it now.
+
 ## 0.8.0
 
 ### Added
