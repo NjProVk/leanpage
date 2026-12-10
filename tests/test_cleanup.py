@@ -217,7 +217,7 @@ def test_killed_process_leaves_nothing(how):
         assert profile.is_dir() and tree_alive(pid, profile)
         getattr(process, how)()  # SIGKILL / SIGTERM on POSIX, TerminateProcess on Windows.
         process.wait(10)
-        if sys.platform.startswith("linux"):
+        if sys.platform.startswith("linux") or sys.platform == "darwin":
             assert_gone(pid, profile, patience=8)  # The watchdog does both, unaided.
             return
         # Elsewhere the OS kills the tree (Windows job object); the next start sweeps the profile.

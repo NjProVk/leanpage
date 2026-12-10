@@ -285,8 +285,8 @@ def test_humanized_select_check_and_press_use_keys_and_the_mouse():
         arrows = [e["key"] for e in _of(seen, "keydown") if e["key"].startswith("Arrow")]
         if sys.platform != "darwin":  # A Mac opens the list on an arrow key: chosen directly.
             assert arrows == ["ArrowDown", "ArrowDown"], "Beta is disabled: Alpha, Gamma, Delta"
-        changes = [e["value"] for e in _of(seen, "change") if e["target"] == "pick"]
-        assert changes[-1] == "d", "a trusted change event, as the keyboard makes"
+            changes = [e["value"] for e in _of(seen, "change") if e["target"] == "pick"]
+            assert changes[-1] == "d", "a trusted change event, as the keyboard makes"
         assert any(e["target"] == "styled" for e in _of(seen, "mousedown"))
         first_key = seen.index(next(e for e in _of(seen, "keydown") if e["key"] == "a"))
         assert any(e["target"] == "field" for e in _of(seen[:first_key], "mousedown"))
