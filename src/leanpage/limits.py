@@ -130,3 +130,52 @@ def default_pages() -> int:
     quota, memory = cgroup_limits()
     cpus = host_cpus()
     return pages_for(cpus if quota is None else min(cpus, quota), memory)
+
+
+def memory_left(root: Path | None = None, own: str | None = None) -> tuple[int, int] | None:
+    """(bytes still free, bytes in all) for this process: its cgroup's limit and use on
+    Linux when one is set, else the machine's; None where the system does not say."""
+    if sys.platform.startswith("linux") or root is not None:
+        root = ROOT if root is None else root
+        if own is None:
+            own = _read(Path("/proc/self/cgroup")) or ""
+        path = next(
+            (line.split(":", 2)[2] for line in own.splitlines() if line.startswith("0::")), None
+        )
+        if path is not None:
+            folder = root / path.lstrip("/")
+            limit, used = _read(folder / "memory.max"), _read(folder / "memory.current")
+            if limit and used and limit.strip().isdigit() and used.strip().isdigit():
+                total = int(limit)
+                if total < _UNLIMITED:
+                    return max(total - int(used), 0), total
+        info = _read(root.parents[2] / "proc" / "meminfo") or ""  # /sys/fs/cgroup: /proc
+        fields = dict(
+            (line.split(":")[0], int(line.split()[1]) * 1024)
+            for line in info.splitlines()
+            if line.count(":") == 1 and line.split()[1:2] and line.split()[1].isdigit()
+        )
+        if "MemAvailable" in fields and "MemTotal" in fields:
+            return fields["MemAvailable"], fields["MemTotal"]
+        return None
+    if sys.platform == "win32":
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_ulong),
+                ("load", ctypes.c_ulong),
+                ("total", ctypes.c_ulonglong),
+                ("available", ctypes.c_ulonglong),
+                ("page_total", ctypes.c_ulonglong),
+                ("page_available", ctypes.c_ulonglong),
+                ("virtual_total", ctypes.c_ulonglong),
+                ("virtual_available", ctypes.c_ulonglong),
+                ("extended", ctypes.c_ulonglong),
+            ]
+
+        status = Status()
+        status.length = ctypes.sizeof(Status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.available), int(status.total)
+    return None

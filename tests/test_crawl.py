@@ -170,7 +170,7 @@ def test_a_crawl_follows_chosen_links_with_options_per_address():
         chosen = await crawled(origin, follow='a[href^="/site/a"]')
         assert sorted(paths(chosen)) == ["/site/", "/site/a", "/site/a/deep"]
         ruled = await crawled(origin, rules={"*/site/a": {"mode": "status"}})
-        modes = {path: response.mode for path, (_, response) in zip(paths(ruled), ruled)}
+        modes = {path: response.mode for path, (_, response) in zip(paths(ruled), ruled, strict=True)}
         assert modes["/site/a"] == "status" and modes["/site/b"] == "raw"
         assert "/site/a/deep" not in modes, "a status read has no links to follow"
         tidy = await crawled(origin, sitemaps=True, max_depth=0, ignore_params=["x"])

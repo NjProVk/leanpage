@@ -518,12 +518,12 @@ class AsyncSession:
         if geo not in (None, "auto"):
             raise ValueError('geo takes "auto": timezone, language and location of the proxy')
         # What is taken from where each proxy sends from, asked once per proxy.
-        self._auto = {
+        self._auto_place = {
             "timezone": timezone == "auto" or (geo == "auto" and timezone is None),
             "locale": locale == "auto" or (geo == "auto" and locale is None),
             "geolocation": geolocation == "auto" or (geo == "auto" and geolocation is None),
         }
-        if self._auto["timezone"]:
+        if self._auto_place["timezone"]:
             timezone = "auto"
         if locale == "auto":
             locale = None
@@ -594,7 +594,7 @@ class AsyncSession:
         self._relays: dict[Proxy | None, Relay] = {}
         # Responses and the bytes they brought: in all, per mode and per proxy.
         self._traffic: dict = {"requests": 0, "received": 0, "modes": Counter(), "proxies": {}}
-        self._auto_zone = any(self._auto.values())  # Something is asked per proxy.
+        self._auto_zone = any(self._auto_place.values())  # Something is asked per proxy.
         # mode="auto": (host, first path segment) -> whether its pages needed rendering.
         self._rendered_hosts: dict[tuple[str, str], bool] = {}
         self._zones: dict[Proxy | None, dict] = {}  # "auto": where each proxy sends from.
@@ -701,7 +701,7 @@ class AsyncSession:
                         "Storage.setCookies",
                         {"cookies": list(self._cookie_records), "browserContextId": context},
                     )
-                if self._geolocation is not None or self._auto["geolocation"]:  # A yes.
+                if self._geolocation is not None or self._auto_place["geolocation"]:  # A yes.
                     await cdp.send(
                         "Browser.grantPermissions",
                         {"permissions": ["geolocation"], "browserContextId": context},
@@ -1263,13 +1263,13 @@ class AsyncSession:
         """(persona, geolocation or None) as "auto" asks them for `proxy`."""
         place = await self._place_for(engine, proxy)
         changes = {}
-        if self._auto["timezone"] and place.get("timezone"):
+        if self._auto_place["timezone"] and place.get("timezone"):
             changes["timezone"] = place["timezone"]
-        if self._auto["locale"] and LOCALES.get(place.get("country", "")):
+        if self._auto_place["locale"] and LOCALES.get(place.get("country", "")):
             changes["locale"] = LOCALES[place["country"]]
         if changes:
             persona = replace(persona or Persona(), **changes)
-        geolocation = place.get("coords") if self._auto["geolocation"] else None
+        geolocation = place.get("coords") if self._auto_place["geolocation"] else None
         return persona, geolocation
 
     async def _zone_for(self, engine: Engine, proxy: Proxy | None) -> str | None:
@@ -1482,7 +1482,7 @@ class AsyncSession:
 
     async def _many(self, urls, concurrency, method, return_exceptions, options):
         if concurrency is None:
-            concurrency = self._attach().options.max_pages
+            concurrency = self._attach().max_pages
         if concurrency < 1:
             raise ValueError("concurrency must be at least 1")
         source = enumerate(urls)
@@ -1659,7 +1659,7 @@ class AsyncSession:
             self._http.hold(context)
             held.append(context)
             identity = await engine.identity()
-            if engine.tabs >= engine.options.max_pages:
+            if engine.tabs >= engine.max_pages:
                 engine._evict()  # A parked tab makes room, as for a request.
             created = await create(
                 cdp,

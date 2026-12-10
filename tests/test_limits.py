@@ -103,3 +103,66 @@ def test_the_default_reads_the_container(monkeypatch):
     assert Options().max_pages == 8
     monkeypatch.setenv("LEANPAGE_MAX_PAGES", "5")
     assert Options().max_pages == 5, "the environment still decides when it is set"
+
+
+def test_memory_left_reads_the_cgroup_or_the_machine(tmp_path):
+    from leanpage.limits import memory_left
+
+    cgroup = tmp_path / "sys" / "fs" / "cgroup"
+    (cgroup / "app").mkdir(parents=True)
+    (cgroup / "app" / "memory.max").write_text("2147483648\n")
+    (cgroup / "app" / "memory.current").write_text("1610612736\n")
+    assert memory_left(cgroup, "0::/app\n") == (536870912, 2147483648)
+    (cgroup / "app" / "memory.max").write_text("max\n")
+    (tmp_path / "proc").mkdir()
+    (tmp_path / "proc" / "meminfo").write_text("MemTotal: 1000 kB\nMemAvailable: 600 kB\n")
+    assert memory_left(cgroup, "0::/app\n") == (600 * 1024, 1000 * 1024)
+
+
+def test_an_adaptive_limit_follows_the_memory_left():
+    import asyncio
+    from dataclasses import replace
+
+    from leanpage import engine as engine_module
+
+    async def scenario():
+        async def settle():  # The slot taken away, and the task that took it done.
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+        engine = engine_module.Engine(asyncio.get_running_loop())
+        engine.options = replace(engine.options, max_pages=2, adaptive=True)
+        engine._capacity = 2
+        engine.slots = engine_module._Slots(2, engine._returned)
+        await engine.slots.acquire()
+        await engine.slots.acquire()
+        plenty, short = (8 << 30, 16 << 30), (100 << 20, 16 << 30)
+        engine.waiting = 3
+        for _ in range(5):
+            engine._adjust(plenty)
+        assert engine.max_pages == 4, "up to twice max_pages while requests wait"
+        engine._adjust(short)
+        await settle()
+        assert engine.max_pages == 3 and engine.in_use == 2, "a free slot taken away"
+        engine.waiting = 0
+        engine._adjust(short)
+        await settle()
+        assert engine.max_pages == 2
+        engine._adjust(short)  # Both slots busy: the next one that comes back goes.
+        assert engine.max_pages == 2
+        engine.slots.release()
+        await settle()
+        assert engine.max_pages == 1 and engine.in_use == 1
+        engine._adjust(None)  # The system does not say: nothing changes.
+        assert engine.max_pages == 1
+
+    asyncio.run(scenario())
+
+    saved = engine_module._options
+    try:
+        engine_module.configure(max_pages="auto")
+        assert engine_module.options().adaptive and engine_module.options().max_pages >= 1
+        engine_module.configure(max_pages=3)
+        assert not engine_module.options().adaptive
+    finally:
+        engine_module._options = saved

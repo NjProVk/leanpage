@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from . import compat
 from .chromium import Chromium
 from .errors import BrowserClosedError, LeanpageError
+from .limits import TAB_MB
 
 log = logging.getLogger("leanpage")
 
@@ -162,6 +163,10 @@ class Options:
     browser_url: str | None = field(
         default_factory=lambda: os.environ.get("LEANPAGE_BROWSER_URL") or None
     )
+    # max_pages="auto": the limit follows the memory left, from max_pages to twice as many.
+    adaptive: bool = field(
+        default_factory=lambda: os.environ.get("LEANPAGE_MAX_PAGES", "").strip() == "auto"
+    )
 
 
 _options: Options | None = None
@@ -181,6 +186,8 @@ def configure(**changes) -> None:
                 requests queue. Default: the CPU count, between 2 and 8; in a container
                 its CPU quota counts, and a memory limit allows one tab per 250 MB
                 above 300 MB.
+                "auto": that number to start with, then fewer while memory runs short
+                and more, up to twice as many, while requests wait and memory allows.
                 Environment: LEANPAGE_MAX_PAGES.
     executable  path to Chrome/Chromium/Edge. Default: found automatically.
                 Environment: LEANPAGE_EXECUTABLE.
@@ -217,6 +224,12 @@ def configure(**changes) -> None:
         raise TypeError(f"Unknown engine option(s): {', '.join(sorted(unknown))}")
     if "args" in changes:
         changes["args"] = tuple(changes["args"])
+    if changes.get("max_pages") == "auto":
+        from .limits import default_pages
+
+        changes |= {"max_pages": default_pages(), "adaptive": True}
+    elif "max_pages" in changes:
+        changes["adaptive"] = False
     updated = replace(options(), **changes)
     if updated.max_pages < 1 or updated.tab_ttl < 0:
         raise ValueError("max_pages must be positive and tab_ttl not negative")
@@ -280,6 +293,8 @@ _MEASURABLE = sys.platform == "win32" or sys.platform.startswith("linux")
 # time, so that a page kept open for hours does not hold up requests again and again.
 _LONGEST_PAUSE = 3600.0
 
+_ADAPT_EVERY = 1.0  # Seconds between looks at the memory, with max_pages="auto".
+
 
 class _Slots(asyncio.Semaphore):
     """The engine's tab slots. Sessions give them back directly; the engine hears of it."""
@@ -340,10 +355,63 @@ class Engine:
         self._drained: asyncio.Event | None = None  # Set when the last busy slot came back.
         self._failures = 0  # Replacements put off in a row.
         self._next_try = 0.0
+        self._shrinking: asyncio.Task | None = None  # max_pages="auto" taking a slot away.
+        self._adapting: asyncio.Task | None = None
 
     @property
     def alive(self) -> bool:
         return self.cdp is not None and not self.cdp._closed
+
+    @property
+    def max_pages(self) -> int:
+        """Tabs at once now: max_pages, or what max_pages="auto" made of it."""
+        return self._capacity
+
+    def _grow(self) -> None:
+        self._capacity += 1
+        asyncio.Semaphore.release(self.slots)  # A slot more; not one given back.
+
+    def _shrink(self) -> None:
+        """One slot fewer, taken as soon as one is free: no load is cut short."""
+        if self._shrinking is not None:
+            return
+
+        async def take() -> None:
+            await asyncio.Semaphore.acquire(self.slots)
+            self._capacity -= 1
+
+        self._shrinking = asyncio.ensure_future(take())
+        self._shrinking.add_done_callback(self._shrunk)
+
+    def _shrunk(self, task: asyncio.Task) -> None:
+        self._shrinking = None
+        if not task.cancelled():
+            task.exception()
+
+    def _adjust(self, left: tuple[int, int] | None) -> None:
+        """One look at the memory left, for max_pages="auto"."""
+        if left is None or not (self.in_use or self.waiting):
+            return
+        available, total = left
+        tab = TAB_MB << 20
+        if available < max(2 * tab, total // 10):
+            if self._capacity > 1:
+                self._shrink()
+        elif (
+            self.waiting
+            and available > 4 * tab
+            and self._capacity < 2 * self.options.max_pages
+            and self._shrinking is None
+        ):
+            self._grow()
+
+    async def _adapt(self) -> None:
+        from .limits import memory_left
+
+        while True:
+            await asyncio.sleep(_ADAPT_EVERY)
+            if self.alive:
+                self._adjust(await asyncio.to_thread(memory_left))
 
     @property
     def in_use(self) -> int:
@@ -390,6 +458,8 @@ class Engine:
             self.generation += 1
             # The requests that hold a slot now are the first ones this browser loads.
             self.since_start = self.in_use
+            if self.options.adaptive and self._adapting is None:
+                self._adapting = asyncio.ensure_future(self._adapt())
             return cdp
 
     @staticmethod
@@ -437,6 +507,9 @@ class Engine:
         if self._reaper:
             self._reaper.cancel()
             self._reaper = None
+        if self._adapting is not None:
+            self._adapting.cancel()
+            self._adapting = None
         for tabs in self.parked.values():
             for tab in tabs:
                 tab.closed = True  # Gone with its Chromium; nothing to send.
@@ -605,7 +678,7 @@ class Engine:
             if tab is not None and tab.reusable:
                 self.tabs_reused += 1
                 return tab
-        if self.tabs >= self.options.max_pages:
+        if self.tabs >= self._capacity:
             self._evict()  # Never more renderers than max_pages: a parked one makes room.
         tab = make()
         self.tabs += 1
@@ -772,7 +845,7 @@ class Engine:
             "open_tabs": self.in_use,
             "idle_tabs": sum(len(tabs) for tabs in self.parked.values()),
             "queued": self.waiting,
-            "max_pages": self.options.max_pages,
+            "max_pages": self._capacity,
             "pages_loaded": self.pages,
             "pages_since_start": self.since_start,
             "chromium_starts": self.generation,

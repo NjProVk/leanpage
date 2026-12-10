@@ -445,7 +445,7 @@ async def crawl(
     if max_depth is not None and max_depth < 0:
         raise ValueError("max_depth cannot be negative")
     if concurrency is None:
-        concurrency = session._attach().options.max_pages
+        concurrency = session._attach().max_pages
     if concurrency < 1:
         raise ValueError("concurrency must be at least 1")
     start = normal(session._address(start), drop)
