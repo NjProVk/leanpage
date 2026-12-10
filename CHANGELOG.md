@@ -4,18 +4,74 @@
 
 ### Added
 
+Input like a person's:
+
 - `humanize=True`, for a session, an `AsyncBrowser`, one page or one call: input with a
   person's paths and timing. The mouse travels to an element along a slightly bent path,
   slow at both ends, and stops on a spot around its middle; buttons and keys stay down for a
-  moment; typing has an uneven rhythm and clicks into the field first; elements are scrolled
-  to with the wheel. Off by default, and without it input is as quick as before. See
+  moment; typing has an uneven rhythm and clicks into the field first; selects are worked
+  with the arrow keys; elements are scrolled to with the wheel, inside frames too. Off by
+  default, and without it input is as quick as before. `seed=` makes the paths repeat. See
   docs/pages.md.
 - `get(url, humanize=True)` looks around a rendered page with the mouse and the wheel for one
   to three seconds before reading it; nothing is clicked or typed. Also
   `leanpage get --humanize`, and for `fetch` and `crawl`. See docs/sessions.md.
 - `key_down()` and `key_up()` hold a key until it is let go: a held modifier goes with the
   clicks and keys that follow, and a held key pressed again repeats. `mouse_down()`,
-  `mouse_up()` and `mouse_move()` do the same for mouse buttons, for drags.
+  `mouse_up()` and `mouse_move()` do the same for mouse buttons, for drags and HTML drag and
+  drop.
+
+Pages:
+
+- `shadow_dom=True` puts open shadow roots into the HTML, in their hosts' place with their
+  slots filled, so `css()`, `markdown()` and `extract=` see web components' content.
+- `scroll="end"` or a number of screens: the page is scrolled before it is read, for feeds
+  that load more at the bottom. `collect=` keeps what a selector matches at every screen in
+  `response.collected`, for lists that drop the rows they have scrolled past.
+- `mobile=True`: Chrome on an Android phone, with its screen, touch, User-Agent and client
+  hints. `geolocation=(latitude, longitude)` tells pages where they are.
+- Selectors beyond CSS for live pages and frames: `text=Log in`, `role=button[name="Save"]`,
+  `xpath=//a`.
+- `page.outline()`: a short list of the elements a page offers, with refs (`@e3`) that work
+  as selectors, for agents.
+- `response.timings`: seconds queued, getting the tab ready, navigating, waiting, looking
+  around and reading, and whether the tab was reused. `leanpage.stats()` counts
+  `tabs_created` and `tabs_reused`.
+
+Sites and data:
+
+- `session.site_urls()` and `leanpage sitemap URL`: a site's addresses from its sitemaps
+  (robots.txt, indexes, gzip) and links, without rendering.
+- `crawl(sitemaps=True)` starts from the sitemaps too; `crawl(checkpoint="crawl.jsonl")`
+  continues a crawl that was stopped. `--sitemaps` and `--checkpoint` on the command line.
+- `markdown()` gains `max_chars`, `chunks` (for RAG), `query` (BM25 ranking) and
+  `references`.
+- `extract=` takes a pydantic model; `suggest_spec()` asks a language model, through a
+  function you pass, for a spec once and checks it against the page.
+- `ChangeWatch` and `leanpage watch FILE`: conditional requests (a 304 costs no body) and
+  change reports with a short diff.
+
+For agents, services and other tools:
+
+- `leanpage mcp`: a Model Context Protocol server (revision 2026-07-28 and earlier ones)
+  with tools to fetch, extract, list links, take screenshots and work a live page. Private
+  addresses are refused and hidden text is left out. See docs/mcp.md.
+- `leanpage serve` answers Firecrawl's v2 API: `POST /v2/scrape`, `POST /v2/crawl` with
+  `GET`/`DELETE /v2/crawl/<id>`, and `POST /v2/map`. Firecrawl's SDKs work with the
+  server's address and token. See docs/serve.md.
+- `leanpage.integrations`: a Scrapy download handler (`leanpage[scrapy]`), LangChain and
+  LlamaIndex loaders (`leanpage[langchain]`, `leanpage[llamaindex]`), and OpenTelemetry spans
+  per request (`leanpage[otel]`). See docs/integrations.md.
+- `configure(browser_url=...)` (or `LEANPAGE_BROWSER_URL`): use a browser that runs
+  elsewhere, such as Browserless, Steel or a Chrome in another container, instead of
+  starting one.
+- `leanpage install` supports Linux ARM64; `leanpage install --shell` installs
+  chrome-headless-shell, whose fingerprint differs from Chrome's.
+- The Docker image builds for linux/amd64 and linux/arm64. A documentation site, recipes for
+  Celery, arq, RQ and FastAPI, a migration guide from Playwright, Scrapling and Crawl4AI, a
+  Kubernetes example, llms.txt and a skill for coding agents.
+- Typed `SessionOptions` and `ManyOptions`: editors complete `Session(...)`, `map()` and
+  `stream()` options.
 
 ### Changed
 
@@ -23,6 +79,42 @@
   with the Shift flag set but without the Shift key.
 - A mouse button that is down reports a pressure of 0.5, as a mouse does, instead of 0, and
   the mouse goes to whole pixels.
+- `mode="auto"` renders the document its raw read brought instead of downloading it again:
+  one download through the proxy, one visit as the site sees it.
+- Blocked URL patterns are dropped by Chromium itself, without a pause and a round trip
+  each; tracker blocking in fast mode costs nothing per request.
+- Byte counting reads Chromium's small per-chunk and per-request events only, not the
+  response headers of every request.
+- `wait_for` and `stop_when` are answered by the page the moment the element appears,
+  instead of being asked every 25 or 50 ms.
+- `import leanpage` no longer loads websockets, urllib.request and http.client; they load
+  when a browser starts. A second Chromium start in a process reads the User-Agent profile
+  from memory, and the temp folder is swept at most once an hour.
+- Pages of the Browser API through a proxy with a login pause only their documents. Its
+  Chromium starts without the background services the session engine already went
+  without (translation, hints, media discovery, autofill, certificate lists).
+- The default `max_pages` follows a container's cgroup CPU quota and memory limit.
+- `response.headers["Content-Type"]` works in any case, as in requests and httpx.
+- `stream()`, `map()` and `crawl()` wait for a slow reader instead of piling up pages.
+- The static cache counts the memory its entries take, and a proxy pool picks the next
+  proxy without walking all of them. Past 10,000 addresses only addresses seen before are
+  asked for fresh, not every request.
+- Chromium gets 60 s to start, and when it dies on its own its last log lines are written to
+  the log before its profile is removed.
+- Python 3.14 is supported.
+
+### Fixed
+
+- `leanpage serve` without a token accepted requests from any web page the user had open
+  (a plain-text POST needs no CORS preflight). Requests that carry an Origin header are
+  refused now.
+- `mode="http"` requests running at the same time counted each other's bytes in
+  `transferred`, `stats()` and `max_bytes`.
+- A raw response larger than about 48 MB closed the connection to Chromium and failed every
+  session's requests. Bodies are read in parts now.
+- The SOCKS relay dropped no client that said nothing, kept every name it looked up, and on
+  Linux served other users' connections. It times the handshake out, remembers at most
+  10,000 names and refuses connections of other users.
 
 ## 0.5.2
 

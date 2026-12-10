@@ -199,16 +199,23 @@ call: `page.click("#go", humanize=False)`. With it:
 - A button stays down for 50 to 130 ms, after a short pause to aim. Keys stay down for 30 to
   200 ms, and the pauses between them vary around 0.12 s, longer after a word; `delay=` sets
   that average.
-- `type()` gives the field the focus with a click, unless it has it already, and types at the
-  end of what it holds.
+- `type()` and `press()` give a field the focus with a click, unless it has it already, and
+  type at the end of what it holds; buttons and links get the focus as from the Tab key, so
+  that nothing is clicked.
+- `select()` reaches an option of a closed select with the arrow keys, past disabled ones, so
+  the page gets the input and change events a keyboard makes (on Windows and Linux; on a Mac,
+  where arrows open the list, the value is set directly). `check()` of a hidden, styled
+  checkbox clicks its label with the mouse.
 - Elements are scrolled to with the wheel, a few notches of 100 pixels at a time, until they
-  are well inside the window; `scroll(dy=...)` turns the wheel too. When the wheel cannot bring
-  an element into view (it is in a box that scrolls on its own, off to a side, or in a frame),
-  it is scrolled into view directly.
+  are well inside the window; `scroll(dy=...)` turns the wheel too, over the frame it is
+  called on. When the wheel cannot bring an element into view (it is in a box that scrolls on
+  its own, off to a side, or in a frame), it is scrolled into view directly.
+- A move that falls behind, on a busy page, keeps its pause instead of going out in a burst
+  with the others. With the session's `seed=` the same paths and pauses come every run.
 
 It takes time: a click about half a second, typing about five characters a second, scrolling
 far down a long page a few seconds. Without it nothing changes and input is as quick as before.
-`fill()` and `select()` set their values directly either way, as autofill does.
+`fill()` sets its value directly either way, as autofill does.
 
 `humanize` changes how input looks to the page. Whether a site's bot protection lets a visit
 through also depends on the address, the browser and much else.

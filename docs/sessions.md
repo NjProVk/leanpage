@@ -79,6 +79,9 @@ Session(
     static_cache=None,
     dns=None,
     humanize=False,
+    shadow_dom=False,
+    mobile=False,
+    geolocation=None,
 )
 ```
 
@@ -112,6 +115,9 @@ Session(
 | `static_cache` | `True`, or a `StaticCache` several sessions share: scripts, styles, fonts and images that never change are served from memory. See [A static cache](#a-static-cache). |
 | `dns` | DNS servers to look names up with instead of the system's: `"1.1.1.1"`, a list, or DNS over HTTPS, `"https://.../dns-query"`. See [proxies.md](proxies.md#dns-servers-of-your-own). |
 | `humanize` | `True`: pages from `open()` get a person's mouse paths and typing (see [pages.md](pages.md#like-a-person-humanize)), and every page `get()` renders is looked around with the mouse and the wheel before it is read. See [Looking around first](#looking-around-first). |
+| `shadow_dom` | `True`: every rendered page is read with its open shadow roots. See [Shadow DOM, scrolling, phones](#shadow-dom-scrolling-phones). |
+| `mobile` | `True`: Chrome on an Android phone: its screen, touch, User-Agent and client hints. Not with `mode="http"`. |
+| `geolocation` | `(latitude, longitude)` that `navigator.geolocation` answers with, the permission given. |
 | `impersonate` | Accepted and ignored, so that `curl_cffi` code runs unchanged. This is a real Chromium. |
 
 ## Requests
@@ -138,6 +144,9 @@ response = session.request("GET", url, ...)
 | `capture` | URL patterns (`*` wildcards) of the page's own requests whose responses to keep in `response.captured`. See [The page's own API calls](#the-pages-own-api-calls). |
 | `extract` | A spec of the fields to pick from the page; the result is `response.data`. See [parsing.md](parsing.md). |
 | `humanize` | Look around the page with the mouse and the wheel before reading it, or not, whatever the session says. See [Looking around first](#looking-around-first). |
+| `shadow_dom` | `True`: open shadow roots go into the HTML in their hosts' place, slots filled. See [Shadow DOM, scrolling, phones](#shadow-dom-scrolling-phones). |
+| `scroll` | `"end"`, or a number of screens to scroll down before the page is read. |
+| `collect` | A CSS selector: the HTML of what it matches at every screen, once each, in `response.collected`. |
 
 A `post` is a real browser navigation with that method and body, and `json=` is written as a
 page's script writes it with `JSON.stringify`. The URL must be `http` or `https`. `wait_for`,
@@ -448,6 +457,29 @@ reading the page, and the visit is cut short to fit. In raw, status and http mod
 page: `humanize` from the session does nothing there, and asked for one request it raises
 `ValueError`. With `mode="auto"` a request with `humanize=True` is rendered.
 
+## Shadow DOM, scrolling, phones
+
+```python
+cards = session.get(url, shadow_dom=True)                 # web components' content in the HTML
+feed = session.get(url, scroll="end")                     # until the page stops growing
+rows = session.get(url, scroll="end", collect=".row")     # rows a long list drops, kept
+phone = Session(mobile=True, geolocation=(52.52, 13.405)) # an Android phone in Berlin
+```
+
+`outerHTML` leaves shadow roots out. With `shadow_dom=True` every open shadow root is put
+where its host is, with the light children in their slots, as the page shows them; closed
+shadow roots stay out.
+
+`scroll="end"` scrolls a screen at a time and waits a moment after each, so that what loads
+at the bottom arrives; it stops when the page no longer grows, after 40 screens, or a second
+before the timeout. A number scrolls that many screens. With `humanize` the wheel turns.
+`collect=` keeps the HTML of what matches at every screen.
+
+`mobile=True` gives pages the screen, touch and pixel ratio of a phone and the User-Agent and
+client hints of Chrome on Android; pages without a viewport tag lay themselves out 980 pixels
+wide, as on a phone. In `mode="http"` it raises `ValueError`: that mode sends desktop Chrome's
+request. `geolocation=` answers `navigator.geolocation` with that place, the permission given.
+
 ## Timeouts
 
 `timeout` covers one attempt, from taking a tab to the page being ready.
@@ -488,6 +520,8 @@ if not response.complete:
 | `title` | The page's `<title>`, as a browser tab shows it, or `None`: for JSON, in status mode, and for pages without one. |
 | `data` | What an `extract` spec found. |
 | `captured` | The page's own responses that matched `capture`. |
+| `collected` | With `collect`: the HTML of each match, in order, also of rows the page dropped meanwhile. |
+| `timings` | Browser modes: seconds `queued` for a tab, getting the `tab` ready, on the `navigate` step, on the `wait`, `looking` around (humanize, scroll) and on the `read`; `reused_tab` says whether an earlier request's tab served it. |
 | `links()`, `meta`, `json_ld()`, `tables()`, `markdown()` | Links, metadata, structured data, tables and readable Markdown of the page. See [parsing.md](parsing.md). |
 | `is_success`, `is_redirect`, `is_error` | Status 2xx; a 3xx with a `location`; 4xx or 5xx. |
 | `json(**options)` | `text` parsed as JSON; options go to `json.loads`. |
@@ -628,6 +662,7 @@ leanpage.configure(max_pages=4, temp_dir="/var/tmp/leanpage")
 | `sandbox` | `LEANPAGE_SANDBOX=0` | `False` starts Chromium with `--no-sandbox`. Default: on, except as root on Linux where Chromium cannot start with it. |
 | `headless` | | `False` shows a window. Needs a display. |
 | `args` | | Extra Chromium command-line switches. |
+| `browser_url` | `LEANPAGE_BROWSER_URL` | A browser that runs elsewhere, used instead of starting one: `ws://...` or `http://host:9222`. Sessions open their own contexts there and leave the browser running. A SOCKS login, SOCKS4a and `dns=` need the local relay, which such a browser cannot reach. |
 
 Settings apply to the next Chromium start. Call `configure` before the first request.
 
@@ -639,7 +674,8 @@ Settings apply to the next Chromium start. Call `configure` before the first req
 ```
 
 `open_tabs` are loading now, `idle_tabs` are emptied and waiting for their session's next
-request. A `chromium_starts` above 1 means Chromium died and was replaced. The list is empty
+request. `tabs_created` and `tabs_reused` count tabs started and requests served by a tab an
+earlier request emptied: the second saves starting a renderer each time. A `chromium_starts` above 1 means Chromium died and was replaced. The list is empty
 while no session has made a request.
 
 ## Logging

@@ -213,7 +213,8 @@ sessions = [AsyncSession(proxy=line) for line in open("proxies.txt").read().spli
 ```
 
 At most `max_pages` pages load at the same time across all sessions (the CPU count, between 2
-and 8); further requests wait for a free tab. `leanpage.configure(max_pages=4)` or
+and 8; in a container, what its CPU quota and memory limit allow); further requests wait for a
+free tab. `leanpage.configure(max_pages=4)` or
 `LEANPAGE_MAX_PAGES=4` changes it.
 
 ### Crawling a site
@@ -413,6 +414,20 @@ Code written for requests, httpx, aiohttp or curl_cffi mostly runs unchanged:
 | `cookies={...}`, `base_url=...`, `params=`, `data=`, `json=` | the same |
 | `proxies={"https": ...}` (requests) | `proxy=...` |
 | `impersonate="chrome"` (curl_cffi) | accepted and ignored: this is a real Chrome |
+
+### For AI agents and other tools
+
+```bash
+leanpage mcp                         # an MCP server: fetch, extract, screenshots, live pages
+leanpage serve                       # the HTTP API, also as Firecrawl's v2 API
+leanpage sitemap https://example.com # a site's addresses from its sitemaps and links
+leanpage watch pages.txt             # what changed since the last run
+```
+
+`page.outline()` lists what a page offers with refs (`@e3`) that work as selectors, and
+`markdown(max_chars=..., chunks=..., query=...)` cuts a page down for a language model. There
+is a Scrapy download handler, LangChain and LlamaIndex loaders, and OpenTelemetry spans; see
+[docs/mcp.md](https://github.com/NjProVk/leanpage/blob/main/docs/mcp.md) and [docs/integrations.md](https://github.com/NjProVk/leanpage/blob/main/docs/integrations.md).
 
 ### Command line
 
@@ -632,8 +647,8 @@ Session(dev_cache=".leanpage-cache")    # each page asked for once while you wri
   read raw when it should have been rendered. Ask for `mode="fast"` there.
 - The HTTP API speaks plain HTTP: put a reverse proxy with TLS in front when it leaves the
   machine.
-- macOS is untested, and the watchdog does not run there. Linux on ARM has no Chrome for
-  Testing; use the system's Chromium.
+- macOS is tested on CI, but the watchdog does not run there. On Linux ARM64,
+  `leanpage install` takes Chrome for Testing 153 or newer.
 - For an API that needs no browser, `mode="http"` answers at HTTP-client speed as the
   session's identity. Nothing on the page runs then, and HTTP/3 is not used; the details are
   in [docs/http-mode.md](https://github.com/NjProVk/leanpage/blob/main/docs/http-mode.md#limits).
@@ -647,13 +662,17 @@ terms of service and rate limits. `RateLimit` exists for that.
 
 | Topic | Read |
 | --- | --- |
-| All session options, `Response`, waiting, timeouts, errors, privacy, many pages, crawling, traffic, blocks, the static cache, captured API calls | [docs/sessions.md](https://github.com/NjProVk/leanpage/blob/main/docs/sessions.md) |
+| All session options, `Response`, waiting, scrolling, shadow DOM, phones, timeouts, errors, privacy, many pages, sitemaps and crawling, traffic, blocks, the static cache, captured API calls | [docs/sessions.md](https://github.com/NjProVk/leanpage/blob/main/docs/sessions.md) |
 | `mode="http"`: what it matches in Chrome, how it learns it, its limits | [docs/http-mode.md](https://github.com/NjProVk/leanpage/blob/main/docs/http-mode.md) |
 | leanpage against Playwright, Selenium and Crawlee | [docs/comparison.md](https://github.com/NjProVk/leanpage/blob/main/docs/comparison.md) |
 | Extraction specs, links, metadata, JSON-LD, tables, Markdown | [docs/parsing.md](https://github.com/NjProVk/leanpage/blob/main/docs/parsing.md) |
-| The HTTP API and Prometheus metrics | [docs/serve.md](https://github.com/NjProVk/leanpage/blob/main/docs/serve.md) |
+| The HTTP API, its Firecrawl-compatible endpoints and Prometheus metrics | [docs/serve.md](https://github.com/NjProVk/leanpage/blob/main/docs/serve.md) |
 | Several browsers, replacing a browser, choosing the numbers | [docs/scaling.md](https://github.com/NjProVk/leanpage/blob/main/docs/scaling.md) |
-| Live pages: input, forms, frames, dialogs | [docs/pages.md](https://github.com/NjProVk/leanpage/blob/main/docs/pages.md) |
+| Live pages: input, `humanize`, held keys and buttons, selectors, outlines, forms, frames, dialogs | [docs/pages.md](https://github.com/NjProVk/leanpage/blob/main/docs/pages.md) |
+| The MCP server for AI agents | [docs/mcp.md](https://github.com/NjProVk/leanpage/blob/main/docs/mcp.md) |
+| Scrapy, LangChain, LlamaIndex, OpenTelemetry | [docs/integrations.md](https://github.com/NjProVk/leanpage/blob/main/docs/integrations.md) |
+| Celery, arq, RQ, FastAPI | [docs/recipes.md](https://github.com/NjProVk/leanpage/blob/main/docs/recipes.md) |
+| Coming from Playwright, Scrapling or Crawl4AI | [docs/migrating.md](https://github.com/NjProVk/leanpage/blob/main/docs/migrating.md) |
 | Modes, measured speed, what makes a request cheap | [docs/speed.md](https://github.com/NjProVk/leanpage/blob/main/docs/speed.md) |
 | Proxy formats, `ProxyPool`, rotation rules, statistics per proxy | [docs/proxies.md](https://github.com/NjProVk/leanpage/blob/main/docs/proxies.md) |
 | `Retry`, `RateLimit`, crash recovery, queueing | [docs/reliability.md](https://github.com/NjProVk/leanpage/blob/main/docs/reliability.md) |
