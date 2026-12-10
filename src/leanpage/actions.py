@@ -11,6 +11,7 @@ import asyncio
 import itertools
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,49 @@ _NAMED_KEYS = {
     "Meta": ("Meta", "MetaLeft", 91, ""),
     **{f"F{n}": (f"F{n}", f"F{n}", 111 + n, "") for n in range(1, 13)},
 }
-_ALIASES = {"Esc": "Escape", "Ctrl": "Control", "Cmd": "Meta", "Return": "Enter", " ": "Space"}
+_ALIASES = {
+    "Esc": "Escape",
+    "Ctrl": "Control",
+    "Cmd": "Meta",
+    "Return": "Enter",
+    " ": "Space",
+    # Cmd on a Mac, Ctrl elsewhere: the key of the platform's shortcuts ("ControlOrMeta+a").
+    "ControlOrMeta": "Meta" if sys.platform == "darwin" else "Control",
+}
+# Chrome on macOS runs a shortcut's editing command only when it is named with the key
+# (its own key bindings are not consulted for keys from the protocol); elsewhere the
+# shortcut itself does it. By the modifiers held (Alt, Meta, Shift) and the key.
+_MAC_COMMANDS = {
+    (4, "a"): "selectAll",
+    (4, "c"): "copy",
+    (4, "x"): "cut",
+    (4, "v"): "paste",
+    (4, "z"): "undo",
+    (12, "z"): "redo",
+    (4, "Backspace"): "deleteToBeginningOfLine",
+    (4, "Delete"): "deleteToEndOfLine",
+    (4, "ArrowLeft"): "moveToBeginningOfLine",
+    (4, "ArrowRight"): "moveToEndOfLine",
+    (4, "ArrowUp"): "moveToBeginningOfDocument",
+    (4, "ArrowDown"): "moveToEndOfDocument",
+    (12, "ArrowLeft"): "moveToBeginningOfLineAndModifySelection",
+    (12, "ArrowRight"): "moveToEndOfLineAndModifySelection",
+    (12, "ArrowUp"): "moveToBeginningOfDocumentAndModifySelection",
+    (12, "ArrowDown"): "moveToEndOfDocumentAndModifySelection",
+    (1, "Backspace"): "deleteWordBackward",
+    (1, "Delete"): "deleteWordForward",
+    (1, "ArrowLeft"): "moveWordLeft",
+    (1, "ArrowRight"): "moveWordRight",
+    (9, "ArrowLeft"): "moveWordLeftAndModifySelection",
+    (9, "ArrowRight"): "moveWordRightAndModifySelection",
+    (8, "ArrowLeft"): "moveLeftAndModifySelection",
+    (8, "ArrowRight"): "moveRightAndModifySelection",
+    (8, "ArrowUp"): "moveUpAndModifySelection",
+    (8, "ArrowDown"): "moveDownAndModifySelection",
+    (8, "Home"): "moveToBeginningOfLineAndModifySelection",
+    (8, "End"): "moveToEndOfLineAndModifySelection",
+}
+_MAC = sys.platform == "darwin"  # Chrome on this machine, as a local browser is.
 _MODIFIERS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 _PUNCTUATION = {
     "-": ("Minus", 189),
@@ -644,6 +687,12 @@ class Actions:
         }
         if text and typed and not modifiers & 0b0111:  # Alt, Control, Meta: a shortcut.
             params |= {"text": typed, "unmodifiedText": typed}
+        if _MAC and kind != "keyUp" and modifiers & 0b1101 and not modifiers & 2:
+            command = _MAC_COMMANDS.get(
+                (modifiers & 0b1101, name.lower() if len(name) == 1 else name)
+            )
+            if command:
+                params["commands"] = [command]
         if repeat:
             params["autoRepeat"] = True
         await self._input("Input.dispatchKeyEvent", params)

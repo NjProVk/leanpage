@@ -17,7 +17,7 @@ async def exercise(page, files) -> None:
     assert await page.text("#keys") == "Shift,A,b,1,Shift,!,Enter"
     assert await page.text("#out") == "enter:Ab1!"
     await page.type("#name", " ёж")  # No key on a US keyboard: typed as text.
-    await page.press(None, "Control+a")  # The focus is still in #name.
+    await page.press(None, "ControlOrMeta+a")  # The focus is still in #name.
     await page.press(None, "Backspace")
     assert await page.value("#name") == ""
 

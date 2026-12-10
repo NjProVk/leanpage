@@ -33,19 +33,42 @@ def _lock(path: Path):
     return handle
 
 
+def _command_of(pid: int) -> bytes | None:
+    """The command line of a live process; None where it is gone or cannot be read."""
+    if sys.platform.startswith("linux"):
+        try:
+            return Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return None
+    if sys.platform == "darwin":
+        import subprocess
+
+        try:
+            found = subprocess.run(
+                ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, timeout=5
+            ).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return found or None
+    return None
+
+
 def _kill_orphan(profile: Path) -> None:
-    """Linux: stop a Chromium that outlived its owner, if that pid is still that Chromium."""
-    if not sys.platform.startswith("linux"):
-        return
+    """Linux and macOS: stop a Chromium that outlived its owner, and its crash handler, if
+    that pid is still that Chromium."""
     with contextlib.suppress(OSError, ValueError):
         pid = int((profile / PID).read_text())
-        if os.fsencode(str(profile)) not in Path(f"/proc/{pid}/cmdline").read_bytes():
+        command = _command_of(pid)
+        if command is None or os.fsencode(str(profile)) not in command:
             return
         os.killpg(pid, signal.SIGKILL)  # Its own session: this group is only that browser.
         for _ in range(50):
-            if not Path(f"/proc/{pid}").exists():
+            if _command_of(pid) is None:
                 break
             time.sleep(0.02)
+    from .processes import kill_strays  # The crash handler left the group.
+
+    kill_strays(profile, [])
 
 
 def _remove(profile: Path) -> None:

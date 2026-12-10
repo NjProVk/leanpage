@@ -330,11 +330,36 @@ def _wait(target: int, patience: float) -> None:
             time.sleep(0.01)
 
 
+def _from_ps():
+    """macOS, which has no /proc: (pid, parent pid, command line) of every process."""
+    try:
+        listing = subprocess.run(
+            ["ps", "-axww", "-o", "pid=", "-o", "ppid=", "-o", "command="],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    for line in listing.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
+            yield int(parts[0]), int(parts[1]), parts[2] + b" "
+
+
 def _of_profile(profile: Path):
-    """Linux: (pid, parent pid) of live processes started with this profile's unique path."""
+    """(pid, parent pid) of live processes started with this profile's unique path; Linux
+    and macOS."""
+    path = os.fsencode(str(profile))
+    if sys.platform == "darwin":
+        # Arguments are joined by spaces there: the switch ends where the next one starts.
+        needles = (b"--user-data-dir=" + path + b" ", b"--database=" + path + b"/")
+        for pid, parent, command in _from_ps():
+            if pid != os.getpid() and any(needle in command for needle in needles):
+                yield pid, parent
+        return
     if not sys.platform.startswith("linux"):
         return
-    path = os.fsencode(str(profile))
     # Only Chromium's own switches: never whoever happens to be reading the profile.
     needles = (b"--user-data-dir=" + path + b"\0", b"--database=" + path + b"/")
     for entry in os.scandir("/proc"):
@@ -385,10 +410,14 @@ IFS= read -r word || word=
 [ "$word" = done ] && exit 0
 case "$pid" in
   ''|*[!0-9]*) ;;
-  *) case "$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null)" in
+  *) command=$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null) ||
+       command=$(ps -o command= -p "$pid" 2>/dev/null)
+     case "$command" in
        *"$1"*) kill -9 "-$pid" 2>/dev/null || kill -s KILL -- "-$pid" 2>/dev/null ;;
      esac ;;
 esac
+# The crash handler leaves the group; on macOS it would write into the profile again.
+pkill -9 -f -- "--database=$1/" 2>/dev/null
 [ "$2" = remove ] || exit 0
 [ -f "$1/.leanpage-owner" ] || exit 0
 for _ in 1 2 3 4 5; do
@@ -400,7 +429,8 @@ done
 
 
 class Watchdog:
-    """Linux: a sleeping `sh` that kills Chromium and removes its profile if we die uncleanly.
+    """Linux and macOS: a sleeping `sh` that kills Chromium and removes its profile if we die
+    uncleanly.
 
     Python runs no cleanup after SIGKILL, an OOM kill or a default SIGTERM. The kernel closing
     our end of a pipe is the one notification that still arrives, so a tiny shell waits on it.
@@ -409,7 +439,8 @@ class Watchdog:
 
     def __init__(self, profile: Path, *, remove: bool):
         self._process = None
-        shell = shutil.which("sh") if sys.platform.startswith("linux") else None
+        posix = sys.platform.startswith("linux") or sys.platform == "darwin"
+        shell = shutil.which("sh") if posix else None
         if not shell:
             return
         command = [shell, "-c", _WATCHDOG, "leanpage-watchdog", str(profile)]
