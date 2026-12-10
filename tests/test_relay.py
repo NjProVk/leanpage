@@ -114,7 +114,8 @@ def test_with_a_socks_proxy_the_given_dns_decides():
             async with AsyncSession(proxy=proxy, dns=dns.address()) as session:
                 page = await session.get(f"http://shop.test:{origin.port}/headers", mode="raw")
             assert page.status_code == 200
-            assert socks.served == [("user", "127.0.0.1", origin.port)]  # An address.
+            # An address, never the name; how many connections is Chromium's to decide.
+            assert set(socks.served) == {("user", "127.0.0.1", origin.port)}
         finally:
             await socks.close()
             await dns.close()

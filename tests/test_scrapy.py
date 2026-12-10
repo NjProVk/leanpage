@@ -12,6 +12,7 @@ from scrapy.utils.test import get_crawler  # noqa: E402
 
 from helpers import Served, closed_port, python, run  # noqa: E402
 from leanpage.integrations.scrapy import LeanpageDownloadHandler  # noqa: E402
+from leanpage.session import _has_curl  # noqa: E402
 
 HANDLER = "leanpage.integrations.scrapy.LeanpageDownloadHandler"
 
@@ -124,7 +125,8 @@ def test_a_crawl_runs_through_leanpage():
         child = python(SPIDER.format(start=origin.url("/site/"), handler=HANDLER))
         output, _ = child.communicate(timeout=120)
     assert child.returncode == 0
+    plain = "http" if _has_curl() else "raw"  # How auto mode reads a page it need not render.
     assert json.loads(output) == [
-        {"url": origin.url("/site/"), "title": "/site/", "mode": "raw"},
-        {"url": origin.url("/site/a"), "title": "/site/a", "mode": "raw"},
+        {"url": origin.url("/site/"), "title": "/site/", "mode": plain},
+        {"url": origin.url("/site/a"), "title": "/site/a", "mode": plain},
     ]

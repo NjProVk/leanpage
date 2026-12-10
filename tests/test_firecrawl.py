@@ -76,8 +76,8 @@ def test_scrape_reads_a_pdf_as_text():
     assert answer["data"]["markdown"] == "Pears in winter.\n\n---\n\nApples in spring."
     assert answer["data"]["metadata"]["contentType"] == "application/pdf"
     assert [options for _, options in session.asked] == [
-        {"timeout": 5.0},
-        {"timeout": 5.0, "mode": "raw"},
+        {"timeout": 5.0, "block_consent": True},
+        {"timeout": 5.0, "mode": "raw"},  # Raw mode loads no banner anyway.
     ], "the bytes fetched again, without rendering"
 
 
