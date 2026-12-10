@@ -128,6 +128,15 @@ def _parser() -> argparse.ArgumentParser:
     watch.add_argument("--retry", "--retries", dest="retry", type=int, default=0)
     watch.add_argument("--insecure", action="store_true")
 
+    mcp = commands.add_parser("mcp", help="serve tools to language models over MCP, on stdio")
+    mcp.add_argument("--allow-private", action="store_true",
+                     help="also load private, loopback and link-local addresses")  # fmt: skip
+    mcp.add_argument("--proxy", default=os.environ.get("LEANPAGE_PROXY"))
+    mcp.add_argument("--proxy-file", type=Path, help="a file with one proxy per line to rotate")
+    mcp.add_argument("-H", "--header", action="append", default=[], metavar="NAME:VALUE")
+    mcp.add_argument("--timeout", type=float, default=30.0, help="seconds per page (30)")
+    mcp.add_argument("--insecure", action="store_true", help="accept invalid TLS certificates")
+
     serve = commands.add_parser("serve", help="answer an HTTP API: POST /fetch, /batch, /metrics")
     serve.add_argument("--host", default="127.0.0.1", help="address to listen on (127.0.0.1)")
     serve.add_argument("--port", type=int, default=8000)
@@ -494,6 +503,23 @@ def _write_lines(args, results, total: int | None) -> int:
     return EXIT_OK if not failed else EXIT_BAD_ANSWER
 
 
+def _mcp(args) -> int:
+    from .mcp import run
+    from .proxypool import ProxyPool
+
+    options: dict = {
+        "headers": _headers(args.header),
+        "timeout": args.timeout,
+        "verify": not args.insecure,
+    }
+    if args.proxy_file:
+        options["proxy"] = ProxyPool.from_file(args.proxy_file)
+    elif args.proxy:
+        options["proxy"] = args.proxy
+    run(args.allow_private, **options)
+    return EXIT_OK
+
+
 def _serve(args) -> int:
     import logging
 
@@ -794,6 +820,7 @@ def main(argv: list[str] | None = None) -> int:
         "crawl": _crawl,
         "sitemap": _sitemap,
         "watch": _watch,
+        "mcp": _mcp,
         "api": _api,
         "serve": _serve,
         "sweep": _sweep,

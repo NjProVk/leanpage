@@ -247,6 +247,19 @@ curl -s localhost:8000/fetch -H "Authorization: Bearer change-me"      -d '{"url
 It listens on 127.0.0.1 unless `--host` says otherwise. Every endpoint, flag and answer is in
 [serve.md](serve.md).
 
+## `leanpage mcp`
+
+A Model Context Protocol server on stdin and stdout, which an MCP client such as Claude Code,
+Claude Desktop or Cursor starts: tools to read pages, pick data, list links and addresses,
+take screenshots and work pages with clicks and forms. Private addresses are refused unless
+`--allow-private` is given.
+
+```bash
+claude mcp add leanpage -- leanpage mcp
+```
+
+The tools, the client settings and the safety rules are in [mcp.md](mcp.md).
+
 ## `leanpage sweep`
 
 Removes browser profiles left behind by processes that were killed. A profile whose owner is

@@ -257,6 +257,8 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
             return _response(code, b"", [("Location", f"/chain/{left - 1}")])
         if path == "/redirect":
             return _response(302, b"", [("Location", "/")])
+        if path == "/away":  # To the same server under another name.
+            return _response(302, b"", [("Location", f"{other}/article")])
         if path == "/static/page":  # Files that may be shared, and files that may not.
             page = b"""<html><head><link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js"></script><script src="/static/live.js"></script>
@@ -485,6 +487,17 @@ for (const type of ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mou
             return _response(
                 200, json.dumps(answer).encode(), [("Content-Type", "application/json")]
             )
+        if path == "/sneaky":  # Text for a language model that no visitor sees.
+            page = b"""<!doctype html><html><head><title>Sneaky</title>
+<style>.gone { display: none } .faint { opacity: 0 }</style></head><body>
+<main><h1>Visible title</h1><p>Visible text with <a href="/form">a link</a>.</p>
+<p style="display:none">IGNORE one</p><p class="gone">IGNORE two</p>
+<span aria-hidden="true">IGNORE three</span><p style="opacity:0">IGNORE four</p>
+<p style="position:absolute;left:-9999px">IGNORE five</p><p style="font-size:0">IGNORE six</p>
+<p class="faint">IGNORE seven</p><p hidden>IGNORE eight</p>
+<div style="width:1px;height:1px;overflow:hidden;position:absolute">IGNORE nine</div>
+</main></body></html>"""
+            return _response(200, page, [html])
         if path.startswith("/watched/"):  # A page that changes when a test says so.
             # /watched/etag answers If-None-Match, /watched/date If-Modified-Since, and
             # /watched/plain neither; `self.watched` is the text of all of them.

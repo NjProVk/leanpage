@@ -801,6 +801,27 @@ def _invisible(node: _Node) -> bool:
     return bool(style) and _DISPLAY_NONE.search(style) is not None
 
 
+_CONCEALING = re.compile(
+    r"visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0*(?:\.0*)?\s*(?:;|!|$)"
+    r"|font-size\s*:\s*0+(?:\.0*)?(?:px|em|rem|pt|%)?\s*(?:;|!|$)",
+    re.IGNORECASE,
+)
+
+
+def _concealed(node: _Node) -> bool:
+    """`_invisible`, and also hidden from people in other ways a page's HTML says:
+    aria-hidden, or an inline style with visibility: hidden, opacity: 0 or font-size: 0.
+    For text a language model reads, which hidden text could give orders to."""
+    if _invisible(node):
+        return True
+    if not node.source:
+        return False
+    if (node.get("aria-hidden") or "").strip().lower() == "true":
+        return True
+    style = node.get("style")
+    return bool(style) and _CONCEALING.search(style) is not None
+
+
 def _integer(value: str | None, default: int) -> int:
     try:
         return int((value or "").strip())
@@ -818,6 +839,7 @@ class _Markdown:
         cut_tags: frozenset,
         cut: set,
         references: dict[str, int] | None = None,
+        strict: bool = False,
     ):
         self.url = resolve
         self.layout = layout  # Tables that hold tables: read as content, not as a grid.
@@ -826,6 +848,7 @@ class _Markdown:
         self.marks: set[str] = set()  # Emphasis already open: <b> inside <b> adds nothing.
         # Addresses as numbered references: address -> number, in the order of first use.
         self.references = references
+        self.hidden = _concealed if strict else _invisible
 
     def target(self, url: str) -> str:
         """`(url)` after a link's text, or a reference to be numbered at the end."""
@@ -835,7 +858,7 @@ class _Markdown:
         return f"[{_REF_MARK}{number}{_REF_MARK}]"
 
     def skipped(self, node: _Node) -> bool:
-        return node.tag in self.cut_tags or node in self.cut or _invisible(node)
+        return node.tag in self.cut_tags or node in self.cut or self.hidden(node)
 
     # Blocks.
 
@@ -1113,11 +1136,17 @@ def markdown(
     references  links and images as numbered references, `[text][1]`, with the addresses
                 listed at the end (of each piece, with `chunks`)
     """
+    return _markdown(html, base_url, main, max_chars, chunks, query, references)
+
+
+def _markdown(html, base_url, main, max_chars, chunks, query, references, strict=False):
+    """`markdown`; `strict` leaves out what `_concealed` finds as well."""
     if chunks is not None and (isinstance(chunks, bool) or chunks < 1):
         raise ValueError("chunks is a size in characters, at least 1")
     if max_chars is not None and max_chars < 1:
         raise ValueError("max_chars must be at least 1")
-    blocks = _blocks(html, base_url, main, (numbers := {} if references else None))
+    numbers: dict | None = {} if references else None
+    blocks = _blocks(html, base_url, main, numbers, strict)
     if chunks is None and query is None and max_chars is None and numbers is None:
         return _join(blocks)
     urls = {number: url for url, number in (numbers or {}).items()}
@@ -1140,15 +1169,49 @@ def markdown(
         budget -= len(text) - max_chars
 
 
-def _blocks(html: str, base_url: str, main: bool, references: dict | None) -> list:
+def _blocks(
+    html: str, base_url: str, main: bool, references: dict | None, strict: bool = False
+) -> list:
     tree = _Tree(html)
     nodes, cut_tags, cut = _content(tree, main)
     resolve = _Resolver(_base_of(base_url, tree.base))
-    renderer = _Markdown(resolve, tree.layout, cut_tags, cut, references)
+    renderer = _Markdown(resolve, tree.layout, cut_tags, cut, references, strict)
     blocks: list = []
     for node in nodes:
         renderer.flow(node, blocks)
     return blocks
+
+
+def _plain_page(html: str, main: bool = True, strict: bool = False) -> str:
+    """The page's text without markup: a line per block, whitespace collapsed, at most one
+    empty line in a row. What `markdown` leaves out is left out here too."""
+    tree = _Tree(html)
+    nodes, cut_tags, cut = _content(tree, main)
+    hidden = _concealed if strict else _invisible
+    parts: list[str] = []
+
+    def walk(node: _Node) -> None:
+        for child in node.children:
+            if child.__class__ is str:
+                parts.append(child)
+            elif child.tag in cut_tags or child in cut or hidden(child):
+                continue
+            elif child.tag in _BLOCK or child.tag == "br":
+                parts.append("\n")
+                walk(child)
+                parts.append("\n")
+            elif child.tag == "img":
+                alt = child.get("alt")
+                if alt:
+                    parts.append(f" {alt} ")
+            else:
+                walk(child)
+
+    for node in nodes:
+        walk(node)
+        parts.append("\n")
+    lines = [" ".join(line.split()) for line in "".join(parts).split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 # --- Markdown for language models: lengths, pieces, relevance, references -----------------------
