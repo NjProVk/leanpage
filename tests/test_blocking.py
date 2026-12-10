@@ -6,7 +6,7 @@ import pytest
 
 import leanpage
 from helpers import Served, assert_gone, python, running, worker_threads
-from leanpage import BrowserClosedError, RequestTimeout, Session
+from leanpage import AsyncSession, BrowserClosedError, RequestTimeout, Session
 
 
 def test_blocking_session_basics():
@@ -98,3 +98,19 @@ def test_blocking_session_never_closed_cleans_up_at_exit():
         assert status == "200"
         assert_gone(int(pid), Path(profile.strip()))
         assert not err.strip(), f"noise at interpreter exit:\n{err}"
+
+
+def test_calls_carry_the_callers_context(monkeypatch):
+    # Tracing (OpenTelemetry) keeps the current span in a context variable: a call made
+    # through a blocking Session must see the caller's, not the worker thread's.
+    import contextvars
+
+    tag = contextvars.ContextVar("tag", default="none")
+
+    async def request(self, method, url, **options):
+        return tag.get()
+
+    monkeypatch.setattr(AsyncSession, "request", request)
+    with Session() as session:
+        tag.set("caller")
+        assert session.get("http://example.invalid/") == "caller"

@@ -137,7 +137,9 @@ def _parser() -> argparse.ArgumentParser:
     mcp.add_argument("--timeout", type=float, default=30.0, help="seconds per page (30)")
     mcp.add_argument("--insecure", action="store_true", help="accept invalid TLS certificates")
 
-    serve = commands.add_parser("serve", help="answer an HTTP API: POST /fetch, /batch, /metrics")
+    serve = commands.add_parser(
+        "serve", help="answer an HTTP API: /fetch, /batch, /metrics, and Firecrawl's /v2"
+    )
     serve.add_argument("--host", default="127.0.0.1", help="address to listen on (127.0.0.1)")
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--token", default=os.environ.get("LEANPAGE_TOKEN"),
