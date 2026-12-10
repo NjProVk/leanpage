@@ -1,11 +1,13 @@
 # leanpage
 
-[![PyPI](https://img.shields.io/pypi/v/leanpage)](https://pypi.org/project/leanpage/)
-[![Python](https://img.shields.io/pypi/pyversions/leanpage)](https://pypi.org/project/leanpage/)
-[![License](https://img.shields.io/pypi/l/leanpage)](https://github.com/NjProVk/leanpage/blob/main/LICENSE)
+[![Documentation](https://img.shields.io/badge/docs-njprovk.github.io%2Fleanpage-blue)](https://njprovk.github.io/leanpage/)
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue)](https://pypi.org/project/leanpage/)
+[![License](https://img.shields.io/badge/license-MIT-green)](https://github.com/NjProVk/leanpage/blob/main/LICENSE)
 
 Load web pages through a real Chrome the way you would call an HTTP client, on a server,
 through as many proxies as you have, without leftover processes or temporary folders.
+
+**Documentation: [njprovk.github.io/leanpage](https://njprovk.github.io/leanpage/)**
 
 The same page rendered by each tool with the same Chrome 158, 40 loads, 8 at a time, on a
 GitHub runner:
@@ -20,7 +22,7 @@ GitHub runner:
 A page that needs no rendering can skip the tab: `mode="http"` sends the request this Chrome
 would send, with its TLS handshake and its headers byte for byte, at 1852 pages per second
 in the same test. How it was measured, start-up times included:
-[docs/comparison.md](https://github.com/NjProVk/leanpage/blob/main/docs/comparison.md).
+[docs/comparison.md](https://njprovk.github.io/leanpage/comparison/).
 
 ```bash
 pip install leanpage
@@ -158,7 +160,7 @@ to a script), asks for JavaScript, or is a browser check, and remembers that per
 A page read raw costs about 4 ms instead of 60.
 
 The mode can be set per session (`Session(mode="raw")`) or per request. What each mode skips,
-and how to undo each shortcut, is in [docs/speed.md](https://github.com/NjProVk/leanpage/blob/main/docs/speed.md).
+and how to undo each shortcut, is in [docs/speed.md](https://njprovk.github.io/leanpage/speed/).
 
 ### Chrome's request without Chrome
 
@@ -179,7 +181,7 @@ with Session(proxy=proxy) as session:
 ```
 
 It takes no tab, so it never queues behind rendered pages. How it works and what it does not
-do: [docs/http-mode.md](https://github.com/NjProVk/leanpage/blob/main/docs/http-mode.md).
+do: [docs/http-mode.md](https://njprovk.github.io/leanpage/http-mode/).
 
 ### Many pages at once, through many proxies
 
@@ -247,7 +249,7 @@ with Session(proxy=pool, retry=3, max_bytes=2_000_000_000, detect_blocks=True,
 answer with, retries them through another proxy, and rests that proxy for that site only.
 `static_cache=True` keeps scripts, styles, fonts and images that their servers mark as never
 changing, per proxy and per site, and serves them to later sessions without a request. See
-[docs/sessions.md](https://github.com/NjProVk/leanpage/blob/main/docs/sessions.md#traffic).
+[docs/sessions.md](https://njprovk.github.io/leanpage/sessions/#traffic).
 
 ### Reading data
 
@@ -270,7 +272,7 @@ response.markdown()              # the main content as Markdown, for search inde
 
 In fast and full mode a spec runs in the page, on the live DOM, in one call; in raw mode it runs
 in Python on the HTML as sent (with `leanpage[parse]`). The helpers need no extra package. All
-of it is in [docs/parsing.md](https://github.com/NjProVk/leanpage/blob/main/docs/parsing.md).
+of it is in [docs/parsing.md](https://njprovk.github.io/leanpage/parsing/).
 
 ### A page's own API
 
@@ -364,7 +366,7 @@ wheel. `key_down()` and `mouse_down()` hold a key or a button until `key_up()` a
 `page.route()` answers, refuses or changes the page's own requests before they leave, as for
 mocks, and costs nothing on pages without routes.
 
-All of it is in [docs/pages.md](https://github.com/NjProVk/leanpage/blob/main/docs/pages.md).
+All of it is in [docs/pages.md](https://njprovk.github.io/leanpage/pages/).
 
 ### Looking less like a server
 
@@ -400,7 +402,7 @@ Chrome settings; the graphics card and memory come from a script that runs befor
 own, whose replaced functions answer `toString()` like the originals. This makes a server's
 browser consistent. It does not change the IP address or the TLS handshake, and a site that
 studies browsers closely can still tell. Details in
-[docs/sessions.md](https://github.com/NjProVk/leanpage/blob/main/docs/sessions.md#privacy).
+[docs/sessions.md](https://njprovk.github.io/leanpage/sessions/#privacy).
 
 ### Names from other HTTP clients
 
@@ -429,7 +431,7 @@ leanpage watch pages.txt             # what changed since the last run
 `page.outline()` lists what a page offers with refs (`@e3`) that work as selectors, and
 `markdown(max_chars=..., chunks=..., query=...)` cuts a page down for a language model. There
 is a Scrapy download handler, LangChain and LlamaIndex loaders, and OpenTelemetry spans; see
-[docs/mcp.md](https://github.com/NjProVk/leanpage/blob/main/docs/mcp.md) and [docs/integrations.md](https://github.com/NjProVk/leanpage/blob/main/docs/integrations.md).
+[docs/mcp.md](https://njprovk.github.io/leanpage/mcp/) and [docs/integrations.md](https://njprovk.github.io/leanpage/integrations/).
 
 ### Command line
 
@@ -453,7 +455,7 @@ leanpage sweep                                        # remove profiles of kille
 
 Exit code 0 means a complete page with a status below 400, 1 an error status or an unfinished
 page, 2 a failure such as a timeout or an unreachable proxy. More in
-[docs/cli.md](https://github.com/NjProVk/leanpage/blob/main/docs/cli.md).
+[docs/cli.md](https://njprovk.github.io/leanpage/cli/).
 
 ## Measurements
 
@@ -527,7 +529,7 @@ tab than the test page, typically 50 to 300 MB; that is what `max_pages` limits.
 | Crawlee, BeautifulSoupCrawler | 0.03 s | 1 ms | 1507 | no browser |
 
 How it is measured and what each row does:
-[docs/comparison.md](https://github.com/NjProVk/leanpage/blob/main/docs/comparison.md).
+[docs/comparison.md](https://njprovk.github.io/leanpage/comparison/).
 
 ## Nothing left behind
 
@@ -543,9 +545,9 @@ How it is measured and what each row does:
 
 Every row is covered by a test, most of them in
 [tests/test_cleanup.py](https://github.com/NjProVk/leanpage/blob/main/tests/test_cleanup.py), and the suite passes on
-Windows and Linux, on Python 3.10 to 3.13. When Python runs as PID 1, as in a container
+Windows and Linux, on Python 3.10 to 3.14. When Python runs as PID 1, as in a container
 without an init process, leanpage also reaps the orphaned processes it inherits. How it all
-works: [docs/cleanup.md](https://github.com/NjProVk/leanpage/blob/main/docs/cleanup.md).
+works: [docs/cleanup.md](https://njprovk.github.io/leanpage/cleanup/).
 
 ## On a server
 
@@ -567,7 +569,7 @@ here):
 
 ```json
 {
-  "leanpage": "0.7.0",
+  "leanpage": "0.7.1",
   "browser": "/home/app/.cache/leanpage/browsers/chrome-158.0.8127.107-linux64/chrome-linux64/chrome",
   "sandbox": "on",
   "shared_memory": "ok",
@@ -589,7 +591,7 @@ docker run --rm leanpage get https://example.com
 
 The image runs as an unprivileged user and needs neither `--init` nor `--shm-size`. A systemd
 unit, memory settings, monitoring and troubleshooting are in
-[docs/server.md](https://github.com/NjProVk/leanpage/blob/main/docs/server.md).
+[docs/server.md](https://njprovk.github.io/leanpage/server/).
 
 ### An HTTP API for other languages
 
@@ -605,7 +607,7 @@ curl -s localhost:8000/fetch -H "Authorization: Bearer change-me"      -d '{"url
 share cookies. `POST /batch` streams one JSON line per address as loads finish. `GET /metrics`
 is Prometheus text: pages, tabs, queue, memory, and per proxy its requests, failures, 403s,
 429s and response time. It listens on 127.0.0.1 unless told otherwise. See
-[docs/serve.md](https://github.com/NjProVk/leanpage/blob/main/docs/serve.md).
+[docs/serve.md](https://njprovk.github.io/leanpage/serve/).
 
 ### Long-running services and big machines
 
@@ -623,7 +625,7 @@ leanpage.configure(
 A replacement waits until no load is running and no page from `open()` is open, keeps every
 session's cookies, and takes about 0.3 s. The same settings exist as environment variables
 (`LEANPAGE_BROWSERS`, `LEANPAGE_RECYCLE_AFTER`, `LEANPAGE_MAX_MEMORY_MB`). See
-[docs/scaling.md](https://github.com/NjProVk/leanpage/blob/main/docs/scaling.md).
+[docs/scaling.md](https://njprovk.github.io/leanpage/scaling/).
 
 ### When something goes wrong, and while you develop
 
@@ -654,7 +656,7 @@ Session(dev_cache=".leanpage-cache")    # each page asked for once while you wri
   `leanpage install` takes Chrome for Testing 153 or newer, which has no WebGL.
 - For an API that needs no browser, `mode="http"` answers at HTTP-client speed as the
   session's identity. Nothing on the page runs then, and HTTP/3 is not used; the details are
-  in [docs/http-mode.md](https://github.com/NjProVk/leanpage/blob/main/docs/http-mode.md#limits).
+  in [docs/http-mode.md](https://njprovk.github.io/leanpage/http-mode/#limits).
 - `detect_blocks` judges a page by marks protections leave; it can miss a block or take an
   odd page for one.
 
@@ -663,27 +665,29 @@ terms of service and rate limits. `RateLimit` exists for that.
 
 ## Documentation
 
+All of it, searchable, at [njprovk.github.io/leanpage](https://njprovk.github.io/leanpage/):
+
 | Topic | Read |
 | --- | --- |
-| All session options, `Response`, waiting, scrolling, shadow DOM, phones, timeouts, errors, privacy, many pages, sitemaps and crawling, traffic, blocks, the static cache, captured API calls | [docs/sessions.md](https://github.com/NjProVk/leanpage/blob/main/docs/sessions.md) |
-| `mode="http"`: what it matches in Chrome, how it learns it, its limits | [docs/http-mode.md](https://github.com/NjProVk/leanpage/blob/main/docs/http-mode.md) |
-| leanpage against Playwright, Selenium and Crawlee | [docs/comparison.md](https://github.com/NjProVk/leanpage/blob/main/docs/comparison.md) |
-| Extraction specs, links, metadata, JSON-LD, tables, Markdown | [docs/parsing.md](https://github.com/NjProVk/leanpage/blob/main/docs/parsing.md) |
-| The HTTP API, its Firecrawl-compatible endpoints and Prometheus metrics | [docs/serve.md](https://github.com/NjProVk/leanpage/blob/main/docs/serve.md) |
-| Several browsers, replacing a browser, choosing the numbers | [docs/scaling.md](https://github.com/NjProVk/leanpage/blob/main/docs/scaling.md) |
-| Live pages: input, `humanize`, held keys and buttons, selectors, outlines, forms, frames, dialogs | [docs/pages.md](https://github.com/NjProVk/leanpage/blob/main/docs/pages.md) |
-| The MCP server for AI agents | [docs/mcp.md](https://github.com/NjProVk/leanpage/blob/main/docs/mcp.md) |
-| Scrapy, LangChain, LlamaIndex, OpenTelemetry | [docs/integrations.md](https://github.com/NjProVk/leanpage/blob/main/docs/integrations.md) |
-| Celery, arq, RQ, FastAPI | [docs/recipes.md](https://github.com/NjProVk/leanpage/blob/main/docs/recipes.md) |
-| Coming from Playwright, Scrapling or Crawl4AI | [docs/migrating.md](https://github.com/NjProVk/leanpage/blob/main/docs/migrating.md) |
-| Modes, measured speed, what makes a request cheap | [docs/speed.md](https://github.com/NjProVk/leanpage/blob/main/docs/speed.md) |
-| Proxy formats, `ProxyPool`, rotation rules, statistics per proxy | [docs/proxies.md](https://github.com/NjProVk/leanpage/blob/main/docs/proxies.md) |
-| `Retry`, `RateLimit`, crash recovery, queueing | [docs/reliability.md](https://github.com/NjProVk/leanpage/blob/main/docs/reliability.md) |
-| Screenshots, PDF, JavaScript, CSS selectors | [docs/capture.md](https://github.com/NjProVk/leanpage/blob/main/docs/capture.md) |
-| What is cleaned up, when, and how | [docs/cleanup.md](https://github.com/NjProVk/leanpage/blob/main/docs/cleanup.md) |
-| Linux, Docker, systemd, memory, monitoring, troubleshooting | [docs/server.md](https://github.com/NjProVk/leanpage/blob/main/docs/server.md) |
-| The command line, `leanpage install` | [docs/cli.md](https://github.com/NjProVk/leanpage/blob/main/docs/cli.md) |
-| The interactive `Browser` API: plain-HTTP mode, pools, profiles | [docs/browser-api.md](https://github.com/NjProVk/leanpage/blob/main/docs/browser-api.md) |
+| All session options, `Response`, waiting, scrolling, shadow DOM, phones, timeouts, errors, privacy, many pages, sitemaps and crawling, traffic, blocks, the static cache, captured API calls | [docs/sessions.md](https://njprovk.github.io/leanpage/sessions/) |
+| `mode="http"`: what it matches in Chrome, how it learns it, its limits | [docs/http-mode.md](https://njprovk.github.io/leanpage/http-mode/) |
+| leanpage against Playwright, Selenium and Crawlee | [docs/comparison.md](https://njprovk.github.io/leanpage/comparison/) |
+| Extraction specs, links, metadata, JSON-LD, tables, Markdown | [docs/parsing.md](https://njprovk.github.io/leanpage/parsing/) |
+| The HTTP API, its Firecrawl-compatible endpoints and Prometheus metrics | [docs/serve.md](https://njprovk.github.io/leanpage/serve/) |
+| Several browsers, replacing a browser, choosing the numbers | [docs/scaling.md](https://njprovk.github.io/leanpage/scaling/) |
+| Live pages: input, `humanize`, held keys and buttons, selectors, outlines, forms, frames, dialogs | [docs/pages.md](https://njprovk.github.io/leanpage/pages/) |
+| The MCP server for AI agents | [docs/mcp.md](https://njprovk.github.io/leanpage/mcp/) |
+| Scrapy, LangChain, LlamaIndex, OpenTelemetry | [docs/integrations.md](https://njprovk.github.io/leanpage/integrations/) |
+| Celery, arq, RQ, FastAPI | [docs/recipes.md](https://njprovk.github.io/leanpage/recipes/) |
+| Coming from Playwright, Scrapling or Crawl4AI | [docs/migrating.md](https://njprovk.github.io/leanpage/migrating/) |
+| Modes, measured speed, what makes a request cheap | [docs/speed.md](https://njprovk.github.io/leanpage/speed/) |
+| Proxy formats, `ProxyPool`, rotation rules, statistics per proxy | [docs/proxies.md](https://njprovk.github.io/leanpage/proxies/) |
+| `Retry`, `RateLimit`, crash recovery, queueing | [docs/reliability.md](https://njprovk.github.io/leanpage/reliability/) |
+| Screenshots, PDF, JavaScript, CSS selectors | [docs/capture.md](https://njprovk.github.io/leanpage/capture/) |
+| What is cleaned up, when, and how | [docs/cleanup.md](https://njprovk.github.io/leanpage/cleanup/) |
+| Linux, Docker, systemd, memory, monitoring, troubleshooting | [docs/server.md](https://njprovk.github.io/leanpage/server/) |
+| The command line, `leanpage install` | [docs/cli.md](https://njprovk.github.io/leanpage/cli/) |
+| The interactive `Browser` API: plain-HTTP mode, pools, profiles | [docs/browser-api.md](https://njprovk.github.io/leanpage/browser-api/) |
 
 Runnable examples are in [examples/](https://github.com/NjProVk/leanpage/tree/main/examples).
 

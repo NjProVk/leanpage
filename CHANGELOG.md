@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.1
+
+### Documentation
+
+- The README, which is the PyPI page, links to the documentation site,
+  https://njprovk.github.io/leanpage/, and its links into the documentation go there. Its
+  badges say what the release is, Python 3.10 to 3.14, instead of what a badge service
+  reported hours before; its measurements are of this version.
+- The Compare workflow warms Chrome up before it measures, and also runs the speed and
+  memory benchmarks, so that every number in the README comes from one run per release.
+
 ## 0.7.0
 
 ### Added

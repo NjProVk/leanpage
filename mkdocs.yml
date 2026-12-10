@@ -57,6 +57,7 @@ nav:
       - Cleanup: cleanup.md
       - Recipes: recipes.md
       - Integrations: integrations.md
+      - MCP server: mcp.md
   - About:
       - Speed: speed.md
       - Comparison: comparison.md

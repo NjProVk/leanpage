@@ -1,8 +1,9 @@
 name: Compare
 
-# leanpage against Playwright, Selenium, Crawlee, Scrapling and Crawl4AI on a clean runner:
-# Actions, "Compare", "Run workflow"; and for every published release. The table appears in
-# the run's summary and as the artifact "compare".
+# leanpage against Playwright, Selenium, Crawlee, Scrapling and Crawl4AI on a clean runner,
+# then leanpage's own speed per mode and memory: Actions, "Compare", "Run workflow"; and for
+# every published release. The tables appear in the run's summary and as the artifact
+# "compare".
 on:
   workflow_dispatch:
     inputs:
@@ -46,13 +47,32 @@ jobs:
           if ! python -m pip install "${base[@]}" "scrapling[fetchers]" crawl4ai; then
             python -m pip install "${base[@]}"
           fi
+      # Chrome's first start on a fresh runner reads its files from disk and builds the
+      # font cache: done once here, so that the tool measured first does not pay for it.
+      - name: Warm up Chrome
+        run: google-chrome --headless=new --no-sandbox --dump-dom about:blank > /dev/null
       - name: Compare
         run: >
           python benchmarks/compare.py --pages "${{ inputs.pages || '40' }}"
           --concurrency "${{ inputs.concurrency || '8' }}" --output results.md
+      - name: Speed per mode
+        run: python benchmarks/speed.py | tee speed.txt
+      - name: Memory
+        run: |
+          python benchmarks/memory.py --sessions 40 | tee memory-40.json
+          python benchmarks/memory.py --sessions 100 | tee memory-100.json
       - name: Summary
-        run: cat results.md >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          {
+            cat results.md
+            printf '\n### Speed per mode\n\n```text\n'; cat speed.txt; printf '```\n'
+            printf '\n### Memory, 40 and 100 sessions\n\n```json\n'
+            cat memory-40.json memory-100.json; printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: compare
-          path: results.md
+          path: |
+            results.md
+            speed.txt
+            memory-*.json
