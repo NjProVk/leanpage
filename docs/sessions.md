@@ -82,6 +82,11 @@ Session(
     shadow_dom=False,
     mobile=False,
     geolocation=None,
+    geo=None,
+    auto_first=None,
+    frames=True,
+    block_consent=False,
+    init_script=None,
 )
 ```
 
@@ -91,7 +96,7 @@ Session(
 | `headers` | Sent with the page request and its redirects. Not sent with scripts, images or XHR the page loads. |
 | `timeout` | Seconds for one attempt. Time spent waiting for a free tab is not counted. |
 | `verify` | `False` accepts invalid TLS certificates. |
-| `mode` | `"fast"` (default), `"full"`, `"raw"`, `"status"` or `"auto"`: how much of a browser each request uses. `"auto"` reads raw and renders only when a script must build the page. See [speed.md](speed.md). |
+| `mode` | `"fast"` (default), `"full"`, `"raw"`, `"status"`, `"http"` or `"auto"`: how much of a browser each request uses. `"auto"` reads the page without rendering first and renders only when a script must build it. See [speed.md](speed.md). |
 | `wait_until` | When the page counts as loaded. Default: `"domcontentloaded"` in fast mode, `"load"` in full mode. See [Waiting](#waiting). |
 | `block_resources` | Resource types that are never downloaded: any of `Image`, `Media`, `Font`, `Stylesheet`, `Script`, `Other`. Default in fast mode: images, media, fonts and stylesheets; in full mode: images, media and fonts. `()` loads everything. |
 | `block_urls` | URL patterns with `*` and `?` wildcards that are never requested, such as `"*://ads.example.com/*"`. Default: none; in fast mode `leanpage.TRACKERS`. |
@@ -106,18 +111,23 @@ Session(
 | `fingerprint` | Your own `leanpage.Fingerprint` instead of a generated profile. |
 | `seed` | Makes the generated profile reproducible. |
 | `timezone` | The timezone pages report, such as `"Europe/Berlin"`. `"auto"`: the timezone of the address the proxy sends from. See [Privacy](#privacy). |
-| `locale` | The language pages report and ask for, such as `"de-DE"`. |
-| `state` | A JSON file for cookies: read when the session starts, written when it closes (and by `save_state()`). A login survives restarts of your program. See [Keeping a login](#keeping-a-login). |
+| `locale` | The language pages report and ask for, such as `"de-DE"`. `"auto"`: the language of the country the proxy sends from. |
+| `geo` | `"auto"`: timezone, language and `navigator.geolocation` of where each proxy sends from, asked once per proxy. Options given explicitly win. See [Privacy](#privacy). |
+| `state` | A JSON file for cookies and the localStorage of the sites the session read: read when the session starts, written when it closes (and by `save_state()`). A login survives restarts of your program. See [Keeping a login](#keeping-a-login). |
 | `debug_dir` | A folder for evidence of what went wrong. See [Evidence of failures](#evidence-of-failures). Environment: `LEANPAGE_DEBUG_DIR`. |
 | `dev_cache`, `dev_cache_ttl` | A folder that keeps GET responses while you write a parser. See [A cache for development](#a-cache-for-development). |
 | `max_bytes` | A traffic budget: once the session's responses have brought this many bytes, it starts no more requests and raises `TrafficLimitExceeded`. See [Traffic](#traffic). |
-| `detect_blocks` | Experimental, off by default. `True`: answers are checked for a bot protection's or rate limit's page; `response.blocked` names it. See [Blocks](#blocks-experimental). |
+| `detect_blocks` | Experimental, off by default. `True`: answers are checked for a bot protection's or rate limit's page; `response.blocked` names it. A function of a response, returning a name or `None`, adds blocks only your site shows. See [Blocks](#blocks-experimental). |
 | `static_cache` | `True`, or a `StaticCache` several sessions share: scripts, styles, fonts and images that never change are served from memory. See [A static cache](#a-static-cache). |
 | `dns` | DNS servers to look names up with instead of the system's: `"1.1.1.1"`, a list, or DNS over HTTPS, `"https://.../dns-query"`. See [proxies.md](proxies.md#dns-servers-of-your-own). |
 | `humanize` | `True`: pages from `open()` get a person's mouse paths and typing (see [pages.md](pages.md#like-a-person-humanize)), and every page `get()` renders is looked around with the mouse and the wheel before it is read. See [Looking around first](#looking-around-first). |
 | `shadow_dom` | `True`: every rendered page is read with its open shadow roots. See [Shadow DOM, scrolling, phones](#shadow-dom-scrolling-phones). |
 | `mobile` | `True`: Chrome on an Android phone: its screen, touch, User-Agent and client hints. Not with `mode="http"`. |
-| `geolocation` | `(latitude, longitude)` that `navigator.geolocation` answers with, the permission given. |
+| `geolocation` | `(latitude, longitude)` that `navigator.geolocation` answers with, the permission given. `"auto"`: where the proxy sends from. |
+| `auto_first` | How `mode="auto"` reads a page first: `"http"` (without a tab, the default where curl_cffi is installed) or `"raw"` (through a tab). See [speed.md](speed.md#auto-mode). |
+| `frames` | `False`: the frames of a page are never loaded; `"same-site"`: only those of the page's own site. Default `True`. Only `get()`; see [Frames and banners](#frames-and-banners). |
+| `block_consent` | `True`: the scripts of cookie-consent platforms are never loaded, so no banner covers the page. See [Frames and banners](#frames-and-banners). |
+| `init_script` | JavaScript, or a list of scripts, run in every document before the page's own scripts, in `get()` pages and in pages from `open()`. A request can add its own. |
 | `impersonate` | Accepted and ignored, so that `curl_cffi` code runs unchanged. This is a real Chromium. |
 
 ## Requests
@@ -174,9 +184,21 @@ responses = await session.map(urls)      # in the order of urls; failures as exc
 a million costs no memory up front. `concurrency` defaults to the browser's `max_pages`; more
 only queues. A failed load yields its exception instead of a response, so one bad address
 does not end the batch; with `return_exceptions=False` the first failure is raised and the
-rest is cancelled. All request options apply to every load. The blocking `Session` has the
+rest is cancelled. All request options apply to every load; an item `(url, {options})` adds
+options of its own, such as a POST body or an extract spec. The blocking `Session` has the
 same `map()` and a `stream()` you loop over with `for`; leaving the loop early cancels the
 loads still running. From the command line: `leanpage fetch urls.txt -o out.jsonl`.
+
+## Saving a file
+
+```python
+response = await session.download("https://example.com/export.zip", "export.zip")
+```
+
+`download()` writes the body to the file as it arrives, a megabyte at a time: memory stays
+small however large the file. It goes as the session, with its cookies and proxy, through
+Chrome's network stack. The file appears under its name only once it is complete; an answer
+of 400 or above is not saved and its body is the response's text.
 
 ## Crawling a site
 
@@ -189,10 +211,30 @@ async for url, response in session.crawl("https://example.com/", max_pages=500, 
 
 Every address is loaded once, many at a time, with the session's cookies, proxy and the
 request options given. Links are followed from pages that answered below 400, within
-`scope`: `"host"` (the start's host, default), `"domain"` (its subdomains too) or `"all"`.
-`max_pages` (1000; `None` for no limit) and `max_depth` (links away from the start) bound it;
-`allow` and `deny` take glob patterns such as `"*/blog/*"`, compiled regular expressions or
-functions of the address. Images, archives, PDFs and other files are never followed.
+`scope`: `"host"` (the start's host, default), `"domain"` (the same registrable domain:
+`example.co.uk` with its subdomains, while `a.github.io` and `b.github.io` are two sites) or
+`"all"`. `max_pages` (1000; `None` for no limit) and `max_depth` (links away from the start)
+bound it; `allow` and `deny` take glob patterns such as `"*/blog/*"`, compiled regular
+expressions or functions of the address. Images, archives, PDFs and other files are not
+followed, unless `files=True` or a list of extensions such as `files=["pdf"]` asks for them.
+
+```python
+session.crawl(
+    "https://shop.example/",
+    follow=".pagination a, .product-list a",     # links only from these parts of a page
+    rules={
+        "*/product/*": {"extract": spec},        # request options per address
+        "*/category/*": {"mode": "http"},        # the first pattern that matches wins
+    },
+    ignore_params=True,                          # utm_*, gclid, fbclid... make no new page
+)
+```
+
+`follow` takes simple selectors: a tag, `.class`, `#id`, `[attribute]` and
+`[attribute="value"]` (also `^=`, `$=`, `*=`), combined (`ul.list a`) and nested with
+spaces; links are taken from inside the elements they match. `ignore_params` takes `True`
+for the usual tracking parameters, or names and patterns (`["sessionid", "utm_*"]`, `"*"` for
+every parameter); they are left out of the addresses loaded and compared.
 
 robots.txt is read only with `robots=True` (or a user agent's name for its own rules): then
 its `Disallow` rules and `Crawl-delay` are kept, and the links of a page marked `nofollow` are
@@ -208,6 +250,15 @@ loaded, from the host it ended up on, as described under [A site's addresses](#a
 the addresses they list go through `scope`, `allow`, `deny` and, with `robots=True`,
 robots.txt, like links do. Finding them reads robots.txt for its `Sitemap:` lines even
 without `robots=True`; only those lines are used then.
+
+`since` (a `datetime`, a `date`, a timestamp or `"2026-12-01"`) keeps only the sitemap pages
+whose `<lastmod>` is that recent or newer, and skips whole sitemaps an index dates older;
+pages without a date are kept. With `max_depth=0` a crawl then loads only what changed:
+
+```python
+async for url, page in session.crawl(start, sitemaps=True, since="2026-12-01", max_depth=0):
+    ...
+```
 
 ### Going on after a stop
 
@@ -326,6 +377,52 @@ may have a captcha. Detection can still miss a block or take an odd page for one
 why it is off by default. `leanpage.blocks.detect(status, headers, text, url)` is the check
 itself, for your own responses.
 
+A function instead of `True` keeps those checks and adds your own, for a refusal only your
+site shows, such as a page that answers 200 and says "Access denied":
+
+```python
+def refused(response):
+    return "own-wall" if "Access denied" in response.text else None
+
+AsyncSession(proxy=pool, detect_blocks=refused)
+```
+
+What it returns, a name or `None`, counts as `response.blocked` does; it may be async.
+
+### Gateways that rotate
+
+Residential and mobile proxy providers usually sell one gateway, with a session id and a
+country in the user name. `ProxyPool.sticky` makes identities of it, each with its own id, so
+its own exit address and its own cookies, and replaces one a site turns away:
+
+```python
+pool = ProxyPool.sticky("http://user-session-{id}-country-de:pw@gw.example:7777", size=50)
+session = AsyncSession(proxy=pool, detect_blocks=True)
+```
+
+An identity answered with 403 or 429 (`renew_on=`), or with a page `detect_blocks` names,
+gets a new id: a new address, and the session drops the browser context, and the cookies,
+it had for the old one. See [proxies.md](proxies.md#many-proxies-proxypool).
+
+## Frames and banners
+
+```python
+session.get(url, frames=False)            # no frame is loaded: video, maps, chat widgets
+session.get(url, frames="same-site")      # only the frames of the page's own site
+session.get(url, block_consent=True)      # no cookie-consent banner over the page
+```
+
+A page `get()` returns is its top document: frames never show in `response.text`, yet each
+one costs a renderer process, its scripts and its requests through the proxy. `frames=False`
+refuses their documents before they are requested. A site whose check or form lives in a
+frame (a challenge, a payment field) needs its frames.
+
+`block_consent=True` refuses the scripts of the common consent platforms (OneTrust,
+Cookiebot, Didomi, Usercentrics, Quantcast, TrustArc, Sourcepoint, Iubenda, CookieYes,
+Osano and others) the way `block_urls` does, in Chromium itself. Without them there is no
+banner over the page, its screenshot and its text. A site that shows nothing until consent
+is given then shows nothing.
+
 ## A static cache
 
 ```python
@@ -386,9 +483,13 @@ with Session(state="shop-login.json") as session:
 The file holds the session's cookies as JSON. It is read when the session starts and written
 when it closes, but only if the session loaded something, so an unused session never empties
 it. `session.save_state(path)` writes it at any moment. Keep the file private: it is as good as
-a password. Local storage is not part of it. A file the Browser API saved
-(`save_storage_state`) loads here too, its cookies, and `load_storage_state` takes this one,
-so a login moves between the two.
+a password.
+
+It also keeps the localStorage of the sites the session rendered, where single-page apps keep
+their logins: read after each rendered page and when a page from `open()` closes, at most
+512 KB per site. A new session puts it back in a site's first page, unless the site has
+written to its localStorage by then. A file the Browser API saved (`save_storage_state`)
+loads here too, and `load_storage_state` takes this one, so a login moves between the two.
 
 ## Evidence of failures
 
@@ -563,13 +664,20 @@ What stays the server's own, unless you say otherwise:
 Session(privacy=True)                                  # a generated profile
 Session(privacy=True, seed=42)                         # the same profile every time
 Session(timezone="auto", locale="de-DE", proxy=pool)   # each proxy's own timezone
+Session(geo="auto", proxy=pool)                         # its timezone, language and place
 Session(fingerprint=Fingerprint(locale="fr-FR", timezone="Europe/Paris"))
 ```
 
 `timezone="auto"` asks, once per proxy and through that proxy, a service that tells an
-address its timezone: ipinfo.io, then get.geojs.io, then ip-api.com, until one answers.
+address where it is: ipinfo.io, then get.geojs.io, then ip-api.com, until one answers.
 `LEANPAGE_GEO_URL` puts a service of your own first; it must answer JSON with a `timezone`
-field. If none answers, pages keep the browser's timezone and a warning is logged.
+field, and may add a `country` (two letters) and `loc` (`"52.52,13.40"`) or `latitude` and
+`longitude`. If none answers, pages keep the browser's own and a warning is logged.
+
+The same answer gives `locale="auto"`, the language most people of that country use, for
+the page and for `Accept-Language` (in http mode too), and `geolocation="auto"`, the place
+`navigator.geolocation` reports. `geo="auto"` asks for all three; an option given explicitly
+wins. A language that does not fit the country of the address is a common sign of a bot.
 
 Timezone, language, CPU count and screen are native Chromium settings. The graphics card
 and the memory size come from a script that runs before the page's own; the functions it

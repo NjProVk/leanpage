@@ -79,6 +79,22 @@ with Session(proxy=pool, retry=3) as session:
 starting with `#` are skipped. Passing a plain list, `Session(proxy=[...])`, creates a pool with
 the default settings.
 
+### Gateways that rotate
+
+```python
+pool = ProxyPool.sticky("http://user-session-{id}-country-de:pw@gw.example:7777", size=50)
+```
+
+Residential and mobile providers usually sell one gateway, with a session id (and often a
+country) in the user name; each id keeps one exit address for a while. `sticky()` makes
+`size` identities of such an address: `{id}` becomes a different random id in each, so each
+has its own exit address and, in a session, its own browser context and cookies. One that a
+site answers with a status in `renew_on` (default 403 and 429), or with a page
+`detect_blocks` names, is replaced at once by a new id: a new address, and sessions drop the
+context and cookies they had for the old one, which a site may have marked. A plain pool
+instead rests a failing proxy, which with a gateway would stop all traffic. Other options are
+those of `ProxyPool`.
+
 ### How it chooses
 
 - Each request takes the next proxy in turn (`strategy="round_robin"`) or a random one

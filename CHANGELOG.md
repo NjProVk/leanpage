@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+
+Speed:
+
+- `mode="auto"` reads a page first in http mode, without a tab, where curl_cffi is
+  installed: a millisecond instead of six, and plain pages no longer queue behind rendered
+  ones. A page that needs rendering is rendered from the document already read.
+  `auto_first="raw"` keeps the old way. robots.txt and sitemaps are read the same way.
+- `frames=False` (or `"same-site"`): a page's frames are not loaded; `block_consent=True`:
+  the scripts of cookie-consent platforms are not loaded, so no banner covers the page.
+- `max_pages="auto"`: the number of tabs follows the memory left, fewer when it runs short,
+  more while requests wait.
+
+Crawling:
+
+- `crawl(follow=".pagination a")`: links only from inside these elements;
+  `rules={"*/product/*": {...}}`: request options per address; `ignore_params=True` (or
+  names): query parameters that make no other page; `since=` with `sitemaps=True`: only the
+  pages changed since then, by `<lastmod>`, also for `site_urls(since=)`; `files=["pdf"]`.
+- `stream()` and `map()` take `(url, {options})` items, for options of one address's own.
+
+Proxies and identity:
+
+- `ProxyPool.sticky("http://user-session-{id}:pw@gw:7777", size=50)`: identities from a
+  rotating gateway, each with its own exit address and cookies, replaced when a site turns
+  one away.
+- `detect_blocks=` takes a function of a response, for refusals only your site shows.
+- `geo="auto"`, `locale="auto"`, `geolocation="auto"`: timezone, language and place of
+  where each proxy sends from.
+
+Pages and files:
+
+- Live pages: `expect_popup()` for the windows a page opens, `expect_download(path)` for
+  the files it downloads, `go_back()`, `go_forward()`, `reload()`, and `pdf()`.
+- `session.download(url, path)`: a file saved as it arrives, in constant memory.
+- Screenshots of one element (`screenshot="#chart"`), as JPEG or WebP with a quality, at a
+  scale; PDF options: paper format, landscape, margins, scale, pages, header and footer.
+- `init_script=` for a session and for a request: scripts that run before a page's own.
+- `state=` keeps the localStorage of the sites the session read, and puts it back.
+
+### Fixed
+
+- `crawl(scope="domain")` took the last two labels of a host for its site, so every
+  `*.github.io` site was one, and `127.0.0.1` was `0.1`. It knows the common suffixes of
+  more than one label now (`co.uk`, `gov.uk`, `com.au`, hosting platforms).
+
 ## 0.7.1
 
 ### Documentation

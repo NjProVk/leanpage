@@ -25,8 +25,19 @@ response.result        # ["First product", "Second product", ...]
 ```python
 response = session.get(url, screenshot=True)        # what the viewport shows
 response = session.get(url, screenshot="full")      # the whole page, top to bottom
+response = session.get(url, screenshot="#chart")    # one element, wherever it is
 Path("page.png").write_bytes(response.screenshot)   # PNG bytes
+
+session.get(url, screenshot={"area": "full", "format": "jpeg", "quality": 70, "scale": 2})
 ```
+
+A string other than `True`, `"viewport"` and `"full"` is a CSS selector: the picture is of
+the first element it finds, scrolled to or not; none raises `LeanpageError`. The dict form
+takes `area` (one of those), `format` (`"png"`, `"jpeg"` or `"webp"`), `quality` (0 to 100,
+for JPEG and WebP: several times smaller and quicker to make than PNG, which suits language
+models that look at pages) and `scale` (device pixels per CSS pixel, up to 4, for sharp
+pictures). A page from `open()` has the same: `page.screenshot(path, selector="#chart",
+format="webp", quality=60, scale=2, full_page=False)`.
 
 Set the page size with `viewport`, on the session or on the request:
 
@@ -39,7 +50,18 @@ session.get(url, screenshot=True, viewport=(1280, 800))
 ```python
 response = session.get(url, pdf=True)
 Path("page.pdf").write_bytes(response.pdf)
+
+session.get(url, pdf={"format": "A4", "landscape": True, "margin": "1cm",
+                      "footer": '<span class="pageNumber"></span>', "pages": "1-3"})
+page.pdf("page.pdf", format="Letter")      # a page from open()
 ```
+
+The dict form takes `format` (`"A4"`, `"Letter"`, `"Legal"`, `"A3"`...), or `width` and
+`height`; `landscape`; `margin`, one length or `{"top", "right", "bottom", "left"}`; `scale`
+(0.1 to 2); `background` (default `True`); `pages`; and `header` and `footer`, HTML templates
+in which Chrome fills the elements of class `date`, `title`, `url`, `pageNumber` and
+`totalPages`. Lengths are inches as numbers, or texts with a unit: `"2cm"`, `"10mm"`, `"1in"`,
+`"96px"`, `"72pt"`. Without a format the page's own `@page` size is used.
 
 The PDF uses the page's own print styles and includes backgrounds. It needs headless mode,
 which is the default.

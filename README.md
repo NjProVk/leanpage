@@ -144,7 +144,7 @@ asyncio.run(main())
 | `"full"` | everything, as in a visible browser | the page at `load` | pages that need their styles or late scripts, screenshots |
 | `"raw"` | only the request, through Chrome's network stack | the bytes the server sent, decoded | APIs, JSON, sitemaps, as the same identity |
 | `"status"` | the request until the headers arrive | empty | checking addresses; the body is never downloaded |
-| `"auto"` | raw first; fast when a script must build the page | whichever was enough | lists of pages from mixed sites |
+| `"auto"` | http first (raw without curl_cffi); fast when a script must build the page | whichever was enough | lists of pages from mixed sites |
 | `"http"` | the request raw mode makes, sent by curl_cffi without a tab | the bytes the server sent, decoded | APIs and pages that need no script, at HTTP-client speed |
 
 ```python
@@ -156,9 +156,10 @@ session.get(url, mode="auto").mode            # "raw" or "fast": what was needed
 session.get(api_url, mode="http").json()      # pip install "leanpage[http]"
 ```
 
-Auto mode renders a page when its HTML is an app shell (an empty `#root`, almost no text next
-to a script), asks for JavaScript, or is a browser check, and remembers that per site section.
-A page read raw costs about 4 ms instead of 60.
+Auto mode reads a page first without a tab, in http mode where curl_cffi is installed, and
+renders it, from the document already read, when its HTML is an app shell (an empty `#root`,
+almost no text next to a script), asks for JavaScript, or is a browser check; it remembers
+that per site section. A page read without rendering costs 1 to 6 ms instead of 60.
 
 The mode can be set per session (`Session(mode="raw")`) or per request. What each mode skips,
 and how to undo each shortcut, is in [docs/speed.md](https://njprovk.github.io/leanpage/speed/).
@@ -229,7 +230,10 @@ async for url, response in session.crawl("https://example.com/", max_pages=500, 
 ```
 
 Each address is loaded once, many at a time, within `max_pages`, `max_depth`, the start's host
-(or `scope="domain"`) and `allow`/`deny` patterns; files are never followed. robots.txt is read
+(or `scope="domain"`) and `allow`/`deny` patterns. `follow=".pagination a"` takes links only
+from parts of a page, `rules={"*/product/*": {"extract": spec}}` gives addresses options of
+their own, `ignore_params=True` drops tracking parameters, and `sitemaps=True,
+since="2026-12-01"` starts from what changed. robots.txt is read
 only with `robots=True`, since a crawl of your own site should not depend on the file a
 production site serves. `leanpage crawl https://example.com/ -o site.jsonl` does the same from
 the command line.
@@ -249,7 +253,10 @@ with Session(proxy=pool, retry=3, max_bytes=2_000_000_000, detect_blocks=True,
 `detect_blocks` is experimental and off by default: it recognises the pages bot protections
 answer with, retries them through another proxy, and rests that proxy for that site only.
 `static_cache=True` keeps scripts, styles, fonts and images that their servers mark as never
-changing, per proxy and per site, and serves them to later sessions without a request. See
+changing, per proxy and per site, and serves them to later sessions without a request.
+`frames=False` loads no frames, and `block_consent=True` no cookie banners. A rotating
+gateway becomes many identities with `ProxyPool.sticky("http://user-session-{id}:pw@gw:7777",
+50)`, each with its own address and cookies, replaced when a site turns it away. See
 [docs/sessions.md](https://njprovk.github.io/leanpage/sessions/#traffic).
 
 ### Reading data
@@ -311,7 +318,7 @@ response = session.get(
     # or stop_when=".price": read once it is there, stop the rest of the page
     # or wait_until="settled": until the page stops changing for half a second
     evaluate="document.querySelector('.price').textContent",
-    screenshot="full",                                 # or True for the visible part
+    screenshot="full",                                 # True, "full", a selector, or a dict
     pdf=True,
 )
 response.result           # what the script returned
@@ -358,7 +365,7 @@ page.dialogs = "dismiss"                        # default "accept"; or a functio
 
 | Reading | Input |
 | --- | --- |
-| `title()`, `url`, `text(sel)`, `texts(sel)`, `count(sel)`, `attribute(sel, name)`, `value(sel)`, `content()`, `evaluate(js)`, `screenshot()`, `expect_response(pattern)`, `wait_for_response(pattern)`, `har_start()`/`har_save(path)` | `click(sel, button=, count=)`, `type(sel, text, delay=)`, `press(sel, "Control+a")`, `fill`, `select`, `check`, `uncheck`, `upload`, `hover`, `focus`, `scroll`, `key_down`, `key_up`, `mouse_down`, `mouse_up`, `mouse_move`, `wait_for(sel, visible=, hidden=)` |
+| `title()`, `url`, `text(sel)`, `texts(sel)`, `count(sel)`, `attribute(sel, name)`, `value(sel)`, `content()`, `evaluate(js)`, `screenshot(selector=, format=)`, `pdf()`, `expect_response(pattern)`, `wait_for_response(pattern)`, `har_start()`/`har_save(path)`, `expect_popup()`, `expect_download(path)`, `go_back()`, `go_forward()`, `reload()` | `click(sel, button=, count=)`, `type(sel, text, delay=)`, `press(sel, "Control+a")`, `fill`, `select`, `check`, `uncheck`, `upload`, `hover`, `focus`, `scroll`, `key_down`, `key_up`, `mouse_down`, `mouse_up`, `mouse_move`, `wait_for(sel, visible=, hidden=)` |
 
 With `humanize=True`, for the session, one page or one call, input takes a person's paths and
 time: the mouse travels to an element along a slightly bent path and stops somewhere around its
@@ -390,6 +397,7 @@ Session(privacy=True)                                   # a generated profile
 Session(privacy=True, seed=42)                          # the same profile every time
 Session(timezone="auto", proxy=pool)                    # each proxy's own timezone
 Session(timezone="Europe/Berlin", locale="de-DE")       # just these two
+Session(geo="auto", proxy=pool)                         # each proxy's timezone, language, place
 Session(humanize=True)                                  # mouse and wheel move on each page first
 ```
 
@@ -621,7 +629,7 @@ is Prometheus text: pages, tabs, queue, memory, and per proxy its requests, fail
 import leanpage
 
 leanpage.configure(
-    max_pages=8,            # tabs loading at once, per browser
+    max_pages=8,            # tabs loading at once, per browser; "auto" follows the memory
     browsers=2,             # Chromes in this process; sessions spread over them
     recycle_after=5000,     # replace a Chrome after this many pages...
     max_memory_mb=1500,     # ...or when it uses more memory than this

@@ -138,8 +138,12 @@ and how it learns that from Chrome is in [http-mode.md](http-mode.md).
 
 ## Auto mode
 
-`mode="auto"` asks for the page raw, as in raw mode, and looks at what came. It renders the
-page in fast mode only when the raw HTML is not what a browser would show:
+`mode="auto"` reads the page without rendering it, and looks at what came. Where curl_cffi
+is installed (`leanpage[http]`) that read is in http mode: Chrome's own request without a
+tab, a millisecond, and no tab slot taken, so plain pages never queue behind rendered ones.
+Without it, or with `auto_first="raw"`, it is a raw read through a tab. robots.txt and
+sitemaps are read the same way. It renders the page in fast mode only when the HTML is not
+what a browser would show:
 
 - an app shell: an empty `#root`, `#app`, `#__next` or similar, or less than about 200
   characters of text next to a script that runs (JSON-LD and templates do not count);
@@ -152,8 +156,13 @@ mode, while `/blog/...` on the same site is still read raw. A request that needs
 anyway (`wait_for`, `evaluate`, `capture`, a screenshot) and any method other than GET go
 straight to fast mode; a POST is never sent twice. `response.mode` says what was used.
 
-For pages that a raw read serves well, auto mode costs what raw mode costs; for a page that
-needs rendering the first time, it costs a raw read more than fast mode.
+For pages that read well without rendering, auto mode costs what http (or raw) mode costs;
+a page that needs rendering is rendered from the document already read, which the site is
+not asked for again, so the first time costs that read more than fast mode.
+
+Two more options save work on rendered pages: `frames=False` loads no frames at all, and
+`block_consent=True` leaves out cookie-consent banners. See
+[sessions.md](sessions.md#frames-and-banners).
 
 ## Fast mode, the default
 

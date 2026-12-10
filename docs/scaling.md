@@ -138,6 +138,14 @@ memory for ordinary pages. Start near the number of cores, or lower when memory 
 limit; see [server.md](server.md#memory). Raise it while throughput grows and the machine
 has CPU and memory to spare.
 
+`max_pages="auto"` (or `LEANPAGE_MAX_PAGES=auto`) starts from that same figure and then
+follows the memory: once a second, while the browser is at work, it reads what is left (the
+container's limit and use on Linux, else the machine's) and takes a tab away when less than
+a tenth, or 500 MB, is free, and adds one, up to twice the start, while requests wait and
+memory allows. A tab taken away finishes its page first. `stats()` reports the limit as it
+is. Use it where the pages differ a lot in weight, so that heavy ones do not get the
+container killed and light ones do not leave the machine idle.
+
 **browsers.** Start with 1. Consider a second browser when raising `max_pages` no longer
 raises throughput although the machine has CPU to spare, and the browser process (the `pid`
 in `stats()`) is busy for most of a core. Keep `browsers x max_pages` near the number of

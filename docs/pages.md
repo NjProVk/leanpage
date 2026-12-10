@@ -119,7 +119,8 @@ the elements listed (`None` lists all; the last line says how many were left out
 | `evaluate(js)` | The value of a JavaScript expression; a promise is awaited |
 | `call(function, *args)` | `function` called with JSON arguments, without building code from strings |
 | `snapshot()` | A `Document` of the current DOM, with `css()` (needs `leanpage[parse]`) |
-| `screenshot(path=None, full_page=False)` | PNG bytes |
+| `screenshot(path=None, full_page=False, selector=None, format="png", quality=None, scale=None)` | The picture's bytes: the viewport, the whole page or one element, as PNG, JPEG or WebP. See [capture.md](capture.md#screenshots) |
+| `pdf(path=None, format=..., landscape=..., margin=...)` | The page printed as PDF; see [capture.md](capture.md#pdf) |
 
 ## Input
 
@@ -152,6 +153,38 @@ changes that for one call. A missing element raises `TimeoutError`; a wrong one,
 
 The middle button in Chromium starts its scroll-by-mouse mode, which takes the following
 mouse movements for itself; use it only when that is what you want.
+
+## Windows, downloads and the history
+
+```python
+async with page.expect_popup() as opened:          # window.open(), a target=_blank link
+    await page.click("a.open-in-new-tab")
+other = await opened.value                          # a page like this one
+
+async with page.expect_download("exports/") as download:
+    await page.click("#export-csv")
+saved = await download.value                        # .path, .url, .filename, .size
+
+await page.go_back()                                # None when there is nothing before
+await page.go_forward()
+await page.reload(wait_until="load")
+```
+
+A window the page opens becomes a page of the session, with its cookies, proxy and
+User-Agent; the first document it loads may go before that is in place. It is closed with
+the page that opened it and takes no `max_pages` slot of its own. When a window opens as a
+tab of the same window, the page that opened it goes behind it, and Chromium answers input to
+a tab behind another only after seconds; leanpage brings a page to the front before it sends
+it input or takes its picture, which costs one call when it is behind and nothing otherwise.
+
+Downloads are refused at every other time. `expect_download(path)` lets one through for this
+page: `path` is a file, a folder for the name the site gives, or `None` for a temporary
+folder; the file is moved there once it is complete. To save a file by its address without a
+page, use `session.download(url, path)` (see [sessions.md](sessions.md#saving-a-file)).
+
+`go_back()`, `go_forward()` and `reload()` wait as `goto()` does and take its `wait_until`,
+`timeout`, `idle_time` and `max_inflight`. The blocking `Page` has the same methods; its
+`expect_popup()` gives a blocking page.
 
 ## Holding keys and buttons
 
