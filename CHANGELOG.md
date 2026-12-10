@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0
 
 ### Added
 
@@ -18,6 +18,9 @@
   has ended. The watchdog that cleans up after a killed Python works on macOS too.
 - macOS: shortcuts such as Cmd+A, Cmd+C and Alt+Backspace did nothing; Chrome there needs
   the editing command named with the key, and gets it now.
+- With `humanize`, a click could miss an element that was still moving: a smooth scroll
+  that began a few frames late, content that appeared above it. The mouse waits for the
+  scroll to begin and to end, and follows the element when it moved on the way.
 
 ## 0.8.0
 
