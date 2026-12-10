@@ -56,6 +56,9 @@ class _Blocking:
     def wait_for(self, selector, **kwargs):
         return self._run(self._target.wait_for(selector, **kwargs))
 
+    def outline(self, **kwargs):
+        return self._run(self._target.outline(**kwargs))
+
     def click(self, selector, **kwargs):
         return self._run(self._target.click(selector, **kwargs))
 

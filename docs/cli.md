@@ -165,10 +165,74 @@ leanpage crawl https://example.com/ --scope domain --deny "*/login*" --robots --
 | `--scope` | `host` (default): the start's host; `domain`: its subdomains too; `all`: anywhere. |
 | `--allow PATTERN`, `--deny PATTERN` | Follow only, or never, addresses matching these `*` patterns. Repeatable. |
 | `--robots` | Keep to the site's robots.txt, its Crawl-delay and `nofollow` pages. Off by default. |
+| `--sitemaps` | Also start from every page the site's sitemaps list. |
+| `--checkpoint FILE` | Keep the queue in FILE. Run the same command again after a stop to go on where it stopped; the output file is then appended to, not replaced. |
 
 Every option of `fetch` works too: `--mode` (default `auto`), `--concurrency`, proxies,
 `--extract`, `--capture`, `--text`, `--stop-when`, `--humanize`. The last line on stderr counts the pages and
 the failures. See [sessions.md](sessions.md#crawling-a-site).
+
+```bash
+leanpage crawl https://example.com/ --sitemaps --checkpoint crawl.state -o site.jsonl
+# ... stopped with Ctrl+C, killed, or the machine restarted; then the same again:
+leanpage crawl https://example.com/ --sitemaps --checkpoint crawl.state -o site.jsonl
+```
+
+## `leanpage sitemap URL`
+
+Prints a site's addresses, one per line, without rendering: those its sitemaps list, then the
+start page and its links that the sitemaps lack. See
+[sessions.md](sessions.md#a-sites-addresses).
+
+```bash
+leanpage sitemap https://example.com/ > urls.txt
+leanpage sitemap https://example.com/ --no-links --allow "*/blog/*" --limit 500
+leanpage sitemap https://example.com/ | leanpage fetch - -o pages.jsonl
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--limit N` | At most this many. Default 10000. |
+| `--scope`, `--allow`, `--deny` | As for `crawl`. |
+| `--no-links` | Only what the sitemaps list. |
+| `-o FILE` | Write the list to a file instead of stdout. |
+| `--proxy`, `--proxy-file`, `-H`, `--timeout`, `--insecure` | As for `get`. |
+
+The last line on stderr counts the addresses. The exit code is 0 when there was at least one,
+1 when there was none.
+
+## `leanpage watch FILE`
+
+Tells which pages of a list changed since the last run. The pages are remembered in a JSON
+file next to the list (`urls.txt.watch.json`, or `--state FILE`); see
+[sessions.md](sessions.md#watching-pages-for-changes).
+
+```bash
+leanpage watch urls.txt
+leanpage watch urls.txt --json > changes.jsonl
+leanpage watch urls.txt --mode http --all --no-diff
+```
+
+```text
+changed   https://shop.example/terms
+    -Returns are accepted within 30 days.
+    +Returns are accepted within 14 days.
+new       https://shop.example/privacy
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--state FILE` | The file that remembers the pages. Default: the list's name with `.watch.json`. |
+| `--mode` | `raw` (default) and `http` send conditional requests, which a server can answer with 304 and no body; other modes compare the content only. |
+| `--content` | `markdown` (default): the main content; `text`: the whole body. |
+| `--all` | Also list unchanged pages. |
+| `--json` | One JSON line per page: `url`, `status`, `http_status`, `diff`, or `error`. |
+| `--no-diff` | Print no diff. |
+| `-c`, `--concurrency N` | Pages at a time. Default 4. |
+| `--proxy`, `--proxy-file`, `-H`, `--timeout`, `--retry`, `--insecure` | As for `get`. |
+
+The last line on stderr counts the pages per outcome. The exit code is 0 when nothing changed,
+1 when a page changed or is new, and 2 when a page could not be loaded.
 
 ## `leanpage api URL`
 
@@ -193,6 +257,19 @@ curl -s localhost:8000/fetch -H "Authorization: Bearer change-me"      -d '{"url
 
 It listens on 127.0.0.1 unless `--host` says otherwise. Every endpoint, flag and answer is in
 [serve.md](serve.md).
+
+## `leanpage mcp`
+
+A Model Context Protocol server on stdin and stdout, which an MCP client such as Claude Code,
+Claude Desktop or Cursor starts: tools to read pages, pick data, list links and addresses,
+take screenshots and work pages with clicks and forms. Private addresses are refused unless
+`--allow-private` is given.
+
+```bash
+claude mcp add leanpage -- leanpage mcp
+```
+
+The tools, the client settings and the safety rules are in [mcp.md](mcp.md).
 
 ## `leanpage sweep`
 

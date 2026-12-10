@@ -65,3 +65,87 @@ def test_a_blocking_session_crawls_too():
         with Session() as session:
             items = list(session.crawl(origin.url("/site/"), mode="raw", max_pages=3))
     assert len(items) == 3 and paths(items)[0] == "/site/"
+
+
+def test_site_urls_come_from_the_sitemaps_and_the_start_page():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            found = await session.site_urls(origin.url("/site/"))
+            assert ["/" + url.split("/", 3)[3] for url in found] == [
+                "/site/",
+                "/site/orphan?x=1&y=2",  # Entities decoded, spaces trimmed.
+                "/site/a",  # Not the image the entry names.
+                "/site/b",  # From CDATA.
+                "/site/also-orphan",  # From a gzip file.
+                "/site/report.pdf",  # Listed, though a crawl would not load it.
+                "/site/logo.png",  # The start page's links that the sitemaps lack.
+            ]
+            assert origin.paths().count("/maps/index.xml") == 1, "an index naming itself"
+            assert "/maps/gone.xml" in origin.paths(), "a missing sitemap is skipped"
+
+            assert len(await session.site_urls(origin.url("/site/"), limit=3)) == 3
+            only = await session.site_urls(origin.url("/site/"), links=False, scope="all")
+            assert any("localhost" in url for url in only) and len(only) == 7
+
+            origin.sitemap_in_robots = False  # Then /sitemap.xml is where it is looked for.
+            assert await session.site_urls(origin.url("/"), links=False) == [
+                origin.url("/site/quiet")
+            ]
+
+    run(scenario)
+
+
+def test_a_crawl_can_start_from_the_sitemaps():
+    async def scenario(origin):
+        items = await crawled(origin, sitemaps=True)
+        assert sorted(paths(items)) == sorted(SITE | {"/site/orphan?x=1&y=2", "/site/also-orphan"})
+        seeded = await crawled(origin, sitemaps=True, max_depth=0)
+        assert sorted(paths(seeded)) == sorted(
+            ["/site/", "/site/orphan?x=1&y=2", "/site/a", "/site/b", "/site/also-orphan"]
+        )
+
+    run(scenario)
+
+
+def test_a_crawl_with_a_checkpoint_continues_where_it_stopped(tmp_path):
+    checkpoint = tmp_path / "crawl.jsonl"
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            start = origin.url("/site/")
+            first = []
+            pages = session.crawl(start, mode="raw", concurrency=1, checkpoint=checkpoint)
+            async for item in pages:
+                first.append(item)
+                if len(first) == 3:
+                    break  # As if the program had been stopped here.
+            await pages.aclose()
+            with checkpoint.open("a", encoding="utf-8") as file:
+                file.write('{"queued": "http://half')  # A line cut short by a kill.
+
+            rest = [
+                item
+                async for item in session.crawl(
+                    start, mode="raw", concurrency=1, checkpoint=checkpoint
+                )
+            ]
+            # The third page was handed out but not finished with: it comes again.
+            assert sorted(paths(first[:2]) + paths(rest)) == sorted(SITE)
+            assert paths(first)[2] == paths(rest)[0]
+            loads = origin.paths()
+            assert all(loads.count(path) == 1 for path in paths(first[:2]))
+
+            again = session.crawl(start, mode="raw", checkpoint=checkpoint)
+            assert [item async for item in again] == [], "a finished crawl has nothing left"
+            with pytest.raises(ValueError, match="checkpoint"):
+                async for _ in session.crawl(origin.url("/"), checkpoint=checkpoint):
+                    pass
+
+    run(scenario)
+
+
+def test_blocking_site_urls():
+    with Served() as origin:
+        with Session() as session:
+            found = session.site_urls(origin.url("/site/"), links=False)
+    assert len(found) == 6

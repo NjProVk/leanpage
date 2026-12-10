@@ -78,11 +78,13 @@ class Document:
 
         return tables(self._html_text())
 
-    def markdown(self, main: bool = True) -> str:
-        """The page as Markdown; `main=True` keeps only its main content."""
+    def markdown(self, main: bool = True, **options) -> "str | list[str]":
+        """The page as Markdown; `main=True` keeps only its main content. Options for
+        language models: `max_chars`, `chunks`, `query`, `references`; see
+        `extract.markdown`."""
         from .extract import markdown
 
-        return markdown(self._html_text(), self.url, main)
+        return markdown(self._html_text(), self.url, main, **options)
 
     def raise_for_status(self) -> "Document":
         if self.status_code >= 400:

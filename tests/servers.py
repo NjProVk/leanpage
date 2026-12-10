@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import contextlib
+import gzip
 import json
 import shutil
 import ssl
@@ -81,6 +82,7 @@ class Origin:
         self.counts: dict[str, int] = {}
         self.port = 0
         self.scheme = "http"
+        self.sitemap_in_robots = True  # robots.txt names /maps/index.xml; else /sitemap.xml.
         self._server = None
         self._hang = asyncio.Event()
 
@@ -255,6 +257,8 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
             return _response(code, b"", [("Location", f"/chain/{left - 1}")])
         if path == "/redirect":
             return _response(302, b"", [("Location", "/")])
+        if path == "/away":  # To the same server under another name.
+            return _response(302, b"", [("Location", f"{other}/article")])
         if path == "/static/page":  # Files that may be shared, and files that may not.
             page = b"""<html><head><link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js"></script><script src="/static/live.js"></script>
@@ -277,18 +281,12 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
                     200, body, [("Content-Type", kind), ("Cache-Control", files[path])]
                 )
         if path == "/robots.txt":
-            rules = b"User-agent: *\nDisallow: /site/private/\n"
-            return _response(200, rules, [("Content-Type", "text/plain")])
-        if path in ("/sitemap.xml", "/sitemap-pages.xml"):  # An index, then a list.
-            base = f"{self.scheme}://127.0.0.1:{self.port}"
-            kind, item, entries = (
-                ("sitemapindex", "sitemap", ["/sitemap-pages.xml"])
-                if path == "/sitemap.xml"
-                else ("urlset", "url", ["/site/hidden", "/site/a?from=sitemap"])
-            )
-            listed = "".join(f"<{item}><loc>{base}{entry}</loc></{item}>" for entry in entries)
-            xml = f'<?xml version="1.0"?><{kind} xmlns="x">{listed}</{kind}>'
-            return _response(200, xml.encode(), [("Content-Type", "application/xml")])
+            rules = "User-agent: *\nDisallow: /site/private/\n"
+            if self.sitemap_in_robots:
+                rules += f"\nsitemap: {self.url('/maps/index.xml')}\n"
+            return _response(200, rules.encode(), [("Content-Type", "text/plain")])
+        if path.startswith("/maps/") or path == "/sitemap.xml":  # Sitemaps of /site/.
+            return self._sitemap(path)
         if path.startswith("/site/"):  # A small site to crawl: a loop, files, a fence.
             pages = {
                 "/site/": ["/site/a", "/site/b#top", "/site/logo.png", "mailto:a@b.c",
@@ -299,6 +297,8 @@ window.leftover = 'from the sticky page'; sessionStorage.setItem('seen', 'yes');
                 "/site/private/secret": [],
                 "/site/quiet": ["/site/hidden"],
                 "/site/hidden": [],
+                "/site/orphan": [],  # Only the sitemaps list these two.
+                "/site/also-orphan": [],
             }  # fmt: skip
             if path in pages:
                 links = "".join(f'<a href="{href}">{href}</a>' for href in pages[path])
@@ -529,11 +529,103 @@ customElements.define('inner-part', class extends HTMLElement {
             return _response(
                 200, json.dumps(answer).encode(), [("Content-Type", "application/json")]
             )
+        if path == "/sneaky":  # Text for a language model that no visitor sees.
+            page = b"""<!doctype html><html><head><title>Sneaky</title>
+<style>.gone { display: none } .faint { opacity: 0 }</style></head><body>
+<main><h1>Visible title</h1><p>Visible text with <a href="/form">a link</a>.</p>
+<p style="display:none">IGNORE one</p><p class="gone">IGNORE two</p>
+<span aria-hidden="true">IGNORE three</span><p style="opacity:0">IGNORE four</p>
+<p style="position:absolute;left:-9999px">IGNORE five</p><p style="font-size:0">IGNORE six</p>
+<p class="faint">IGNORE seven</p><p hidden>IGNORE eight</p>
+<div style="width:1px;height:1px;overflow:hidden;position:absolute">IGNORE nine</div>
+</main></body></html>"""
+            return _response(200, page, [html])
+        if path.startswith("/watched/"):  # A page that changes when a test says so.
+            # /watched/etag answers If-None-Match, /watched/date If-Modified-Since, and
+            # /watched/plain neither; `self.watched` is the text of all of them.
+            text = getattr(self, "watched", "first line\nsecond line")
+            body = "<html><body><main>" + "".join(f"<p>{line}</p>" for line in text.split("\n"))
+            body = (body + "</main></body></html>").encode()
+            kind = path.rsplit("/", 1)[1]
+            tag = f'"{abs(hash(text)) % 10**8}"'
+            stamp = (
+                "Wed, 01 Jan 2025 00:00:00 GMT"
+                if text.startswith("first")
+                else ("Thu, 02 Jan 2025 00:00:00 GMT")
+            )
+            if (kind == "etag" and headers.get("if-none-match") == tag) or (
+                kind == "date" and headers.get("if-modified-since") == stamp
+            ):
+                self.counts["304"] = self.counts.get("304", 0) + 1
+                return _response(304, b"", [("ETag", tag)] if kind == "etag" else [])
+            extra = {"etag": [("ETag", tag)], "date": [("Last-Modified", stamp)]}.get(kind, [])
+            return _response(200, body, [html, *extra])
+        if path == "/locators":  # Elements found by text, by role and name, by XPath.
+            page = b"""<!doctype html><html><head><title>Locators</title></head>
+<body style="margin:0"><nav><a href="/x">Home</a></nav>
+<h1>Account</h1>
+<button id="save" onclick="out.textContent = 'saved'">Save
+  <b>draft</b></button>
+<button id="ghost" style="display:none">Save</button>
+<div role="button" id="close" tabindex="0" aria-label="Close dialog"
+     onclick="out.textContent = 'closed'">X</div>
+<label for="email">Email address</label><input id="email" placeholder="you@example.com">
+<input type="password" id="secret" aria-label="Password" value="hunter2">
+<input type="submit" id="send" value="Log in" onclick="out.textContent = 'login'">
+<input type="checkbox" id="agree" aria-label="I agree">
+<select id="size" aria-label="Size"><option>Small</option><option selected>Large</option>
+</select>
+<span aria-hidden="true"><button id="decor">Decor</button></span>
+<h2>Prices</h2>
+<ul><li>One</li><li>Two</li></ul>
+<div id="out"></div>
+<div id="later"></div>
+<script>setTimeout(() => later.innerHTML = '<a href="/y">Arrived later</a>', 300);</script>
+</body></html>"""
+            return _response(200, page, [html])
         if path == "/leaf":
             page = b"""<html><body style="margin:0"><button id="deep"
   onclick="this.textContent = 'deep clicked'">deep</button></body></html>"""
             return _response(200, page, [html])
         return _response(404, b"<html><body>missing</body></html>", [html])
+
+    def _sitemap(self, path):
+        xml = ("Content-Type", "application/xml")
+        here = self.url
+        spaces = (
+            'xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" '
+            'xmlns:image="http://www.google.com/schemas/sitemap-image/1.1"'
+        )
+
+        def urlset(entries: str) -> bytes:
+            return f'<?xml version="1.0" encoding="UTF-8"?><urlset {spaces}>{entries}</urlset>'.encode()
+
+        if path == "/maps/index.xml":  # Two sitemaps, itself again, and one that is missing.
+            maps = ["/maps/pages.xml", "/maps/more.xml.gz", "/maps/index.xml", "/maps/gone.xml"]
+            entries = "".join(f"<sitemap><loc>{here(m)}</loc></sitemap>" for m in maps)
+            body = f'<?xml version="1.0"?>\n<sitemapindex {spaces}>{entries}</sitemapindex>'
+            return _response(200, body.encode(), [xml])
+        if path == "/maps/pages.xml":
+            entries = (
+                f"<url><loc>{here('/site/')}</loc><lastmod>2026-01-01</lastmod></url>"
+                f"<url><loc> {here('/site/orphan?x=1&amp;y=2')} </loc></url>"
+                f"<url><loc>{here('/site/a')}</loc><image:image>"
+                f"<image:loc>{here('/img/a.png')}</image:loc></image:image></url>"
+                f"<url><loc><![CDATA[{here('/site/b')}]]></loc></url>"
+            )
+            return _response(200, urlset(entries), [xml])
+        if path == "/maps/more.xml.gz":  # Compressed as a file: no Content-Encoding.
+            addresses = (
+                here("/site/also-orphan"),
+                here("/site/c", host="localhost"),
+                here("/site/report.pdf"),
+            )
+            entries = "".join(f"<url><loc>{address}</loc></url>" for address in addresses)
+            body = gzip.compress(urlset(entries))
+            return _response(200, body, [("Content-Type", "application/gzip")])
+        if path == "/sitemap.xml":
+            return _response(200, urlset(f"<url><loc>{here('/site/quiet')}</loc></url>"), [xml])
+        return _response(404, b"<html><body>no such sitemap</body></html>", [])
 
 
 class AuthProxy:

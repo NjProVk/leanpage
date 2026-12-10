@@ -7,15 +7,18 @@
 
 Each address is loaded once, with the session's cookies, proxy and options. robots.txt is
 read only when asked for (`robots=True`): a crawl of a site of your own should not depend on
-the file a production site serves.
+the file a production site serves. `sitemaps=True` starts from the site's sitemaps as well,
+and `checkpoint=` keeps the queue in a file, so that a crawl that was stopped goes on.
 """
 
 import asyncio
 import fnmatch
+import json
 import logging
 import re
 import time
 from collections import deque
+from pathlib import Path
 from urllib.parse import urldefrag, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
@@ -57,7 +60,7 @@ def _domain(host: str) -> str:
     return ".".join(labels[-2:])
 
 
-def _matcher(rules, name: str):
+def matcher(rules, name: str):
     """A function telling whether an address matches `rules`: glob patterns ("*" for any
     text), compiled regular expressions, or functions of the address. None matches all."""
     if rules is None:
@@ -75,6 +78,108 @@ def _matcher(rules, name: str):
         else:
             raise TypeError(f"{name} takes patterns, compiled expressions or functions")
     return lambda url: any(test(url) for test in tests)
+
+
+def admits(url: str, home: str, scope: str, allowed, denied, files: bool = False) -> bool:
+    """Whether a crawl from the host `home` goes to `url`: within `scope`, matching `allow`
+    and not `deny` (see `matcher`), and, unless `files`, a page rather than a file."""
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        return False
+    host = parts.hostname or ""
+    if scope == "host" and host != home:
+        return False
+    if scope == "domain" and _domain(host) != _domain(home):
+        return False
+    if not files:
+        last = parts.path.rsplit("/", 1)[-1]
+        if "." in last and last.rsplit(".", 1)[1].lower() in _FILES:
+            return False
+    if allowed is not None and not allowed(url):
+        return False
+    return denied is None or not denied(url)
+
+
+class Checkpoint:
+    """A crawl's queue on disk, one JSON line per change, only ever appended to:
+
+        {"crawl": START}               the first line: what this file belongs to
+        {"queued": URL, "depth": N}    found, to be loaded
+        {"seen": URL}                  where a redirect led: not to be queued again
+        {"done": URL}                  loaded, and its links queued
+        {"skipped": URL}               not loaded: robots.txt disallows it
+        {"home": HOST, "at": URL}      the start redirected to this address
+        {"seeded": true}               the sitemaps have been read
+
+    A line cut short by a kill is ignored when the file is read again.
+    """
+
+    def __init__(self, path, start: str):
+        self.path = Path(path)
+        self.start = start
+        self.queued: dict[str, int] = {}
+        self.finished: set[str] = set()
+        self.seen: set[str] = set()
+        self.done = 0
+        self.home: str | None = None
+        self.base: str | None = None
+        self.seeded = False
+        self.fresh = True
+        if self.path.exists():
+            self._read()
+        self.file = self.path.open("a", encoding="utf-8")
+        if self.fresh:
+            self.write({"crawl": start})
+        elif self.path.stat().st_size and not self._ends_a_line():
+            self.file.write("\n")  # After a cut line, the next record starts a line of its own.
+
+    def _ends_a_line(self) -> bool:
+        with self.path.open("rb") as file:
+            file.seek(-1, 2)
+            return file.read(1) == b"\n"
+
+    def _read(self) -> None:
+        with self.path.open(encoding="utf-8", errors="replace") as file:
+            for line in file:
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue  # Cut short by a kill.
+                if not isinstance(record, dict):
+                    continue
+                if "crawl" in record:
+                    if record["crawl"] != self.start:
+                        raise ValueError(
+                            f"The checkpoint {self.path} belongs to a crawl from "
+                            f"{record['crawl']}, not from {self.start}"
+                        )
+                    self.fresh = False
+                elif "queued" in record:
+                    self.queued.setdefault(record["queued"], int(record.get("depth", 0)))
+                elif "done" in record:
+                    if record["done"] not in self.finished:
+                        self.done += 1
+                    self.finished.add(record["done"])
+                elif "skipped" in record:
+                    self.finished.add(record["skipped"])
+                elif "seen" in record:
+                    self.seen.add(record["seen"])
+                elif "home" in record:
+                    self.home, self.base = record["home"], record.get("at")
+                elif record.get("seeded"):
+                    self.seeded = True
+
+    def waiting(self) -> list[tuple[str, int]]:
+        return [(url, depth) for url, depth in self.queued.items() if url not in self.finished]
+
+    def write(self, record: dict) -> None:
+        self.file.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def flush(self) -> None:
+        self.file.flush()
+
+    def close(self) -> None:
+        self.file.close()
 
 
 class _Robots:
@@ -141,6 +246,8 @@ async def crawl(
     deny=None,
     robots: bool | str = False,
     concurrency: int | None = None,
+    sitemaps: bool = False,
+    checkpoint=None,
     options: dict,
 ):
     if scope not in SCOPES:
@@ -154,34 +261,49 @@ async def crawl(
     if concurrency < 1:
         raise ValueError("concurrency must be at least 1")
     start = normal(session._address(start))
-    allowed = _matcher(allow, "allow")
-    denied = _matcher(deny, "deny")
+    allowed = matcher(allow, "allow")
+    denied = matcher(deny, "deny")
     agent = robots if isinstance(robots, str) else "*"
-    rules = _Robots(session, agent, {"timeout": options.get("timeout")}) if robots else None
-    if rules is not None and rules.options["timeout"] is None:
-        del rules.options["timeout"]
+    timeout = {"timeout": options["timeout"]} if options.get("timeout") is not None else {}
+    rules = _Robots(session, agent, dict(timeout)) if robots else None
     home = urlsplit(start).hostname or ""
-
-    def follows(url: str) -> bool:
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https"):
-            return False
-        host = parts.hostname or ""
-        if scope == "host" and host != home:
-            return False
-        if scope == "domain" and _domain(host) != _domain(home):
-            return False
-        last = parts.path.rsplit("/", 1)[-1]
-        if "." in last and last.rsplit(".", 1)[1].lower() in _FILES:
-            return False
-        if allowed is not None and not allowed(url):
-            return False
-        return denied is None or not denied(url)
-
     waiting: deque[tuple[str, int]] = deque([(start, 0)])
     seen = {start}
-    running: dict[asyncio.Task, tuple[str, int]] = {}
     given = 0
+    seeding = sitemaps
+    saved = Checkpoint(checkpoint, start) if checkpoint is not None else None
+    if saved is not None:
+        if saved.fresh:
+            saved.write({"queued": start, "depth": 0})
+        else:  # Go on from where the last run stopped.
+            waiting = deque(saved.waiting())
+            seen = set(saved.queued) | saved.seen
+            given = saved.done
+            home = saved.home or home
+            seeding = sitemaps and not saved.seeded
+        saved.flush()
+
+    def follows(url: str) -> bool:
+        return admits(url, home, scope, allowed, denied)
+
+    def queue(url: str, depth: int) -> None:
+        seen.add(url)
+        waiting.append((url, depth))
+        if saved is not None:
+            saved.write({"queued": url, "depth": depth})
+
+    async def seed(base: str) -> None:
+        """Queue what the sitemaps list, as starting points (depth 0)."""
+        from .sitemaps import sitemap_urls
+
+        cap = None if max_pages is None else max(max_pages - given, 0) + len(seen)
+        for url in await sitemap_urls(session, base, keep=follows, limit=cap, options=timeout):
+            if url not in seen:
+                queue(url, 0)
+        if saved is not None:
+            saved.write({"seeded": True})
+
+    running: dict[asyncio.Task, tuple[str, int]] = {}
 
     async def load(url: str):
         if rules is not None:
@@ -189,6 +311,12 @@ async def crawl(
         return await session.get(url, **options)
 
     try:
+        if max_pages is not None and given >= max_pages:
+            return
+        if seeding and given:  # Going on with sitemaps that an earlier run did not read.
+            seeding = False
+            await seed((saved.base if saved is not None else None) or start)
+            saved.flush()
         while waiting or running:
             while (
                 waiting
@@ -198,6 +326,8 @@ async def crawl(
                 url, depth = waiting.popleft()
                 if rules is not None and not await rules.allows(url):
                     log.debug("robots.txt disallows %s", url)
+                    if saved is not None:
+                        saved.write({"skipped": url})
                     continue
                 running[asyncio.ensure_future(load(url))] = (url, depth)
             if not running:
@@ -211,24 +341,36 @@ async def crawl(
                     outcome = exc
                 given += 1
                 yield url, outcome
-                if isinstance(outcome, Exception) or outcome.status_code >= 400:
-                    continue
-                final = normal(outcome.url)
-                if given == 1 and final != start:
-                    home = urlsplit(final).hostname or home  # The site lives where it sent us.
-                seen.add(final)
-                if max_depth is not None and depth >= max_depth:
-                    continue
-                if rules is not None and "nofollow" in (outcome.meta.get("robots") or ""):
-                    continue
-                for link in outcome.links():
-                    address = normal(link)
-                    if address not in seen and follows(address):
-                        seen.add(address)
-                        waiting.append((address, depth + 1))
+                usable = not isinstance(outcome, Exception) and outcome.status_code < 400
+                if usable:
+                    final = normal(outcome.url)
+                    if given == 1 and final != start:
+                        home = urlsplit(final).hostname or home  # The site lives where it sent us.
+                        if saved is not None:
+                            saved.write({"home": home, "at": final})
+                    if final not in seen:
+                        seen.add(final)
+                        if saved is not None:
+                            saved.write({"seen": final})
+                if seeding:  # After the first page: it says where the site really lives.
+                    seeding = False
+                    await seed(normal(outcome.url) if usable else start)
+                follow = usable and (max_depth is None or depth < max_depth)
+                if follow and rules is not None:
+                    follow = "nofollow" not in (outcome.meta.get("robots") or "")
+                if follow:
+                    for link in outcome.links():
+                        address = normal(link)
+                        if address not in seen and follows(address):
+                            queue(address, depth + 1)
+                if saved is not None:
+                    saved.write({"done": url})
+                    saved.flush()
             if max_pages is not None and given >= max_pages:
                 break
     finally:
         for task in running:
             task.cancel()
         await asyncio.gather(*running, return_exceptions=True)
+        if saved is not None:
+            saved.close()

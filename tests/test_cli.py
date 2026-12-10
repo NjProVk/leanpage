@@ -161,3 +161,44 @@ def test_api_lists_what_a_page_fetches():
     assert "--mode raw" in done.stdout, "it says how to read the API directly"
     records = json.loads(found.stdout)
     assert {record["url"].rsplit("/", 1)[-1] for record in records} >= {"items?page=1", "meta"}
+
+
+def test_sitemap_prints_a_sites_addresses():
+    with Served() as origin:
+        done = cli("sitemap", origin.url("/site/"), "--no-links")
+        limited = cli("sitemap", origin.url("/site/"), "--limit", "2")
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    assert lines[0] == origin.url("/site/") and len(lines) == 6
+    assert "6 addresses" in done.stderr
+    assert len(limited.stdout.splitlines()) == 2
+
+
+def test_a_crawl_with_a_checkpoint_goes_on_after_a_stop(tmp_path):
+    with Served() as origin:
+        output, state = tmp_path / "site.jsonl", tmp_path / "crawl.state"
+        args = ("--mode", "raw", "-c", "1", "--checkpoint", str(state), "-o", str(output))
+        first = cli("crawl", origin.url("/site/"), "--max-pages", "3", *args)
+        assert first.returncode == 0, first.stderr
+        rest = cli("crawl", origin.url("/site/"), "--sitemaps", *args)
+    lines = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    pages = [line["url"].split("/", 3)[3] for line in lines]
+    assert len(pages) == len(set(pages)) == 9, "the second run appended the rest"
+    assert "site/orphan?x=1&y=2" in pages, "sitemaps read when the crawl went on"
+    assert rest.returncode == 0 and "6 pages, 0 failed" in rest.stderr
+
+
+def test_watch_says_what_changed_since_the_last_run(tmp_path):
+    with Served() as origin:
+        urls, state = tmp_path / "pages.txt", tmp_path / "pages.json"
+        urls.write_text(f"{origin.url('/watched/etag')}\n{origin.url('/watched/plain')}\n")
+        first = cli("watch", str(urls), "--state", str(state))
+        assert first.returncode == 1 and first.stdout.count("new ") == 2, first.stderr
+        quiet = cli("watch", str(urls), "--state", str(state))
+        assert quiet.returncode == 0 and quiet.stdout == ""
+        assert "2 unchanged" in quiet.stderr
+        origin.watched = "first line\nsecond line, edited"
+        changed = cli("watch", str(urls), "--state", str(state), "--json")
+    lines = [json.loads(line) for line in changed.stdout.splitlines()]
+    assert changed.returncode == 1 and [line["status"] for line in lines] == ["changed"] * 2
+    assert "+second line, edited" in lines[0]["diff"]

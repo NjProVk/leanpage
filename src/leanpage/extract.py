@@ -11,15 +11,29 @@ A spec describes what to pick from a page, as a dict of field name -> rule:
 to HTML in Python. On the same document both give the same result.
 """
 
+import dataclasses
 import functools
 import json
+import math
 import re
 from html import unescape
 from html.entities import html5 as _ENTITIES
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
-__all__ = ["compile_spec", "extract_html", "json_ld", "links", "markdown", "meta", "tables"]
+__all__ = [
+    "compile_spec",
+    "extract_html",
+    "json_ld",
+    "links",
+    "markdown",
+    "meta",
+    "selector",
+    "skeleton",
+    "suggest_spec",
+    "tables",
+    "typed",
+]
 
 
 # --- Tokens --------------------------------------------------------------------------------------
@@ -787,6 +801,27 @@ def _invisible(node: _Node) -> bool:
     return bool(style) and _DISPLAY_NONE.search(style) is not None
 
 
+_CONCEALING = re.compile(
+    r"visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0*(?:\.0*)?\s*(?:;|!|$)"
+    r"|font-size\s*:\s*0+(?:\.0*)?(?:px|em|rem|pt|%)?\s*(?:;|!|$)",
+    re.IGNORECASE,
+)
+
+
+def _concealed(node: _Node) -> bool:
+    """`_invisible`, and also hidden from people in other ways a page's HTML says:
+    aria-hidden, or an inline style with visibility: hidden, opacity: 0 or font-size: 0.
+    For text a language model reads, which hidden text could give orders to."""
+    if _invisible(node):
+        return True
+    if not node.source:
+        return False
+    if (node.get("aria-hidden") or "").strip().lower() == "true":
+        return True
+    style = node.get("style")
+    return bool(style) and _CONCEALING.search(style) is not None
+
+
 def _integer(value: str | None, default: int) -> int:
     try:
         return int((value or "").strip())
@@ -797,15 +832,33 @@ def _integer(value: str | None, default: int) -> int:
 class _Markdown:
     """Renders a _Tree as Markdown. Blocks are (kind, text) pairs, joined at the end."""
 
-    def __init__(self, resolve: _Resolver, layout: set, cut_tags: frozenset, cut: set):
+    def __init__(
+        self,
+        resolve: _Resolver,
+        layout: set,
+        cut_tags: frozenset,
+        cut: set,
+        references: dict[str, int] | None = None,
+        strict: bool = False,
+    ):
         self.url = resolve
         self.layout = layout  # Tables that hold tables: read as content, not as a grid.
         self.cut_tags = cut_tags  # Elements left out wherever they are: nav, aside.
         self.cut = cut  # Particular elements left out: the page's header and footer.
         self.marks: set[str] = set()  # Emphasis already open: <b> inside <b> adds nothing.
+        # Addresses as numbered references: address -> number, in the order of first use.
+        self.references = references
+        self.hidden = _concealed if strict else _invisible
+
+    def target(self, url: str) -> str:
+        """`(url)` after a link's text, or a reference to be numbered at the end."""
+        if self.references is None:
+            return f"({_destination(url)})"
+        number = self.references.setdefault(url, len(self.references) + 1)
+        return f"[{_REF_MARK}{number}{_REF_MARK}]"
 
     def skipped(self, node: _Node) -> bool:
-        return node.tag in self.cut_tags or node in self.cut or _invisible(node)
+        return node.tag in self.cut_tags or node in self.cut or self.hidden(node)
 
     # Blocks.
 
@@ -999,7 +1052,7 @@ class _Markdown:
         lead, core, trail = _edges(inner)
         if not core:
             return lead
-        return f"{lead}[{core}]({_destination(self.url(href))}){trail}"
+        return f"{lead}[{core}]{self.target(self.url(href))}{trail}"
 
     def image(self, node: _Node) -> str:
         source = (node.get("src") or "").strip(_URL_EDGES)
@@ -1009,7 +1062,7 @@ class _Markdown:
             if not source or source.startswith("data:"):
                 return ""
         alt = _ESCAPE_LINK.sub(_escaped, _SPACE.sub(" ", node.get("alt") or "").strip(" "))
-        return f"![{alt}]({_destination(self.url(source))})"
+        return f"![{alt}]{self.target(self.url(source))}"
 
     def raw_text(self, node: _Node, parts: list[str], line_break: str) -> None:
         for child in node.children:
@@ -1048,7 +1101,16 @@ def _content(tree: _Tree, main: bool) -> tuple[list[_Node], frozenset, set]:
     return whole, frozenset({"nav", "aside"}), tree.banners
 
 
-def markdown(html: str, base_url: str, main: bool = True) -> str:
+def markdown(
+    html: str,
+    base_url: str,
+    main: bool = True,
+    *,
+    max_chars: int | None = None,
+    chunks: int | None = None,
+    query: str | None = None,
+    references: bool = False,
+) -> "str | list[str]":
     """The page as readable Markdown.
 
     Headings, paragraphs, emphasis, links and images (absolute addresses), nested lists,
@@ -1059,14 +1121,321 @@ def markdown(html: str, base_url: str, main: bool = True) -> str:
     With `main=True` only the main content is kept: the page's <main> if it has one, else
     its <article> elements, else the whole page without <nav>, <aside> and the page's own
     <header> and <footer>. `main=False` renders the whole page.
+
+    For language models and search indexes:
+
+    max_chars   at most this many characters: whole blocks, then whole sentences, table
+                rows or lines of the block that does not fit
+    chunks      a size in characters: a list of pieces of at most that size, each starting
+                at a heading where one starts, split between blocks, then sentences, rows
+                or lines; a table piece repeats the table's header
+    query       only the pieces (1000 characters, or `chunks`) most relevant to the query,
+                by BM25: as many as fit `max_chars` (4000 by default), in page order with
+                "…" where some were left out; with `chunks`, the list of relevant pieces,
+                best first
+    references  links and images as numbered references, `[text][1]`, with the addresses
+                listed at the end (of each piece, with `chunks`)
     """
+    return _markdown(html, base_url, main, max_chars, chunks, query, references)
+
+
+def _markdown(html, base_url, main, max_chars, chunks, query, references, strict=False):
+    """`markdown`; `strict` leaves out what `_concealed` finds as well."""
+    if chunks is not None and (isinstance(chunks, bool) or chunks < 1):
+        raise ValueError("chunks is a size in characters, at least 1")
+    if max_chars is not None and max_chars < 1:
+        raise ValueError("max_chars must be at least 1")
+    numbers: dict | None = {} if references else None
+    blocks = _blocks(html, base_url, main, numbers, strict)
+    if chunks is None and query is None and max_chars is None and numbers is None:
+        return _join(blocks)
+    urls = {number: url for url, number in (numbers or {}).items()}
+    finish = (lambda text: _referenced(text, urls)) if numbers is not None else (lambda t: t)
+    if query is not None:
+        pieces = _chunked(blocks, chunks or 1000)
+        ranked = _ranked([_join(piece) for piece in pieces], query)
+        if chunks is not None:
+            return _within([finish(_join(pieces[index])) for index in ranked], max_chars)
+        return _best(pieces, ranked, max_chars or 4000, finish)
+    if chunks is not None:
+        return _within([finish(_join(piece)) for piece in _chunked(blocks, chunks)], max_chars)
+    if max_chars is None:
+        return finish(_join(blocks))
+    budget = max_chars
+    while True:  # References at the end take room too: leave it for them.
+        text = finish(_join(_fit(blocks, budget)))
+        if len(text) <= max_chars or budget <= 1:
+            return text[:max_chars]
+        budget -= len(text) - max_chars
+
+
+def _blocks(
+    html: str, base_url: str, main: bool, references: dict | None, strict: bool = False
+) -> list:
     tree = _Tree(html)
     nodes, cut_tags, cut = _content(tree, main)
-    renderer = _Markdown(_Resolver(_base_of(base_url, tree.base)), tree.layout, cut_tags, cut)
+    resolve = _Resolver(_base_of(base_url, tree.base))
+    renderer = _Markdown(resolve, tree.layout, cut_tags, cut, references, strict)
     blocks: list = []
     for node in nodes:
         renderer.flow(node, blocks)
-    return _join(blocks)
+    return blocks
+
+
+def _plain_page(html: str, main: bool = True, strict: bool = False) -> str:
+    """The page's text without markup: a line per block, whitespace collapsed, at most one
+    empty line in a row. What `markdown` leaves out is left out here too."""
+    tree = _Tree(html)
+    nodes, cut_tags, cut = _content(tree, main)
+    hidden = _concealed if strict else _invisible
+    parts: list[str] = []
+
+    def walk(node: _Node) -> None:
+        for child in node.children:
+            if child.__class__ is str:
+                parts.append(child)
+            elif child.tag in cut_tags or child in cut or hidden(child):
+                continue
+            elif child.tag in _BLOCK or child.tag == "br":
+                parts.append("\n")
+                walk(child)
+                parts.append("\n")
+            elif child.tag == "img":
+                alt = child.get("alt")
+                if alt:
+                    parts.append(f" {alt} ")
+            else:
+                walk(child)
+
+    for node in nodes:
+        walk(node)
+        parts.append("\n")
+    lines = [" ".join(line.split()) for line in "".join(parts).split("\n")]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+# --- Markdown for language models: lengths, pieces, relevance, references -----------------------
+
+_REF_MARK = "\x01"  # Around a reference number until the references are numbered for good.
+_REF_PLACE = re.compile("\\[\x01([0-9]+)\x01\\]")
+_SENTENCE_END = re.compile(r"(?<=[.!?…])\s+(?=\S)")
+_FENCE_LINE = re.compile(r"^(`{3,}|~{3,})")
+
+
+def _clip(text: str, size: int) -> str:
+    """At most `size` characters, at a space if one is not too far back, with "…"."""
+    if len(text) <= size:
+        return text
+    cut = text[: max(size - 1, 0)]
+    space = cut.rfind(" ")
+    if space >= size // 2:
+        cut = cut[:space]
+    return cut.rstrip() + "…" if size > 1 else cut[:size]
+
+
+def _atoms(kind: str, text: str) -> tuple[str, list[str], str, str]:
+    """(prefix, the smallest parts of a block, how they join, suffix). A prefix and suffix
+    go around every piece: a table's header, a code block's fences."""
+    if kind == "table":
+        lines = text.split("\n")
+        return "\n".join(lines[:2]) + "\n", lines[2:], "\n", ""
+    if kind == "pre":
+        lines = text.split("\n")
+        if len(lines) >= 2 and _FENCE_LINE.match(lines[0]):
+            return lines[0] + "\n", lines[1:-1], "\n", "\n" + lines[-1]
+        return "", lines, "\n", ""
+    if kind == "list":
+        items: list[str] = []
+        for line in text.split("\n"):
+            if items and (line[:1] == " " or not line):
+                items[-1] += "\n" + line
+            else:
+                items.append(line)
+        return "", items, "\n", ""
+    if kind in ("p", "q"):
+        parts, start = [], 0
+        for found in _SENTENCE_END.finditer(text):
+            parts.append(text[start : found.start()])
+            start = found.end()
+        parts.append(text[start:])
+        return "", parts, " ", ""
+    return "", [text], " ", ""
+
+
+def _pieces(kind: str, text: str, size: int, first: int | None = None, words=True) -> list[str]:
+    """A block in pieces of at most `size` (the first at most `first`) characters, split
+    between its parts. With `words`, also between words, and within one that is too long."""
+    prefix, atoms, joint, suffix = _atoms(kind, text)
+    pieces: list[str] = []
+    current: list[str] = []
+    room = (first if first is not None else size) - len(prefix) - len(suffix)
+    for atom in atoms:
+        if kind in ("p", "q") and words and len(atom) > size:
+            atom_parts = atom.split(" ")
+        else:
+            atom_parts = [atom]
+        for part in atom_parts:
+            length = len(joint.join([*current, part]))
+            if current and length > room:
+                pieces.append(prefix + joint.join(current) + suffix)
+                current, room = [], size - len(prefix) - len(suffix)
+            current.append(part)
+    if current:
+        pieces.append(prefix + joint.join(current) + suffix)
+    if kind == "q":
+        pieces = [piece if piece.startswith(">") else "> " + piece for piece in pieces]
+    if words:  # A part longer than a whole piece: cut, as nothing else is left.
+        pieces = [cut for piece in pieces for cut in _sliced(piece, size)]
+    return pieces
+
+
+def _sliced(text: str, size: int) -> list[str]:
+    return [text] if len(text) <= size else [text[i : i + size] for i in range(0, len(text), size)]
+
+
+def _chunked(blocks: list, size: int) -> list[list]:
+    """Blocks grouped into pieces of at most `size` characters; a heading starts a piece
+    unless the piece has nothing but headings yet, and keeps the start of its text."""
+    chunks: list[list] = []
+    current: list = []
+    length = 0
+    body = False  # Whether `current` has more than headings.
+
+    def close() -> None:
+        nonlocal current, length, body
+        if current:
+            chunks.append(current)
+        current, length, body = [], 0, False
+
+    for kind, text in blocks:
+        if kind == "h" and body:
+            close()
+        room = size - (length + 2 if current else 0)
+        if len(text) <= room:
+            pieces = [text]
+        elif current and not body and room >= min(80, size // 2) and kind != "h":
+            pieces = _pieces(kind, text, size, first=room)
+        else:
+            close()
+            pieces = _pieces(kind, text, size) if len(text) > size else [text]
+        for piece in pieces:
+            if current and length + 2 + len(piece) > size:
+                close()
+            current.append((kind, piece))
+            length += len(piece) + (2 if length else 0)
+            body = body or kind != "h"
+    close()
+    return chunks
+
+
+def _fit(blocks: list, size: int) -> list:
+    """The leading blocks that fit in `size` characters, then what fits of the next one: its
+    first sentences, rows or lines. A heading is not left at the end without its text."""
+    kept: list = []
+    length = 0
+    for kind, text in blocks:
+        room = size - (length + 2 if kept else 0)
+        if len(text) <= room:
+            kept.append((kind, text))
+            length += len(text) + (2 if len(kept) > 1 else 0)
+            continue
+        if room > 0:
+            head = _pieces(kind, text, room, words=False)[0]
+            if len(head) <= room and head != text:
+                kept.append((kind, head))
+            elif not kept:
+                kept.append((kind, _clip(text, size)))
+        break
+    while len(kept) > 1 and kept[-1][0] == "h":
+        kept.pop()
+    return kept
+
+
+def _within(pieces: list[str], max_chars: int | None) -> list[str]:
+    """The leading pieces whose lengths add up to at most `max_chars`."""
+    if max_chars is None:
+        return pieces
+    kept, total = [], 0
+    for piece in pieces:
+        if total + len(piece) > max_chars:
+            break
+        kept.append(piece)
+        total += len(piece)
+    return kept
+
+
+_TERM = re.compile(r"\w+")
+_DESTINATION = re.compile(r"\]\((?:[^()\s]|\([^()\s]*\))*\)|\[\x01[0-9]+\x01\]")
+
+
+def _terms(text: str) -> list[str]:
+    """Words for relevance, in lower case; a plural "s" is dropped."""
+    found = []
+    for word in _TERM.findall(text.lower()):
+        if len(word) < 2 and not word.isdigit():
+            continue
+        if len(word) > 3 and word[-1] == "s" and word[-2] != "s":
+            word = word[:-1]
+        found.append(word)
+    return found
+
+
+def _ranked(texts: list[str], query: str) -> list[int]:
+    """Indexes of the texts that share words with the query, best first, by Okapi BM25."""
+    wanted = set(_terms(query))
+    if not wanted or not texts:
+        return []
+    documents = [_terms(_DESTINATION.sub("]", text)) for text in texts]
+    count = len(documents)
+    average = sum(map(len, documents)) / count or 1.0
+    frequency = {term: sum(term in set(words) for words in documents) for term in wanted}
+    k1, b = 1.5, 0.75
+    scores = []
+    for index, words in enumerate(documents):
+        counts: dict[str, int] = {}
+        for word in words:
+            if word in wanted:
+                counts[word] = counts.get(word, 0) + 1
+        score = 0.0
+        for term, tf in counts.items():
+            idf = math.log(1 + (count - frequency[term] + 0.5) / (frequency[term] + 0.5))
+            score += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * len(words) / average))
+        if score > 0:
+            scores.append((-score, index))
+    return [index for _, index in sorted(scores)]
+
+
+def _best(pieces: list[list], ranked: list[int], max_chars: int, finish) -> str:
+    """The best pieces that fit `max_chars`, in page order, "…" where pieces were left out."""
+    chosen: list[int] = []
+    for index in ranked:
+        trial = sorted([*chosen, index])
+        if len(_gapped(pieces, trial, finish)) <= max_chars:
+            chosen = trial
+    return _gapped(pieces, chosen, finish)
+
+
+def _gapped(pieces: list[list], chosen: list[int], finish) -> str:
+    parts: list[str] = []
+    for position, index in enumerate(chosen):
+        if position and index != chosen[position - 1] + 1:
+            parts.append("…")
+        parts.append(_join(pieces[index]))
+    return finish("\n\n".join(parts))
+
+
+def _referenced(text: str, urls: dict[int, str]) -> str:
+    """Reference marks numbered from 1 in the order they appear, and the list at the end."""
+    numbers: dict[str, int] = {}
+
+    def number(found: re.Match) -> str:
+        return f"[{numbers.setdefault(found.group(1), len(numbers) + 1)}]"
+
+    text = _REF_PLACE.sub(number, text)
+    if not numbers:
+        return text
+    listing = "\n".join(f"[{new}]: {_destination(urls[int(old)])}" for old, new in numbers.items())
+    return f"{text}\n\n{listing}" if text else listing
 
 
 # --- Specs ---------------------------------------------------------------------------------------
@@ -1154,6 +1523,8 @@ def _rule(rule: Any, where: str) -> list:
 
 def _compile(spec: dict) -> list:
     """The spec checked and put in one canonical form: [kind, css, attribute or fields]."""
+    if _is_model(spec):
+        spec = model_spec(spec)
     if not isinstance(spec, dict):
         raise ValueError(f"a spec is a dict of field name -> rule, not {type(spec).__name__}")
     return ["obj", *_scope_rule(spec, "spec", top=True)]
@@ -1208,8 +1579,9 @@ def compile_spec(spec: dict) -> str:
     """A JavaScript expression that applies `spec` to the page it runs in.
 
     Evaluate it in the page's main world with `returnByValue` (as `evaluate=` does); its
-    value is the extracted data. Raises ValueError for a malformed spec. An invalid CSS
-    selector throws in the page, with the message 'Invalid CSS selector: ...'.
+    value is the extracted data, a dict (`typed()` makes a model's instance of it). Raises
+    ValueError for a malformed spec. An invalid CSS selector throws in the page, with the
+    message 'Invalid CSS selector: ...'.
     """
     return _SCRIPT.replace("__RULE__", json.dumps(_compile(spec)))
 
@@ -1274,7 +1646,7 @@ def extract_html(html: str, spec: dict, base_url: str) -> Any:
 
     `base_url` is the page's address, for `@href` and `@src`. Needs selectolax:
     `pip install "leanpage[parse]"`. Raises ValueError for a malformed spec or an invalid
-    CSS selector.
+    CSS selector. For a pydantic model, the result is an instance of it.
     """
     rule = _compile(spec)
     try:
@@ -1284,4 +1656,288 @@ def extract_html(html: str, spec: dict, base_url: str) -> Any:
     tree = LexborHTMLParser(html)
     found = tree.css_first("base[href]")
     href = None if found is None else found.attributes.get("href") or ""
-    return _Picker(tree, _base_of(base_url, href), SelectolaxError).run(tree, rule)
+    return typed(spec, _Picker(tree, _base_of(base_url, href), SelectolaxError).run(tree, rule))
+
+
+# --- Specs as pydantic models ------------------------------------------------------------------
+#
+# pydantic is never imported here unless `selector()` is called: a model is recognised by its
+# attributes, and its own class does the validation.
+
+
+def selector(css: str, **field_options) -> Any:
+    """A pydantic field read from the page by `css`, a rule as in a spec ("h1", "a@href"):
+
+        class Product(BaseModel):
+            title: str = selector("h1")
+            price: float = selector(".price")
+            tags: list[str] = selector(".tag")
+            reviews: list[Review] = selector(".review")     # a model: read inside each match
+            sku: str | None = selector(".sku", default=None)
+
+    A list type reads every match, a model type a scope. Other options go to `Field()`.
+    Needs pydantic.
+    """
+    try:
+        from pydantic import Field
+    except ImportError as exc:
+        raise ImportError("selector() makes pydantic fields: pip install pydantic") from exc
+    return Field(json_schema_extra={"selector": css}, **field_options)
+
+
+def _is_model(spec: Any) -> bool:
+    return (
+        isinstance(spec, type) and hasattr(spec, "model_fields") and hasattr(spec, "model_validate")
+    )
+
+
+def _unwrapped(annotation: Any) -> Any:
+    """`X | None` and `Optional[X]` as X."""
+    import types
+    import typing
+
+    if typing.get_origin(annotation) in (typing.Union, types.UnionType):
+        inner = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
+        if len(inner) == 1:
+            return inner[0]
+    return annotation
+
+
+def model_spec(model: type) -> dict:
+    """The spec a pydantic model describes; ValueError for a field without a selector."""
+    import typing
+
+    spec: dict = {}
+    for name, field in model.model_fields.items():
+        extra = field.json_schema_extra if isinstance(field.json_schema_extra, dict) else {}
+        css = extra.get("selector")
+        if not isinstance(css, str):
+            raise ValueError(
+                f"{model.__name__}.{name} has no selector: declare it as "
+                f'{name}: ... = selector("css"), or Field(json_schema_extra={{"selector": ...}})'
+            )
+        annotation = _unwrapped(field.annotation)
+        every = typing.get_origin(annotation) in (list, tuple, set, frozenset)
+        if every:
+            arguments = typing.get_args(annotation)
+            annotation = _unwrapped(arguments[0]) if arguments else str
+        if _is_model(annotation):
+            rule: Any = {"_": css, **model_spec(annotation)}
+        else:
+            rule = css
+        spec[field.alias or name] = [rule] if every else rule
+    return spec
+
+
+def typed(spec: Any, data: Any) -> Any:
+    """What a spec found, as an instance when the spec is a pydantic model (which validates
+    it, and raises its ValidationError for a value it does not take); else `data` itself."""
+    return spec.model_validate(data) if _is_model(spec) else data
+
+
+# --- Specs written by a language model ---------------------------------------------------------
+
+_KEPT_ATTRIBUTES = ("id", "class", "itemprop", "itemtype", "role", "name", "type", "href", "src")
+_KEPT_ALSO = ("alt", "title", "aria-label", "content", "datetime", "rel", "for")
+
+
+def skeleton(html: str, max_chars: int = 12_000) -> str:
+    """The page's structure in few characters, for a language model to write selectors for:
+    the body's elements with the attributes selectors use (id, class, itemprop, data-*,
+    href, ...), texts shortened, scripts and styles left out, and runs of similar siblings
+    (product cards, rows) shown by their first two."""
+    tree = _Tree(html)
+    lines: list[str] = []
+    size = 0
+    full = False
+
+    def tag_of(node: _Node) -> str:
+        found = _attributes(node.source) if node.source else {}
+        parts = [node.tag]
+        data = 0
+        for name, value in found.items():
+            if name in _KEPT_ATTRIBUTES or name in _KEPT_ALSO:
+                pass
+            elif name.startswith("data-") and data < 3:
+                data += 1
+            else:
+                continue
+            value = " ".join(value.split())
+            if len(value) > 60:
+                value = value[:57] + "..."
+            parts.append(f'{name}="{value}"')
+        return "<" + " ".join(parts) + ">"
+
+    def text_of(node: _Node) -> str:
+        parts: list[str] = []
+        _plain_text(node, parts)
+        text = " ".join("".join(parts).split())
+        return text if len(text) <= 80 else text[:77] + "..."
+
+    def add(line: str, depth: int) -> bool:
+        nonlocal size, full
+        line = " " * min(depth, 12) + line
+        if size + len(line) + 1 > max_chars - 45:
+            full = True
+            return False
+        lines.append(line)
+        size += len(line) + 1
+        return True
+
+    def signature(node: _Node) -> tuple:
+        return node.tag, node.get("class") or ""
+
+    def render(node: _Node, depth: int) -> None:
+        if full:
+            return
+        elements = [child for child in node.children if child.__class__ is not str]
+        texts = "".join(child for child in node.children if child.__class__ is str).strip()
+        if not elements:
+            text = text_of(node)
+            void = node.tag in _VOID
+            add(tag_of(node) + ("" if void else f"{text}</{node.tag}>"), depth)
+            return
+        if not add(tag_of(node), depth):
+            return
+        if texts:
+            add(" ".join(texts.split())[:80], depth + 1)
+        index = 0
+        while index < len(elements) and not full:
+            child = elements[index]
+            run = index + 1
+            while run < len(elements) and signature(elements[run]) == signature(child):
+                run += 1
+            for shown in elements[index : min(run, index + 2)]:
+                render(shown, depth + 1)
+            if run - index > 2:
+                tag, css = signature(child)
+                kind = f'<{tag} class="{css}">' if css else f"<{tag}>"
+                add(f"<!-- {run - index - 2} more {kind} like these -->", depth + 1)
+            index = run
+        add(f"</{node.tag}>", depth)
+
+    root = tree.body or tree.root
+    for child in root.children:
+        if child.__class__ is not str:
+            render(child, 0)
+    if full:
+        lines.append("<!-- the rest of the page is left out -->")
+    return "\n".join(lines)
+
+
+_SPEC_RULES = """A spec is a JSON object of field name -> rule. Rules:
+- "css": the text of the first element the CSS selector matches
+- "css@attr": an attribute of the first match ("a@href", "img@src" give absolute addresses)
+- ["css"] or ["css@attr"]: a list, one value per match
+- {"_": "css", "field": rule, ...}: one object, its fields read inside the first match
+- [{"_": "css", "field": rule, ...}]: a list of such objects, one per match
+Inside an object, selectors look inside its "_" element; "" or "@attr" means that element.
+Use selectors that fit the page below: ids, stable class names, itemprop and data-
+attributes rather than positions such as :nth-child."""
+
+
+@dataclasses.dataclass
+class SpecSuggestion:
+    """What `suggest_spec` came back with."""
+
+    spec: dict  # The spec, checked: it compiles.
+    data: Any  # What it found on the page.
+    empty: list[str]  # Fields that found nothing: None, "" or an empty list.
+    answer: str  # The model's last answer, as it was.
+
+    @property
+    def ok(self) -> bool:
+        return not self.empty
+
+
+def _wanted(fields) -> tuple[str, list[str]]:
+    """(the fields as the prompt says them, the names asked for)."""
+    if isinstance(fields, str):
+        return fields, []
+    if isinstance(fields, dict):
+        names = [str(name) for name in fields]
+        return "\n".join(f"- {name}: {about}" for name, about in fields.items()), names
+    names = [str(name) for name in fields]
+    return "\n".join(f"- {name}" for name in names), names
+
+
+def _answer_spec(answer: str) -> dict:
+    start, end = answer.find("{"), answer.rfind("}")
+    if start < 0 or end < start:
+        raise ValueError("the answer holds no JSON object")
+    try:
+        spec = json.loads(answer[start : end + 1])
+    except ValueError as exc:
+        raise ValueError(f"the answer is not valid JSON: {exc}") from None
+    _compile(spec)  # A malformed spec raises ValueError, naming the field.
+    return spec
+
+
+def _nothing(value: Any) -> bool:
+    if value is None or value == "" or value == []:
+        return True
+    if isinstance(value, dict):
+        return all(_nothing(item) for item in value.values())
+    return False
+
+
+def suggest_spec(
+    page,
+    fields,
+    ask,
+    *,
+    url: str | None = None,
+    retries: int = 0,
+    max_chars: int = 12_000,
+) -> SpecSuggestion:
+    """Ask a language model once for an `extract=` spec, and check it against the page.
+
+        def ask(prompt: str) -> str:           # any model, any SDK
+            return client.messages.create(...).content[0].text
+
+        found = suggest_spec(response, {"title": "the product name", "price": "its price"}, ask)
+        found.spec, found.data, found.empty     # the spec, what it found, fields that found nothing
+
+    `page` is a response, a `Document` or an HTML string (then `url` resolves its links).
+    `fields` says what is wanted: a description, a list of names, or names with
+    descriptions. The prompt holds the page's `skeleton()` of up to `max_chars` characters.
+    The answer's JSON is checked to be a spec and run on the page (with selectolax,
+    `leanpage[parse]`). With `retries`, a spec that is not valid or finds nothing for some
+    field goes back to the model with what was wrong, up to that many more times; the best
+    spec is returned. Raises ValueError when no answer held a valid spec.
+    """
+    html = page if isinstance(page, str) else page.text
+    base = url if url is not None else ("" if isinstance(page, str) else page.url)
+    described, names = _wanted(fields)
+    prompt = (
+        "Write a leanpage extraction spec for this page.\n\n"
+        f"{_SPEC_RULES}\n\nFields wanted:\n{described}\n\n"
+        f"The page ({base or 'no address'}), simplified: scripts, styles and most attributes "
+        f"left out, long texts shortened:\n\n{skeleton(html, max_chars)}\n\n"
+        "Answer with the JSON spec only."
+    )
+    best: SpecSuggestion | None = None
+    problem = ""
+    for _attempt in range(retries + 1):
+        answer = ask(prompt if not problem else f"{prompt}\n\n{problem}")
+        if not isinstance(answer, str):
+            raise TypeError("ask() must return the model's answer as a string")
+        try:
+            spec = _answer_spec(answer)
+            data = extract_html(html, spec, base)
+        except ValueError as error:
+            problem = f"Your last answer could not be used: {error}. Answer with a valid spec."
+            continue
+        empty = [name for name in (names or list(spec)) if _nothing(data.get(name))]
+        found = SpecSuggestion(spec, data, empty, answer)
+        if best is None or len(found.empty) < len(best.empty):
+            best = found
+        if found.ok:
+            break
+        problem = (
+            f"Your last spec was {json.dumps(spec)}. These fields found nothing on the page: "
+            f"{', '.join(empty)}. Answer with a corrected spec."
+        )
+    if best is None:
+        raise ValueError(f"No valid spec in the model's answers: {problem}")
+    return best

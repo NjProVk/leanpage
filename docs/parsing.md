@@ -96,7 +96,7 @@ header, *rows = response.tables()[0]
 prices = {row[0]: float(row[1]) for row in rows}
 ```
 
-## markdown(main=True)
+## markdown(main=True, max_chars=None, chunks=None, query=None, references=False)
 
 The page as Markdown: headings, paragraphs, bold and italic, links and images with absolute
 addresses, ordered and unordered lists (nested lists indented), block quotes, code (`<pre>`
@@ -122,6 +122,26 @@ blocks, and the same HTML always gives the same text. Characters that Markdown w
 as markup (`*`, a `#` at the start of a line, `1.` that would start a list) are escaped.
 A table that holds other tables is page layout: its cells are rendered as content, one after
 the other, rather than as a grid. A 2 MB page takes about half a second.
+
+### For language models and search indexes
+
+```python
+response.markdown(max_chars=8000)              # fits a model's context
+response.markdown(chunks=1500)                 # ["# Title\n\n...", "## Part two\n\n...", ...]
+response.markdown(query="return policy")       # only the parts about that
+response.markdown(references=True)             # [text][1] ... and the addresses at the end
+```
+
+| Option | Gives |
+| --- | --- |
+| `max_chars=N` | At most N characters: whole blocks, and of the block that does not fit whole, its first sentences, table rows, list items or lines (a code block keeps its fences). A heading is not left at the end without its text. A first block longer than N is cut at a word and ends with "…" |
+| `chunks=N` | A list of strings of at most N characters, for a retrieval index. A heading starts a new piece, and keeps the start of its text with it; blocks that do not fit are split between sentences, rows, items or lines, and words only when a sentence is longer than a piece. A piece of a table repeats the table's header row, a piece of code its fences. Joined with blank lines, the pieces give the whole text |
+| `query="..."` | Only what is relevant to the query: the text in pieces (1000 characters, or the `chunks` size), ranked by BM25 on their words (lower case, a plural "s" dropped, link addresses not counted). As many of the best as fit `max_chars` (4000 by default), in the order of the page, with a line `…` where pieces were left out; `""` when nothing matches. With `chunks` as well: the list of matching pieces, best first |
+| `references=True` | Links and images as numbered references, `[the shop][1]` and `![A pear][2]`, with `[1]: https://...` lines at the end; an address used twice has one number. Only the references the text still holds are listed, numbered from 1. With `chunks`, each piece has its own list. `max_chars` counts the list too |
+
+The options combine, and take the same `main=`. Without them nothing changes: `markdown()`
+returns the same text, as quickly. The functions in `leanpage.extract` take the same options:
+`markdown(html, url, max_chars=4000, query="pears")`.
 
 ## Specs: pick fields from a page
 
@@ -227,3 +247,76 @@ later. In `extract_html`, `:scope` is not supported.
 Both read text the same way; addresses agree for ordinary URLs. The browser's URL parser
 handles rare forms (backslashes, unusual characters in a host) that Python resolves
 differently.
+
+### A pydantic model as the spec
+
+A model whose fields carry their selectors is a spec as well, and the result is an instance
+of it, validated and converted by pydantic:
+
+```python
+from pydantic import BaseModel
+from leanpage.extract import selector
+
+class Review(BaseModel):
+    author: str = selector(".name")
+    stars: int = selector("@data-stars")          # the scope element's own attribute
+
+class Product(BaseModel):
+    title: str = selector("h1")
+    price: float = selector(".price")             # "1.20" becomes 1.2
+    images: list[str] = selector("img.gallery@src")
+    reviews: list[Review] = selector(".review")
+    sku: str | None = selector(".sku", default=None)
+
+response = session.get(url, extract=Product)
+response.data                                   # Product(title=..., price=1.2, ...)
+response.data.reviews[0].stars
+```
+
+`selector(rule, **options)` is pydantic's `Field(json_schema_extra={"selector": rule},
+**options)`; a field declared that way by hand works too. The rule is a string as in a spec.
+The type says the rest: a `list[...]` reads every match, a model (or a list of models) reads
+its fields inside each match, `X | None` is X. Every field needs a selector, else
+`ValueError` names it. A value the type does not take, such as `None` for a `str` field
+because nothing matched, raises pydantic's `ValidationError`; give such fields a default.
+`compile_spec(Product)` and `extract_html(html, Product, url)` take models too, and
+`typed(Product, data)` makes an instance of what `compile_spec` found. pydantic is not a
+dependency of leanpage: it is needed only where models are used.
+
+### A spec written by a language model
+
+`suggest_spec` asks a language model once for a spec, given the page and what you want from
+it, and checks the answer on the page. Any model works: you pass a function that takes the
+prompt and returns the answer's text, so no SDK is a dependency.
+
+```python
+from leanpage.extract import suggest_spec
+
+def ask(prompt: str) -> str:
+    return client.messages.create(
+        model=..., max_tokens=2000, messages=[{"role": "user", "content": prompt}]
+    ).content[0].text
+
+response = session.get("https://shop.example/product/42")
+found = suggest_spec(response, {"title": "the product name", "price": "its price"}, ask)
+found.spec       # {"title": "h1.product-name", "price": ".price .amount"}
+found.data       # {"title": "Pear", "price": "1.20"}: what it found here
+found.empty      # fields that found nothing, [] when found.ok
+```
+
+Then use `found.spec` with `extract=` for every page of that kind, without asking again.
+
+| Argument | Meaning |
+| --- | --- |
+| `page` | A response, a `Document`, or an HTML string (with `url=` for its links) |
+| `fields` | What is wanted: a description (`"the title and all prices"`), a list of names, or a dict of names to descriptions |
+| `ask` | `ask(prompt) -> str` |
+| `retries=0` | How many more times to ask when the answer is not a valid spec or some field finds nothing; the model is told what was wrong. The spec that found most is returned |
+| `max_chars=12000` | The size of the page's outline in the prompt |
+
+The prompt has the rules of a spec, the fields, and the page's `skeleton()`: its elements
+with the attributes selectors use (`id`, `class`, `itemprop`, `data-*`, `href`), texts cut to
+80 characters, scripts and styles left out, and of a run of similar siblings, such as
+product cards or table rows, only the first two. The answer may wrap its JSON in prose or a
+code fence. Checking needs selectolax (`leanpage[parse]`). `ValueError` means that no answer
+held a valid spec.

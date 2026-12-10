@@ -351,6 +351,84 @@ def test_markdown_is_bounded_and_deterministic():
     assert md(sloppy) == md(sloppy) == "a\n\nbc\n\nd"  # Stray end tags change nothing.
 
 
+FRUIT = """<html><body><nav><a href="/">Home</a></nav><main>
+<h1>Fruit</h1><p>Intro about fruit. See <a href="/shop">the shop</a> and <a href="/shop">again</a>.</p>
+<h2>Pears</h2><p>Pears are sweet. A pear is green. Pears grow on trees in orchards.</p>
+<h2>Apples</h2><p>Apples are crisp and red. <img src="/a.png" alt="An apple"></p>
+<h2>Prices</h2><table><tr><th>Fruit</th><th>Price</th></tr><tr><td>Pear</td><td>1.20</td></tr>
+</table></main></body></html>"""
+BASE = "https://example.com/"
+
+
+def test_markdown_within_a_length():
+    whole = markdown(FRUIT, BASE)
+    for size in (5, 40, 100, 200, len(whole), 10_000):
+        cut = markdown(FRUIT, BASE, max_chars=size)
+        assert 0 < len(cut) <= size
+        assert whole.startswith(cut.removesuffix("…"))
+    assert markdown(FRUIT, BASE, max_chars=10_000) == whole
+    assert markdown(FRUIT, BASE, max_chars=27) == "# Fruit\n\nIntro about fruit."
+    assert markdown(FRUIT, BASE, max_chars=5) == "# Fr…", "a first block too long is cut"
+
+
+def test_markdown_links_as_numbered_references():
+    text = markdown(FRUIT, BASE, references=True)
+    assert "See [the shop][1] and [again][1]." in text, "one number per address"
+    assert "![An apple][2]" in text
+    assert text.endswith("\n\n[1]: https://example.com/shop\n[2]: https://example.com/a.png")
+    short = markdown(FRUIT, BASE, references=True, max_chars=120)
+    assert len(short) <= 120 and short.endswith("[1]: https://example.com/shop")
+    assert "[2]" not in short, "only the references the text still has"
+
+
+def test_markdown_in_chunks_for_retrieval():
+    parts = markdown(FRUIT, BASE, chunks=120)
+    assert all(0 < len(part) <= 120 for part in parts)
+    assert [part.split("\n", 1)[0] for part in parts] == [
+        "# Fruit",
+        "## Pears",
+        "## Apples",
+        "## Prices",
+    ], "a chunk starts at each heading"
+    assert "\n\n".join(parts) == markdown(FRUIT, BASE)
+    small = markdown(FRUIT, BASE, chunks=40)
+    assert all(len(part) <= 40 for part in small) and len(small) > 4
+    assert all("pear is" not in part or "A pear is green." in part for part in small), (
+        "split between sentences"
+    )
+    assert "## Pears" not in small, "a heading keeps its text"
+    rows = "<tr><td>cell</td><td>value</td></tr>" * 20
+    table = markdown(f"<table>{rows}</table>", BASE, chunks=100)
+    assert len(table) > 1
+    assert all(part.startswith("| cell | value |\n| --- | --- |") for part in table), (
+        "each piece of a table has its header"
+    )
+    linked = markdown(FRUIT, BASE, chunks=200, references=True)
+    assert linked[0].endswith("[1]: https://example.com/shop"), "each chunk its own references"
+    assert linked[2].endswith("[1]: https://example.com/a.png")
+    with pytest.raises(ValueError):
+        markdown(FRUIT, BASE, chunks=0)
+
+
+def test_markdown_relevant_to_a_query():
+    found = markdown(FRUIT, BASE, query="price of a pear")
+    assert "## Pears" in found and "## Prices" in found
+    assert "Apples" not in found and "Intro" not in found
+    assert found.index("## Pears") < found.index("## Prices"), "in the order of the page"
+    assert "\n\n…\n\n" in found, "a gap where chunks were left out"
+    ranked = markdown(FRUIT, BASE, query="crisp apples", chunks=200)
+    assert len(ranked) == 1 and ranked[0].startswith("## Apples")
+    assert markdown(FRUIT, BASE, query="bananas") == ""
+    assert len(markdown(FRUIT, BASE, query="pear", max_chars=90)) <= 90
+
+
+def test_markdown_options_on_responses_and_documents():
+    response = Response(BASE, 200, {"content-type": "text/html"}, FRUIT, 0.0)
+    assert response.markdown(max_chars=27) == "# Fruit\n\nIntro about fruit."
+    document = Document(BASE, 200, {}, FRUIT.encode(), FRUIT, 0.0)
+    assert document.markdown(query="crisp", chunks=500)[0].startswith("## Apples")
+
+
 def test_markdown_of_two_megabytes_in_well_under_a_second():
     card = """<div class="card"><h2>Title {n}</h2><p>Some <b>bold</b> and <i>italic</i> text,
     a <a href="/item/{n}?ref=list">link {n}</a> and more words for a realistic paragraph

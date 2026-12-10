@@ -17,7 +17,6 @@ import asyncio
 import base64
 import contextlib
 import datetime
-import html
 import re
 import time
 import uuid
@@ -34,8 +33,6 @@ MAX_CRAWLS = 10  # Crawls running at the same time.
 KEEP = 3600.0  # Seconds a finished crawl's pages are kept for its client to collect.
 MAP_LIMIT = 5000
 MAX_MAP_LIMIT = 100_000
-SITEMAPS = 5  # Sitemap files read for one map: the site's sitemap.xml and what it lists.
-_LOC = re.compile(r"<loc>\s*(.*?)\s*</loc>", re.IGNORECASE | re.DOTALL)
 # The page-load outcomes of /metrics for the codes of failed loads.
 OUTCOMES = {
     "SCRAPE_TIMEOUT": "timeout",
@@ -222,28 +219,15 @@ def _without_query(url: str) -> str:
 
 
 async def _sitemap(session, url: str, options: dict) -> list[str]:
-    """The addresses in the site's sitemap.xml and in the sitemaps an index there lists."""
-    parts = urlsplit(url)
-    waiting = [f"{parts.scheme}://{parts.netloc}/sitemap.xml"]
-    seen: set[str] = set()
-    found: list[str] = []
-    while waiting and len(seen) < SITEMAPS:
-        address = waiting.pop(0)
-        if address in seen:
-            continue
-        seen.add(address)
-        try:
-            reply = await session.get(address, **options)
-        except Exception:  # No sitemap is no error: the page's own links remain.
-            continue
-        if reply.status_code != 200:
-            continue
-        listed = [html.unescape(loc) for loc in _LOC.findall(reply.text)]
-        if "<sitemapindex" in reply.text[:2000].lower():
-            waiting += listed
-        else:
-            found += listed
-    return found
+    """The addresses in the site's sitemaps: those robots.txt names, or its sitemap.xml,
+    with the indexes and gzipped files they lead to (see sitemaps.py)."""
+    from .sitemaps import sitemap_urls
+
+    try:
+        others = {name: value for name, value in options.items() if name != "mode"}
+        return await sitemap_urls(session, url, limit=MAX_MAP_LIMIT, options=others)
+    except Exception:  # No sitemap is no error: the page's own links remain.
+        return []
 
 
 async def map_site(session, body: dict) -> dict:

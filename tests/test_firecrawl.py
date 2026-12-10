@@ -107,20 +107,21 @@ def test_map_lists_a_sites_links():
             assert found[0] == origin.url("/site/")
             assert answer["links"][0]["title"] == "/site/"
             assert origin.url("/site/a") in found and origin.url("/site/b") in found
-            assert origin.url("/site/hidden") in found, "from the sitemap"
+            assert origin.url("/site/orphan") in found, "from the sitemap robots.txt names"
             assert not [url for url in found if "localhost" in url or "mailto" in url]
             assert len(found) == len(set(found)), "query strings dropped, each once"
 
             first = await client.call(
-                "POST", "/v2/map", {"url": origin.url("/site/"), "search": "hidden", "limit": 2}
+                "POST", "/v2/map", {"url": origin.url("/site/"), "search": "orphan", "limit": 2}
             )
             links = first.json()["links"]
-            assert len(links) == 2 and links[0]["url"] == origin.url("/site/hidden")
+            assert len(links) == 2 and all("orphan" in link["url"] for link in links)
             only = await client.call(
                 "POST", "/v2/map", {"url": origin.url("/site/"), "sitemap": "only"}
             )
             listed = [link["url"] for link in only.json()["links"]]
-            assert listed == [origin.url("/site/hidden"), origin.url("/site/a")]
+            assert origin.url("/site/orphan") in listed and origin.url("/site/a") in listed
+            assert origin.url("/site/logo.png") not in listed, "only what the sitemaps list"
 
     run(scenario)
 

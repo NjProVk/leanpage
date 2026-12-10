@@ -189,6 +189,86 @@ not followed. It is off by default because a crawl of your own site should not d
 file a production site serves. The blocking `Session` has the same `crawl()`; from the
 command line, `leanpage crawl URL -o site.jsonl`.
 
+### Starting from the sitemaps
+
+`sitemaps=True` adds every page the site's sitemaps list to the start, as pages at depth 0:
+pages that no link reaches are crawled too. The sitemaps are read once the start page has
+loaded, from the host it ended up on, as described under [A site's addresses](#a-sites-addresses);
+the addresses they list go through `scope`, `allow`, `deny` and, with `robots=True`,
+robots.txt, like links do. Finding them reads robots.txt for its `Sitemap:` lines even
+without `robots=True`; only those lines are used then.
+
+### Going on after a stop
+
+```python
+async for url, response in session.crawl(start, checkpoint="crawl.jsonl"):
+    ...
+```
+
+With `checkpoint=`, the crawl keeps its queue and the addresses it has seen in that file, one
+JSON line per change, appended as it goes. Killed, interrupted, or stopped by leaving the loop,
+the same call with the same file goes on where it stopped: the pages already handed out are
+not loaded again, `max_pages` counts them, and what was queued is loaded. A page that was
+being loaded, or was handed out and not yet finished with when the crawl stopped (the loop
+body had not asked for the next one), comes again: nothing is lost, and at most those few
+come twice. A file from a crawl of another start address raises `ValueError`. Once a crawl is
+complete, running it again with its file yields nothing; delete the file to crawl again.
+
+## A site's addresses
+
+```python
+urls = session.site_urls("https://example.com/")
+```
+
+`site_urls()` lists a site's addresses without rendering anything, the way a search engine
+first learns them: from the sitemaps that robots.txt names (`Sitemap:` lines), or else from
+`/sitemap.xml` and `/sitemap_index.xml`. Sitemap indexes are followed (at most 500 files),
+gzip files are decompressed, and RSS, Atom and plain-text sitemaps are read too. Then come the
+start page and its links that the sitemaps lack; `links=False` leaves those out. Every file is
+read in raw mode as the session, a few at a time.
+
+The addresses come in the order the sitemaps list them, each once, normalised as a crawl
+normalises them. `scope`, `allow` and `deny` work as for `crawl()`; files (PDFs, images) are
+listed too. `limit` (10,000; `None` for all) bounds the list and `timeout` each request. A
+sitemap that cannot be read is skipped and logged at INFO. From the command line:
+`leanpage sitemap URL`.
+
+## Watching pages for changes
+
+```python
+from leanpage import ChangeWatch, Session
+
+with Session() as session, ChangeWatch("watch.json") as watch:
+    for url in urls:
+        change = watch.check(session, url)
+        if change.status != "unchanged":            # "new", "changed" or "unchanged"
+            print(change.status, url)
+            print(change.diff)                      # -lines that went, +lines that came
+```
+
+`ChangeWatch(path)` remembers pages in a JSON file: per address its ETag, its Last-Modified
+date, a SHA-256 of its content, and the content itself (up to 200,000 characters) for the
+next diff. `check(session, url, **options)` loads the page, in raw mode unless `mode=` says
+otherwise, and compares; `await watch.acheck(async_session, url)` is the same with an
+`AsyncSession`. Request options pass through.
+
+In raw and http mode the request carries `If-None-Match` and `If-Modified-Since` from the last
+look, so a server that knows its page did not change answers `304 Not Modified` without a
+body: `change.response.status_code` is then 304 and the check cost a few hundred bytes. A
+server that sends neither header gets an ordinary request, and the content decides. Rendered
+modes send no conditions (a 304 would leave the browser without a page) and compare the
+content too.
+
+What is compared is the main content as `response.markdown()` gives it, for an HTML page, so
+that a new advertisement or a changing token in a script does not count as a change; other
+pages are compared as they came. `content="text"` compares the whole body, and a function of
+the response compares whatever it returns. A changed HTTP status is a change as well. The
+diff lists the lines that went and came, without context, at most `diff_lines=40` of them.
+`watch.headers(url)` gives the conditions for a request of your own, and `watch.update(url,
+response)` judges its response. The file is written by `save()`, and when a `with` block
+ends; it goes to a temporary file first, which then replaces the old one. From the command
+line: `leanpage watch urls.txt`.
+
 ## Traffic
 
 Every response says how many bytes it brought, and the session adds them up:
