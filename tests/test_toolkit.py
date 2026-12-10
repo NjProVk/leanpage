@@ -285,3 +285,13 @@ def test_sessions_work_without_with():
         assert session.closed
 
     run(scenario)
+
+
+def test_typed_options_name_every_option_the_session_takes():
+    import inspect
+
+    from leanpage import ManyOptions, SessionOptions
+
+    taken = set(inspect.signature(AsyncSession.__init__).parameters) - {"self"}
+    assert taken == set(SessionOptions.__annotations__), "Session(...) completes all of them"
+    assert {"concurrency", "method", "return_exceptions"} <= set(ManyOptions.__annotations__)

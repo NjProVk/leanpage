@@ -64,7 +64,7 @@ from .tab import _MATCHES, BLOCKABLE, EARLY, LIFECYCLE, SCREEN, Plan, Tab, fold
 if TYPE_CHECKING:
     from typing_extensions import Unpack
 
-    from .options import RequestOptions
+    from .options import ManyOptions, RequestOptions, SessionOptions
 
 log = logging.getLogger("leanpage")
 
@@ -1675,7 +1675,7 @@ class Session:
     Sessions may be used from many threads at once; `max_pages` still bounds open tabs.
     """
 
-    def __init__(self, **options):
+    def __init__(self, **options: "Unpack[SessionOptions]"):
         self._async = AsyncSession(**options)  # Rejects bad options before any thread starts.
         self._lock = threading.Lock()
         self._closed = False
@@ -1705,11 +1705,11 @@ class Session:
     def get(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return self._call(self._async.request("GET", url, **options))
 
-    def map(self, urls, **options: "Unpack[RequestOptions]") -> list:
+    def map(self, urls, **options: "Unpack[ManyOptions]") -> list:
         """Load many addresses at once; see `AsyncSession.map`."""
         return self._call(self._async.map(urls, **options))
 
-    def stream(self, urls, **options: "Unpack[RequestOptions]"):
+    def stream(self, urls, **options: "Unpack[ManyOptions]"):
         """Yield `(url, response)` as loads finish; see `AsyncSession.stream`.
 
         Leaving the loop early cancels the loads still running.

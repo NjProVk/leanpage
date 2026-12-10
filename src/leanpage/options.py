@@ -48,3 +48,52 @@ class RequestOptions(TypedDict, total=False):
     shadow_dom: bool
     scroll: int | Literal["end"]
     collect: str
+
+
+class ManyOptions(RequestOptions, total=False):
+    """Keyword options of `map` and `stream`: those of a request, and how many at once."""
+
+    concurrency: int
+    method: str
+    return_exceptions: bool
+
+
+class SessionOptions(TypedDict, total=False):
+    """Keyword options of `Session(...)`, the blocking twin of `AsyncSession`."""
+
+    proxy: Any
+    proxies: Any
+    headers: Mapping[str, str]
+    timeout: float
+    verify: bool
+    mode: Mode
+    wait_until: WaitUntil
+    block_resources: Sequence[Resource]
+    block_urls: str | Sequence[str]
+    fresh: bool
+    cookies: Mapping[str, str] | Sequence[Mapping[str, Any]]
+    allow_redirects: bool
+    follow_redirects: bool
+    retry: int | Retry
+    retries: int | Retry
+    rate_limit: Any
+    viewport: tuple[int, int]
+    base_url: str
+    impersonate: str
+    privacy: bool | Literal["extended"]
+    fingerprint: Any
+    seed: int | str
+    timezone: str
+    locale: str
+    state: Any
+    debug_dir: Any
+    dev_cache: Any
+    dev_cache_ttl: float
+    max_bytes: int
+    detect_blocks: bool
+    static_cache: Any
+    dns: str | Sequence[str]
+    humanize: bool
+    shadow_dom: bool
+    mobile: bool
+    geolocation: tuple[float, float]
