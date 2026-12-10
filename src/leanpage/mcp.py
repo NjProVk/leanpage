@@ -571,13 +571,14 @@ class Server:
     async def _read(self, page, arguments: dict, status: int | None = None) -> str:
         html = await visible_html(page)
         title = await page.title()
-        return _rendered(html, page.url, title, status, arguments, strict=False)
+        # Converting a big page takes a while: off the event loop, other pages go on.
+        return await asyncio.to_thread(_rendered, html, page.url, title, status, arguments, False)
 
     async def _fetch(self, arguments: dict) -> dict:
         url = _argument(arguments, "url", str, required=True)
         if not _argument(arguments, "render", bool, True):
             response = await self._request(url, mode="raw")
-            return _text(_from_response(response, arguments))
+            return _text(await asyncio.to_thread(_from_response, response, arguments))
         wait_for = _argument(arguments, "wait_for", str)
         page = await self._open(url, block_resources=("Image", "Media", "Font"))
         try:
@@ -615,7 +616,7 @@ class Server:
             response = await session.get(await self._destination(url))
         else:
             response = await self._request(url, mode="raw")
-        found = response.links(internal)
+        found = await asyncio.to_thread(response.links, internal)
         return _text("\n".join(found) if found else "No links on the page.")
 
     async def _site_urls(self, arguments: dict) -> dict:
@@ -817,7 +818,7 @@ def _cut_note(shown: int, total: int) -> str:
 
 def _rendered(html, url, title, status, arguments: dict, strict: bool) -> str:
     """Content in the format asked for, with a heading that says where it is from."""
-    from .extract import _markdown, _plain_page
+    from .extract import _blocks, _fit, _join, _markdown, _plain_page
 
     form = _argument(arguments, "format", str, "markdown")
     if form not in ("markdown", "text", "html"):
@@ -833,11 +834,10 @@ def _rendered(html, url, title, status, arguments: dict, strict: bool) -> str:
             body = _markdown(html, url, main, limit, None, query, False, strict)
             body = body or "Nothing on the page matches the query."
         else:
-            body = _markdown(html, url, main, None, None, None, False, strict)
-            if len(body) > limit:
-                total = len(body)
-                body = _markdown(html, url, main, limit, None, None, False, strict)
-                body += _cut_note(limit, total)
+            blocks = _blocks(html, url, main, None, strict)
+            body = _join(blocks)
+            if len(body) > limit:  # Cut as markdown(max_chars=) cuts: between sentences, rows.
+                body = _join(_fit(blocks, limit))[:limit] + _cut_note(limit, len(body))
     else:
         body = _plain_page(html, main, strict) if form == "text" else html
         if len(body) > limit:

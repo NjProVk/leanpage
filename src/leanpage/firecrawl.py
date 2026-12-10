@@ -203,7 +203,8 @@ async def scrape(session, body: dict) -> dict:
         response = await session.get(url, **wanted.options)
     except Exception as error:
         raise failure_of(error) from None
-    return {"success": True, "data": wanted.document(response, url)}
+    # Markdown of a big page takes a while: off the event loop, other tabs' traffic goes on.
+    return {"success": True, "data": await asyncio.to_thread(wanted.document, response, url)}
 
 
 def _host(url: str) -> str:
@@ -404,7 +405,7 @@ class Crawls:
                         }
                     )
                 else:
-                    job.pages.append(wanted.document(outcome, address))
+                    job.pages.append(await asyncio.to_thread(wanted.document, outcome, address))
             job.status = "completed"
         except asyncio.CancelledError:
             job.status = "cancelled"

@@ -2,13 +2,33 @@
 
 import asyncio
 import base64
+import threading
 import time
 
 import pytest
 
 from helpers import run
+from leanpage import firecrawl
+from leanpage.response import Response
 from servers import PIXEL
 from test_server import serving
+
+ARTICLE = """<html><head><title>Fruit</title></head><body><nav><a href="/">Home</a></nav>
+<main><h1>Pears</h1><p>Pears are <a href="/sweet">sweet</a>.</p><img src="/pear.png"></main>
+</body></html>"""
+
+
+class FakeSession:
+    """Answers every address with the same page, without a browser."""
+
+    def __init__(self, html: str = ARTICLE, content_type: str = "text/html", body=None):
+        self.html, self.content_type, self.body = html, content_type, body
+        self.asked: list[tuple[str, dict]] = []
+
+    async def get(self, url, **options):
+        self.asked.append((url, options))
+        headers = {"content-type": self.content_type}
+        return Response(url, 200, headers, self.html, 0.0, mode="raw", body=self.body)
 
 
 async def until_done(client, job: str, patience: float = 60.0) -> dict:
@@ -19,6 +39,22 @@ async def until_done(client, job: str, patience: float = 60.0) -> dict:
             return status
         await asyncio.sleep(0.2)
     raise AssertionError("the crawl did not finish")
+
+
+def test_pages_become_documents_off_the_event_loop(monkeypatch):
+    threads = []
+    convert = firecrawl.Scrape.document
+
+    def spy(self, response, url):
+        threads.append(threading.current_thread())
+        return convert(self, response, url)
+
+    monkeypatch.setattr(firecrawl.Scrape, "document", spy)
+    body = {"url": "https://example.com/fruit", "formats": ["markdown", "links"]}
+    answer = asyncio.run(firecrawl.scrape(FakeSession(), body))
+    assert answer["data"]["markdown"].startswith("# Pears")
+    assert answer["data"]["links"] == ["https://example.com/", "https://example.com/sweet"]
+    assert threads and threading.main_thread() not in threads, "converted on the event loop"
 
 
 def test_scrape_answers_like_firecrawl():

@@ -14,6 +14,7 @@ import pytest
 from helpers import TEMP, Served, child_path, run
 from leanpage import AsyncSession
 from leanpage.mcp import LEGACY_VERSIONS, MODERN_VERSIONS, Server, checked_address, fence
+from leanpage.response import Response
 
 MODERN = {
     "io.modelcontextprotocol/protocolVersion": MODERN_VERSIONS[0],
@@ -202,6 +203,66 @@ def test_tools_read_pages_without_their_hidden_text():
             await server.close()
 
     run(scenario)
+
+
+class FakeSession:
+    """Answers every address with the same HTML, without a browser."""
+
+    def __init__(self, html: str, content_type: str = "text/html", body=None):
+        self.html, self.content_type, self.body = html, content_type, body
+
+    async def get(self, url, **options):
+        headers = {"content-type": self.content_type}
+        return Response(url, 200, headers, self.html, 0.0, mode="raw", body=self.body)
+
+    async def close(self):
+        pass
+
+
+def fake_server(monkeypatch, html: str, **response) -> Server:
+    server = Server(allow_private=True)
+    session = FakeSession(html, **response)
+
+    async def made():
+        return session
+
+    monkeypatch.setattr(server, "session", made)
+    return server
+
+
+def test_pages_are_read_off_the_event_loop_and_converted_once(monkeypatch):
+    import leanpage.extract
+    import leanpage.mcp
+
+    page = "<main><h1>Long</h1>" + "<p>A sentence about pears. Another one.</p>" * 400 + "</main>"
+    server = fake_server(monkeypatch, page)
+    threads, trees = [], []
+    read, tree = leanpage.mcp._from_response, leanpage.extract._Tree
+
+    def spy(response, arguments):
+        threads.append(threading.current_thread())
+        return read(response, arguments)
+
+    def counted(html):
+        trees.append(html)
+        return tree(html)
+
+    monkeypatch.setattr(leanpage.mcp, "_from_response", spy)
+    monkeypatch.setattr(leanpage.extract, "_Tree", counted)
+
+    async def scenario():
+        arguments = {"url": "https://example.com/", "render": False, "max_chars": 500}
+        result = await server.call("fetch", arguments)
+        await server.close()
+        return result["content"][0]["text"]
+
+    text = asyncio.run(scenario())
+    assert threads and threading.main_thread() not in threads, "converted on the event loop"
+    assert len(trees) == 1, "the page was converted twice"
+    body = text.split("\n\n", 1)[1]
+    shown = body.split("\n\n[Cut at", 1)[0]
+    assert len(shown) <= 500 and shown.endswith("Another one."), "cut between sentences"
+    assert "[Cut at 500 characters of " in body
 
 
 @pytest.mark.child
