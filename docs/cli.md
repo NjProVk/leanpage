@@ -237,12 +237,30 @@ The last line on stderr counts the pages per outcome. The exit code is 0 when no
 ## `leanpage api URL`
 
 Loads a page and lists the requests it made for its data, with their method, status and size,
-and the command that reads one directly:
+and the command that reads one directly. Then the JSON the page carries in its own HTML for its
+scripts (`__NEXT_DATA__`, `__NUXT_DATA__`, `window.__INITIAL_STATE__`, ...), a line per source
+with its size in bytes; `response.page_data()` reads it, see
+[parsing.md](parsing.md#page_data).
 
 ```bash
 leanpage api https://shop.example/catalog --wait-for ".product"
 leanpage api https://shop.example/catalog --json      # the responses themselves
 ```
+
+```text
+METHOD  STATUS KIND      SIZE  URL
+GET     200    json      5321  https://shop.example/api/products?page=1
+
+Read one directly, without rendering (a few milliseconds):
+  leanpage get 'https://shop.example/api/products?page=1' --mode raw
+
+JSON in the page itself, for its scripts (bytes):
+  __NEXT_DATA__        48213
+  __APOLLO_STATE__     12077
+```
+
+The exit code is 0 when it found either, 1 when it found neither. `--json` prints only the
+captured responses.
 
 ## `leanpage serve`
 

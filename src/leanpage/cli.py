@@ -580,10 +580,12 @@ def _api(args) -> int:
     if args.json:
         print(json.dumps(found, ensure_ascii=False, indent=2))
         return EXIT_OK if found else EXIT_BAD_ANSWER
-    if not found:
+    carried = response.page_data()
+    if not found and not carried:
         print("No API requests seen. Try --wait-for with a selector of the data you expect.")
         return EXIT_BAD_ANSWER
-    print(f"{'METHOD':7} {'STATUS':6} {'KIND':5} {'SIZE':>8}  URL")
+    if found:
+        print(f"{'METHOD':7} {'STATUS':6} {'KIND':5} {'SIZE':>8}  URL")
     for record in found:
         body = record.get("json", record.get("text", ""))
         size = len(json.dumps(body)) if "json" in record else len(body or "")
@@ -593,6 +595,13 @@ def _api(args) -> int:
     if first:
         print("\nRead one directly, without rendering (a few milliseconds):")
         print(f"  leanpage get '{first['url']}' --mode raw")
+    if carried:
+        print(f"{chr(10) if found else ''}JSON in the page itself, for its scripts (bytes):")
+        width = max(map(len, carried))
+        for source, value in carried.items():
+            size = len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+            print(f"  {source:{width}} {size:>8}")
+        print("\nRead it with response.page_data(), often without rendering (--mode raw).")
     return EXIT_OK
 
 

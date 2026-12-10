@@ -1,5 +1,6 @@
 """Parsing helpers: links, metadata, JSON-LD, tables, Markdown, and specs in two worlds."""
 
+import json
 import sys
 import time
 
@@ -8,7 +9,16 @@ import pytest
 from helpers import run
 from leanpage import AsyncSession, JavaScriptError
 from leanpage.document import Document
-from leanpage.extract import compile_spec, extract_html, json_ld, links, markdown, meta, tables
+from leanpage.extract import (
+    compile_spec,
+    extract_html,
+    json_ld,
+    links,
+    markdown,
+    meta,
+    page_data,
+    tables,
+)
 from leanpage.response import Response
 
 PAGE = "http://example.com/dir/page.html"
@@ -512,6 +522,80 @@ def test_markdown_of_two_megabytes_in_well_under_a_second():
     assert text.count("## Title") == 5000 and "not html" not in text
     # About 0.45 s on a laptop; the margin is for slow CI machines.
     assert elapsed < 2, f"{elapsed:.2f} s"
+
+
+# --- page_data -----------------------------------------------------------------------------------
+
+NUXT_PAYLOAD = [
+    {"data": 1, "state": 2},
+    {"product": 3},
+    ["Reactive", 4],  # A reviver of Nuxt's own: the value inside.
+    {"name": 5, "tags": 6, "when": 7, "seen": 8, "big": 9, "gone": -1, "odd": -3, "map": 13},
+    {"count": 10, "loop": 14},
+    "Pear",
+    [11, -2, 12],  # -2: a hole in the array.
+    ["Date", "2024-01-02T03:04:05.000Z"],
+    ["Set", 11],
+    ["BigInt", "12345678901234567890"],
+    3,
+    "fresh",
+    "local",
+    ["Map", 11, 10],
+    {"self": 14},
+]
+DATA_PAGE = f"""<html><head>
+<script id="__NEXT_DATA__" type="application/json">{{"props": {{"pageProps": {{"id": 7}}}}}}</script>
+<script type="application/json" id="__NUXT_DATA__" data-ssr="true">{json.dumps(NUXT_PAYLOAD)}</script>
+<script>window.__INITIAL_STATE__ = {{"cart": {{"items": 2}}}};</script>
+<script>window.__APOLLO_STATE__={{"ROOT_QUERY": {{"x": 1}}}}
+window.other = 1</script>
+<script>window.__PRELOADED_STATE__ = JSON.parse("{{\\"user\\": null}}");</script>
+<script>window.__NUXT__=(function(a){{return {{a:a}}}}(1));</script>
+<script>window.__INITIAL_STATE__ = {{broken: 1}};</script>
+<script type="application/json" id="config">{{"theme": "dark"}}</script>
+<script type="application/json">[1, 2]</script>
+<script type="application/json" id="bad">{{not json</script>
+<script type="application/ld+json">{{"@type": "Thing"}}</script>
+</head><body><p>text</p></body></html>"""
+
+
+def test_page_data_finds_the_json_a_page_carries():
+    found = page_data(DATA_PAGE)
+    assert list(found) == [
+        "__NEXT_DATA__",
+        "__NUXT_DATA__",
+        "__INITIAL_STATE__",
+        "__APOLLO_STATE__",
+        "__PRELOADED_STATE__",
+        "config",
+        "script:1",
+    ]
+    assert found["__NEXT_DATA__"] == {"props": {"pageProps": {"id": 7}}}
+    assert found["__NUXT_DATA__"] == {
+        "data": {
+            "product": {
+                "name": "Pear",
+                "tags": ["fresh", None, "local"],
+                "when": "2024-01-02T03:04:05.000Z",
+                "seen": ["fresh"],
+                "big": 12345678901234567890,
+                "gone": None,
+                "odd": None,
+                "map": {"fresh": 3},
+            }
+        },
+        "state": {"count": 3, "loop": {"self": None}},
+    }, "devalue's format, decoded; a cycle is cut"
+    assert found["__INITIAL_STATE__"] == {"cart": {"items": 2}}, "the first one counts"
+    assert found["__APOLLO_STATE__"] == {"ROOT_QUERY": {"x": 1}}
+    assert found["__PRELOADED_STATE__"] == {"user": None}
+    assert found["config"] == {"theme": "dark"} and found["script:1"] == [1, 2]
+    assert page_data("<p>nothing here</p>") == {}
+    response = Response(BASE, 200, {"content-type": "text/html"}, DATA_PAGE, 0.0)
+    assert response.page_data() == found
+    assert Document(BASE, 200, {}, b"", DATA_PAGE, 0.0).page_data() == found
+    as_json = Response(BASE, 200, {"content-type": "application/json"}, DATA_PAGE, 0.0)
+    assert as_json.page_data() == {}
 
 
 # --- specs ---------------------------------------------------------------------------------------

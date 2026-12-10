@@ -11,6 +11,7 @@ response.meta               # {"title": ..., "description": ..., "og": {...}, ..
 response.json_ld()          # [{"@type": "Product", ...}, ...]
 response.tables()           # [[["Fruit", "Price"], ["Pear", "1.20"]], ...]
 response.markdown()         # "# Pears & apples\n\nFruit is **good** for you. ..."
+response.page_data()        # {"__NEXT_DATA__": {"props": ...}, "__INITIAL_STATE__": {...}}
 ```
 
 They read `text` and `url`, so they work the same in every mode that returns a body: in
@@ -80,6 +81,36 @@ JSON is skipped. Raw line breaks inside JSON strings, which some sites emit, are
 ```python
 products = [item for item in response.json_ld() if item.get("@type") == "Product"]
 ```
+
+## page_data()
+
+The JSON a page carries for its own scripts, as a dict keyed by where it came from. Sites
+built with Next.js, Nuxt, Redux or Apollo put their data there before any script runs, so a
+raw-mode response often has all of it, without rendering and without the site's API:
+
+```python
+response = session.get("https://shop.example/product/42", mode="raw")
+data = response.page_data()
+data["__NEXT_DATA__"]["props"]["pageProps"]["product"]["price"]
+```
+
+| Key | From |
+| --- | --- |
+| `__NEXT_DATA__` | Next.js: `<script id="__NEXT_DATA__" type="application/json">` |
+| `__NUXT_DATA__` | Nuxt 3: the same script, in devalue's format, decoded to plain values |
+| `__INITIAL_STATE__`, `__APOLLO_STATE__`, `__PRELOADED_STATE__`, `__NUXT__` | A script's `window.NAME = {...};` (also `var NAME =`, `window["NAME"] =` and `JSON.parse("...")`) |
+| the script's id | Any other `<script type="application/json" id="...">` |
+| `script:1`, `script:2`, ... | Such scripts without an id, in page order |
+
+Only JSON is read: an assignment of JavaScript that is not plain JSON, such as Nuxt 2's
+`window.__NUXT__=(function(a){...})(...)`, is skipped, as is a script that does not parse. When
+a key is found twice, the first value counts. JSON-LD is not repeated here: see `json_ld()`.
+
+Nuxt 3's format refers to values by their place in one flat array; they come back as one
+nested value. Dates are ISO strings, sets lists, maps dicts (a list of pairs when a key is not
+a string), BigInts `int`, and `undefined`, `NaN` and the infinities `None`, as
+`JSON.stringify` would write them. Nuxt's own wrappers (`Ref`, `Reactive`, ...) give the value
+inside. A value that refers back to itself has `None` there.
 
 ## tables()
 

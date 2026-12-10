@@ -28,6 +28,7 @@ __all__ = [
     "links",
     "markdown",
     "meta",
+    "page_data",
     "selector",
     "skeleton",
     "suggest_spec",
@@ -410,6 +411,178 @@ def json_ld(html: str) -> list:
             else:
                 found.append(value)
     return found
+
+
+# --- The data a page carries for its scripts ----------------------------------------------------
+
+_STATES = ("__INITIAL_STATE__", "__APOLLO_STATE__", "__PRELOADED_STATE__", "__NUXT__")
+_DATA_MARKS = re.compile("application/json|" + "|".join(_STATES), re.IGNORECASE)
+_ASSIGNED = re.compile(
+    r"""(?:\bwindow\s*\.\s*|\bwindow\s*\[\s*["']|\bself\s*\.\s*|\bglobalThis\s*\.\s*"""
+    r"""|\b(?:var|let|const)\s+|(?<![\w$.]))("""
+    + "|".join(_STATES)
+    + r""")["']?\s*\]?\s*=(?!=)\s*"""
+)
+_JSON_PARSE = re.compile(r"JSON\s*\.\s*parse\s*\(\s*")
+_CLOSING = re.compile(r"\s*\)")
+_JS_TYPES = frozenset(
+    {"", "text/javascript", "application/javascript", "module", "text/ecmascript"}
+)
+_DECODER = json.JSONDecoder(strict=False)
+
+
+def page_data(html: str) -> dict:
+    """The JSON a page carries for its own scripts, by where it came from:
+
+    __NEXT_DATA__        Next.js: <script id="__NEXT_DATA__" type="application/json">
+    __NUXT_DATA__        Nuxt 3: the same, in devalue's format, decoded
+    __INITIAL_STATE__, __APOLLO_STATE__, __PRELOADED_STATE__, __NUXT__
+                         a script's `window.NAME = {...}` (or `JSON.parse("...")`), when
+                         what is assigned is plain JSON; JavaScript beyond JSON is skipped
+    other ids            any other <script type="application/json" id="...">
+    script:1, script:2   such scripts without an id, in page order
+
+    JSON-LD is left out: see `json_ld`. A name found twice keeps its first value; what does
+    not parse is skipped.
+    """
+    if not _DATA_MARKS.search(html):  # Most pages have none: skip the parse.
+        return {}
+    found: dict = {}
+    unnamed = 0
+    kind = ident = None
+    for name, source, is_end in _tokens(html, _SCRIPT_TAGS, text=False):
+        if name == "script":
+            if is_end:
+                kind = None
+                continue
+            attributes = _attributes(source)
+            kind = attributes.get("type", "").split(";", 1)[0].strip(_SPACE_CHARS).lower()
+            ident = attributes.get("id")
+            if "src" in attributes and kind in _JS_TYPES:
+                kind = None  # Its text is not what runs.
+            continue
+        if kind is None:
+            continue
+        if kind == "application/json":
+            try:
+                value = json.loads(source, strict=False)
+            except ValueError:
+                continue
+            if ident == "__NUXT_DATA__":
+                value = _devalued(value)
+            elif not ident:
+                unnamed += 1
+                ident = f"script:{unnamed}"
+            found.setdefault(ident, value)
+        elif kind in _JS_TYPES and "__" in source:
+            for assignment in _ASSIGNED.finditer(source):
+                value = _assigned(source, assignment.end())
+                if value is not _NOTHING:
+                    found.setdefault(assignment.group(1), value)
+        kind = None
+    return found
+
+
+_NOTHING = object()
+
+
+def _assigned(source: str, start: int):
+    """The JSON value assigned at `start`, or _NOTHING when it is not plain JSON."""
+    parse = _JSON_PARSE.match(source, start)
+    try:
+        if parse is not None:  # JSON.parse("..."): a JSON string that holds JSON.
+            text, end = _DECODER.raw_decode(source, parse.end())
+            closing = _CLOSING.match(source, end)
+            if not isinstance(text, str) or closing is None:
+                return _NOTHING
+            value, end = json.loads(text, strict=False), closing.end()
+        else:
+            value, end = _DECODER.raw_decode(source, start)
+    except ValueError:
+        return _NOTHING
+    rest = source[end:]
+    after = rest.lstrip(_SPACE_CHARS)
+    if after and after[0] not in ";," and "\n" not in rest[: len(rest) - len(after)]:
+        return _NOTHING  # More expression follows: `{...}.data`, `{...} || {}`.
+    return value
+
+
+# devalue's markers for values that JSON lacks.
+_UNDEFINED, _HOLE, _NAN, _INFINITY, _MINUS_INFINITY, _MINUS_ZERO = -1, -2, -3, -4, -5, -6
+
+
+def _devalued(values):
+    """A payload in devalue's format (Nuxt 3's __NUXT_DATA__) as plain Python values.
+
+    The payload is a flat array: values refer to others by index. Dates come as ISO strings,
+    sets as lists, maps as dicts (lists of pairs when a key is not a string), BigInts as
+    int, NaN, the infinities and undefined as None. Nuxt's own types (Ref, Reactive, ...)
+    are the value inside them. A value that refers back to itself has None there.
+    """
+    if not isinstance(values, list) or not values:
+        return None
+    done: dict[int, object] = {}
+    building: set[int] = set()
+
+    def hydrate(index, depth: int = 0):
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            return 0 if index == _MINUS_ZERO else None  # As JSON.stringify writes them.
+        if index in done:
+            return done[index]
+        if index in building or index >= len(values) or depth > 400:
+            return None  # A cycle, a reference to nowhere, or nesting beyond reason.
+        value = values[index]
+        if not isinstance(value, (list, dict)):
+            done[index] = value
+            return value
+        building.add(index)
+        try:
+            if isinstance(value, dict):
+                result = {key: hydrate(item, depth + 1) for key, item in value.items()}
+            else:
+                result = typed(value, depth)
+                if result is _NOTHING:
+                    result = [None if item == _HOLE else hydrate(item, depth + 1) for item in value]
+        finally:
+            building.discard(index)
+        done[index] = result
+        return result
+
+    def typed(value: list, depth: int):
+        if not value or not isinstance(value[0], str):
+            return _NOTHING
+        kind, rest = value[0], value[1:]
+        if kind in ("Date", "RegExp"):
+            return rest[0] if kind == "Date" and rest else "/".join(["", *map(str, rest)])
+        if kind == "BigInt":
+            try:
+                return int(rest[0])
+            except (IndexError, TypeError, ValueError):
+                return None
+        if kind == "Set":
+            return [hydrate(item, depth + 1) for item in rest]
+        if kind in ("Map", "null"):
+            pairs = [
+                (key if kind == "null" else hydrate(key, depth + 1), hydrate(item, depth + 1))
+                for key, item in zip(rest[::2], rest[1::2], strict=False)  # An odd one: gone.
+            ]
+            if all(isinstance(key, str) for key, _ in pairs):
+                return dict(pairs)
+            return [list(pair) for pair in pairs]
+        if kind in ("EmptyRef", "EmptyShallowRef"):
+            inner = hydrate(rest[0], depth + 1) if rest else None
+            if inner == "_" or not isinstance(inner, str):
+                return None
+            try:
+                return json.loads(inner)
+            except ValueError:
+                return inner
+        if kind == "Object":
+            return rest[0] if rest else None
+        # Nuxt's revivers (Ref, Reactive, ShallowRef, NuxtError, Island) and an app's own.
+        return hydrate(rest[0], depth + 1) if rest else None
+
+    return hydrate(0)
 
 
 # --- A small document tree, for tables and Markdown --------------------------------------------

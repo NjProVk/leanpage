@@ -163,6 +163,16 @@ def test_api_lists_what_a_page_fetches():
     assert {record["url"].rsplit("/", 1)[-1] for record in records} >= {"items?page=1", "meta"}
 
 
+def test_api_lists_the_data_a_page_carries():
+    with Served() as origin:
+        done = cli("api", origin.url("/state"))
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    sizes = {line.split()[0]: int(line.split()[1]) for line in lines if line.startswith("  __")}
+    assert sizes == {"__NEXT_DATA__": 39, "__INITIAL_STATE__": 20}, "compact JSON, in bytes"
+    assert "page_data()" in done.stdout, "it says how to read them"
+
+
 def test_sitemap_prints_a_sites_addresses():
     with Served() as origin:
         done = cli("sitemap", origin.url("/site/"), "--no-links")

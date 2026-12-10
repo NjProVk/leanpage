@@ -78,6 +78,13 @@ class Document:
 
         return tables(self._html_text())
 
+    def page_data(self) -> dict:
+        """The JSON the page carries for its scripts (__NEXT_DATA__, __NUXT_DATA__,
+        window.__INITIAL_STATE__, ...), by where it came from; see `extract.page_data`."""
+        from .extract import page_data
+
+        return page_data(self._html_text())
+
     def markdown(self, main: "bool | str" = True, **options) -> "str | list[str]":
         """The page as Markdown; `main=True` keeps only its main content, `main="auto"`
         always finds it by scoring. `include` and `exclude` take simple selectors. Options
