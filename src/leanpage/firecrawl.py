@@ -678,7 +678,7 @@ async def map_site(session, body: dict) -> dict:
             page = await session.get(url, **options)
         except Exception as error:
             raise failure_of(error) from None
-        found += [page.url, *page.links()]
+        found += [page.url, *await asyncio.to_thread(page.links)]
         if page.title:
             titles[_without_query(page.url) if plain else page.url] = page.title
     if sitemap != "skip":
