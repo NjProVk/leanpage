@@ -14,13 +14,14 @@ GitHub runner:
 
 | | Pages per second | One page | Memory |
 | --- | --- | --- | --- |
-| leanpage | 22.6 | 66 ms | 476 MB |
-| Playwright | 12.5 | 179 ms | 628 MB |
-| Selenium | 10.6 | 102 ms | 1275 MB |
-| Crawlee, PlaywrightCrawler | 3.0 | 469 ms | 682 MB |
+| leanpage | 22.3 | 68 ms | 484 MB |
+| Playwright | 12.4 | 182 ms | 639 MB |
+| Scrapling, StealthySession | 13.1 | 350 ms | 907 MB |
+| Selenium | 9.7 | 101 ms | 1288 MB |
+| Crawlee, PlaywrightCrawler | 3.0 | 478 ms | 683 MB |
 
 A page that needs no rendering can skip the tab: `mode="http"` sends the request this Chrome
-would send, with its TLS handshake and its headers byte for byte, at 1852 pages per second
+would send, with its TLS handshake and its headers byte for byte, at 1779 pages per second
 in the same test. How it was measured, start-up times included:
 [docs/comparison.md](https://njprovk.github.io/leanpage/comparison/).
 
@@ -459,74 +460,79 @@ page, 2 a failure such as a timeout or an unreachable proxy. More in
 
 ## Measurements
 
-Measured with leanpage 0.3.0 on Linux (WSL2, 16 cores, Chrome 158), against pages on
-loopback, so that the numbers show the engine and not the network. Medians of 20 requests on a
-warm session. Run them yourself with the two scripts in
+Measured with leanpage 0.7.1 on a GitHub runner (ubuntu-latest, 4 cores, Chrome 158) by
+the "Compare" workflow, which runs for every release, against pages on loopback, so that the
+numbers show the engine and not the network. Medians of 20 requests on a warm session. Run
+them yourself with the scripts in
 [benchmarks/](https://github.com/NjProVk/leanpage/tree/main/benchmarks).
 
 **Per request**, `python benchmarks/speed.py`. The local page has a stylesheet, four images, two
 scripts, a slow third-party script and content a script fetches; example.com is one request
 over the internet.
 
-| | Local page | example.com |
-| --- | --- | --- |
-| Plain HTTP client (`curl_cffi`), for comparison | 0.2 ms | 38 ms |
-| `mode="status"` | 4.1 ms | 41 ms |
-| `mode="raw"` | 4.1 ms | 42 ms |
-| `mode="fast"` (default) | 61 ms | 55 ms |
-| `mode="full"` | 363 ms | 56 ms |
-| `mode="fast"` with `wait_for` content a script fetches | 164 ms | |
+| | Local page |
+| --- | --- |
+| Plain HTTP client (`curl_cffi`), for comparison | 0.3 ms |
+| `mode="status"` | 5.6 ms |
+| `mode="raw"` | 6.1 ms |
+| `mode="fast"` (default) | 68 ms |
+| `mode="full"` | 369 ms |
+| `mode="fast"` with `wait_for` content a script fetches | 119 ms |
 
-Over the internet the network takes most of the time: example.com took 38 ms with an HTTP
-client and 55 ms rendered in fast mode. On a 20 MB response `mode="status"` took 9 ms and `mode="raw"` 350 to 390 ms: the
-body is cut off after the headers instead of being downloaded.
+Over the internet the network takes most of the time, and the modes come closer together; a
+status request stops at the headers, so a large response is never downloaded. Measured over
+the internet: [docs/speed.md](https://njprovk.github.io/leanpage/speed/).
 
-**Throughput**, 96 loads of the local page through 8 sessions at once:
+**Throughput**, 96 loads of the local page through 4 sessions at once:
 
 | `mode="status"` | `mode="raw"` | `mode="fast"` |
 | --- | --- | --- |
-| 205 to 247 pages/s | 239 to 247 pages/s | 53 to 56 pages/s |
+| 155 pages/s | 163 pages/s | 32 pages/s |
 
 **Live pages**, a form with two iframes:
 
 | | Median |
 | --- | --- |
-| `session.open(url)`: a new tab and the page loaded | 46 ms |
-| `page.type("#name", "leanpage")`: 16 key events | 21 ms |
+| `session.open(url)`: a new tab and the page loaded | 78 ms |
+| `page.type("#name", "leanpage")`: 16 key events | 40 ms |
 | `page.click("#go")`: wait, scroll, mouse down and up | 16 ms |
-| `page.text("#out")` | 0.5 ms |
+| `page.text("#out")` | 0.4 ms |
 
-Starting Chrome took 0.2 s, and 0.8 s when its files were not in the disk cache yet. It
-happens once per process, with the first request or with `session.warm()`.
+Starting Chrome and loading the first page took about 0.5 s. It happens once per process,
+with the first request or with `session.warm()`. The very first start on a new machine takes
+longer, for every tool alike: Chrome reads its files from disk and builds its font cache,
+which took 10 s on a fresh GitHub runner.
 
 **Memory**, `python benchmarks/memory.py --sessions 40` and `--sessions 100`: every session
 through its own account on an authenticated proxy, PSS summed over all Chrome processes.
 
 | | Processes | Memory |
 | --- | --- | --- |
-| Chrome idle, 1 session | 10 | 271 MB |
-| 40 sessions idle | 10 | 345 MB |
-| 100 sessions idle | 10 | 429 MB |
-| 40 sessions loading 160 pages, 8 tabs at a time | 10 + one per open tab | 444 MB at the peak |
-| 100 sessions loading 400 pages, 8 tabs at a time | 10 + one per open tab | 525 MB at the peak |
+| Chrome idle, 1 session | 10 | 299 MB |
+| 40 sessions idle | 10 | 363 MB |
+| 100 sessions idle | 10 | 446 MB |
+| 40 sessions loading 160 pages, 4 tabs at a time | 10 + one per open tab | 430 MB at the peak |
+| 100 sessions loading 400 pages, 4 tabs at a time | 10 + one per open tab | 512 MB at the peak |
 | After the last session closed | 0 | 0, profile removed |
 
 The 10 processes are Chrome's 9 and the watchdog. A real page needs far more memory per open
 tab than the test page, typically 50 to 300 MB; that is what `max_pages` limits.
 
-**Against Playwright, Selenium and Crawlee**, the same local page with the same Chrome 158,
-40 loads per tool on a GitHub runner (ubuntu-latest), with the "Compare" workflow:
+**Against Playwright, Selenium, Crawlee and Scrapling**, the same local page with the same
+Chrome 158, 40 loads per tool on a GitHub runner (ubuntu-latest), in the same run:
 
 | | Start | One by one | Pages/s, 8 at once | Memory |
 | --- | --- | --- | --- | --- |
-| leanpage, fast mode | 0.82 s | 66 ms | 22.6 | 476 MB |
-| leanpage, raw mode | 0.34 s | 6 ms | 146 | 369 MB |
-| leanpage, http mode | 0.54 s | 1 ms | 1852 | 306 MB |
-| Playwright | 0.61 s | 179 ms | 12.5 | 628 MB |
-| Playwright, images blocked | 0.70 s | 211 ms | 14.8 | 638 MB |
-| Selenium | 0.68 s | 102 ms | 10.6 | 1275 MB |
-| Crawlee, PlaywrightCrawler | 1.37 s | 469 ms | 3.0 | 682 MB |
-| Crawlee, BeautifulSoupCrawler | 0.03 s | 1 ms | 1507 | no browser |
+| leanpage, fast mode | 0.42 s | 68 ms | 22.3 | 484 MB |
+| leanpage, raw mode | 0.23 s | 8 ms | 113 | 366 MB |
+| leanpage, http mode | 0.44 s | 1 ms | 1779 | 301 MB |
+| Playwright | 0.66 s | 182 ms | 12.4 | 639 MB |
+| Playwright, images blocked | 0.74 s | 220 ms | 14.5 | 668 MB |
+| Scrapling, StealthySession | 1.38 s | 350 ms | 13.1 | 907 MB |
+| Selenium | 1.67 s | 101 ms | 9.7 | 1288 MB |
+| Crawlee, PlaywrightCrawler | 1.66 s | 478 ms | 3.0 | 683 MB |
+| Crawlee, BeautifulSoupCrawler | 0.03 s | 1 ms | 1374 | no browser |
+| Scrapling, AsyncFetcher | 0.00 s | 1 ms | 1326 | no browser |
 
 How it is measured and what each row does:
 [docs/comparison.md](https://njprovk.github.io/leanpage/comparison/).

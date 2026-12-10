@@ -10,6 +10,9 @@
   reported hours before; its measurements are of this version.
 - The Compare workflow warms Chrome up before it measures, and also runs the speed and
   memory benchmarks, so that every number in the README comes from one run per release.
+  The first start of Chrome on a fresh runner took about 10 s, which the tool measured
+  first, leanpage, had paid in the 0.6.0 and 0.7.0 runs; warmed up, leanpage starts and
+  loads its first page in 0.42 s.
 
 ## 0.7.0
 
