@@ -92,6 +92,18 @@ def is_html(content_type: str) -> bool:
     return not content_type or "html" in content_type
 
 
+_PDF_TYPES = frozenset({"application/pdf", "application/x-pdf"})
+_UNTYPED = frozenset({"", "application/octet-stream", "binary/octet-stream"})
+
+
+def is_pdf(content_type: str, start: bytes) -> bool:
+    """Whether a body is a PDF: by its media type, or by its first bytes (`start`) when the
+    server sent none or a generic one."""
+    if content_type in _PDF_TYPES:
+        return True
+    return content_type in _UNTYPED and start[:5] == b"%PDF-"
+
+
 def decode(body: bytes, content_type: str = "") -> str:
     """Text of a raw response body, decoded as `charset_of` says."""
     return body.decode(charset_of(body, content_type), errors="replace")
@@ -286,6 +298,11 @@ class Response:
         """`text` if it is an HTML document, else "": the helpers below then find nothing."""
         return self.text if is_html(self.content_type) else ""
 
+    def _pdf(self) -> bool:
+        """Whether this is a PDF: by its type, or by its first bytes."""
+        start = self._body[:5] if self._body is not None else self.text[:5].encode()
+        return is_pdf(self.content_type, start)
+
     def links(self, internal: bool | None = None) -> list[str]:
         """Absolute http(s) addresses of the page's links, each once, without fragments.
 
@@ -325,9 +342,19 @@ class Response:
         """The page as Markdown; `main=True` keeps only its main content, `main="auto"`
         always finds it by scoring. `include` and `exclude` take simple selectors. Options
         for language models: `max_chars`, `chunks`, `query`, `references`; see
-        `extract.markdown`."""
+        `extract.markdown`.
+
+        A PDF gives its text, page by page with `---` between pages; it needs pypdfium2
+        (`leanpage[pdf]`). Raw and http mode keep a PDF's bytes; fast and full mode do not,
+        and give "". `pdf_pages=500` and `pdf_bytes=50 MiB` bound what is read."""
+        if self._pdf():
+            from .pdf import pdf_markdown
+
+            return pdf_markdown(self._body or b"", **options)
         from .extract import markdown
 
+        options.pop("pdf_pages", None)
+        options.pop("pdf_bytes", None)
         return markdown(self._html_text(), self.url, main, **options)
 
     def __repr__(self) -> str:

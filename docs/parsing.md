@@ -18,6 +18,7 @@ They read `text` and `url`, so they work the same in every mode that returns a b
 fast and full mode on the document after its scripts ran, in raw mode on the HTML the server
 sent. A response that is not HTML (JSON, plain text, an image) or has no body (status mode)
 gives empty results: `[]`, `""`, and a `meta` with nothing in it. They never raise for that.
+The one exception is `markdown()` of a PDF, which reads the PDF's text: see [PDFs](#pdfs).
 
 `Document`, which `page.snapshot()` and the plain-HTTP mode of `Browser` return, has the
 same methods. Each helper is also a function in `leanpage.extract` that takes an HTML
@@ -199,7 +200,37 @@ response.markdown(references=True)             # [text][1] ... and the addresses
 | `references=True` | Links and images as numbered references, `[the shop][1]` and `![A pear][2]`, with `[1]: https://...` lines at the end; an address used twice has one number. Only the references the text still holds are listed, numbered from 1. With `chunks`, each piece has its own list. `max_chars` counts the list too |
 
 The options combine, and take the same `main=`, `include=` and `exclude=`. Without them
-nothing changes: `markdown()` returns the same text, as quickly. The functions in `leanpage.extract` take the same options:
+nothing changes: `markdown()` returns the same text, as quickly.
+
+### PDFs
+
+`markdown()` of a response that is a PDF gives its text, page by page, with a `---` line
+between pages. Paragraphs are where the PDF has an empty line; pages without text, such as
+scans, are left out. `max_chars`, `chunks` and `query` work as for a page; `main`, `include`,
+`exclude` and `references` change nothing.
+
+```bash
+pip install "leanpage[pdf]"        # pypdfium2, imported only when a PDF is read
+```
+
+```python
+response = session.get("https://example.com/report.pdf", mode="raw")
+response.markdown()                       # "Annual report\n...\n\n---\n\nPage two ..."
+response.markdown(query="revenue")        # the parts about revenue
+response.markdown(pdf_pages=20)           # only the first 20 pages
+```
+
+A response is a PDF when its `Content-Type` is `application/pdf`, or when it has no type or a
+generic one (`application/octet-stream`) and starts with `%PDF-`. Its bytes are needed: raw and
+http mode keep them, fast and full mode show the PDF in the browser and keep none, so there
+`markdown()` gives `""`. Load PDFs with `mode="raw"`.
+
+So that a hostile file cannot take the machine, at most `pdf_pages=500` pages are read (the
+rest is left out) and a PDF larger than `pdf_bytes=50 MiB` raises `ValueError`, as does a file
+that is not a readable PDF (also one with a password). Without pypdfium2, `ImportError` says
+what to install. `Document.markdown()` does the same. The MCP `fetch` tool and Firecrawl's
+`/v2/scrape` read PDFs this way too, loading the bytes again in raw mode when a browser showed
+the PDF. The functions in `leanpage.extract` take the same options:
 `markdown(html, url, max_chars=4000, query="pears")`.
 
 ## Specs: pick fields from a page

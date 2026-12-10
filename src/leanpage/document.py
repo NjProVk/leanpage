@@ -89,9 +89,18 @@ class Document:
         """The page as Markdown; `main=True` keeps only its main content, `main="auto"`
         always finds it by scoring. `include` and `exclude` take simple selectors. Options
         for language models: `max_chars`, `chunks`, `query`, `references`; see
-        `extract.markdown`."""
+        `extract.markdown`. A PDF gives its text, as `Response.markdown` does."""
+        from .response import is_pdf
+
+        content_type = self.headers.get("content-type", "").split(";")[0].strip().lower()
+        if is_pdf(content_type, self.content[:5]):
+            from .pdf import pdf_markdown
+
+            return pdf_markdown(self.content, **options)
         from .extract import markdown
 
+        options.pop("pdf_pages", None)
+        options.pop("pdf_bytes", None)
         return markdown(self._html_text(), self.url, main, **options)
 
     def raise_for_status(self) -> "Document":

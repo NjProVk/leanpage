@@ -157,7 +157,8 @@ class Scrape:
         found: dict = {}
         page = is_html(response.content_type)
         if "markdown" in self.formats:
-            found["markdown"] = response.markdown(main=self.main) if page else response.text
+            readable = page or response._pdf()
+            found["markdown"] = response.markdown(main=self.main) if readable else response.text
         if "html" in self.formats:
             found["html"] = response.text
         if "rawHtml" in self.formats:
@@ -196,11 +197,24 @@ def metadata(response, url: str) -> dict:
     return {key: value for key, value in found.items() if value is not None}
 
 
+_RAW_OPTIONS = ("headers", "timeout", "verify")  # Those of a scrape that raw mode takes too.
+
+
+async def with_pdf_bytes(session, response, url: str, options: dict):
+    """`response`, or for a PDF that a browser mode showed without keeping its bytes, the
+    same address loaded again in raw mode, which keeps them."""
+    if response._body is not None or not response._pdf():
+        return response
+    raw = {name: value for name, value in options.items() if name in _RAW_OPTIONS}
+    return await session.get(url, **raw, mode="raw")
+
+
 async def scrape(session, body: dict) -> dict:
     url = _url(body)
     wanted = Scrape(body)
     try:
         response = await session.get(url, **wanted.options)
+        response = await with_pdf_bytes(session, response, url, wanted.options)
     except Exception as error:
         raise failure_of(error) from None
     # Markdown of a big page takes a while: off the event loop, other tabs' traffic goes on.
@@ -395,6 +409,11 @@ class Crawls:
         try:
             async for address, outcome in session.crawl(job.url, **options, **wanted.options):
                 job.total += 1
+                if not isinstance(outcome, Exception):
+                    try:
+                        outcome = await with_pdf_bytes(session, outcome, address, wanted.options)
+                    except Exception as error:
+                        outcome = error
                 if isinstance(outcome, Exception):
                     job.errors.append(
                         {

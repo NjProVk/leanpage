@@ -582,12 +582,17 @@ class Server:
         wait_for = _argument(arguments, "wait_for", str)
         page = await self._open(url, block_resources=("Image", "Media", "Font"))
         try:
-            if wait_for:
-                await page.wait_for(wait_for)
-            status = page._response.get("status")
-            return _text(await self._read(page, arguments, status))
+            kind = (page._response.get("mimeType") or "").lower()
+            if kind not in ("application/pdf", "application/x-pdf"):
+                if wait_for:
+                    await page.wait_for(wait_for)
+                status = page._response.get("status")
+                return _text(await self._read(page, arguments, status))
+            address = page.url  # A PDF: the browser shows it, its text is in its bytes.
         finally:
             await page.close()
+        response = await self._request(address, mode="raw")
+        return _text(await asyncio.to_thread(_from_response, response, arguments))
 
     async def _extract(self, arguments: dict) -> dict:
         from .extract import compile_spec
@@ -816,28 +821,38 @@ def _cut_note(shown: int, total: int) -> str:
     )
 
 
+def _limit(arguments: dict) -> int:
+    return max(100, min(_argument(arguments, "max_chars", int, 20_000), 200_000))
+
+
+def _within(blocks: list, limit: int, query: str | None) -> str:
+    """Markdown blocks as text of at most `limit` characters, or the parts about `query`."""
+    from .extract import _finished, _fit, _join
+
+    if query:
+        found = _finished(blocks, None, limit, None, query)
+        return found or "Nothing on the page matches the query."
+    body = _join(blocks)
+    if len(body) > limit:  # Cut as markdown(max_chars=) cuts: between sentences, rows.
+        body = _join(_fit(blocks, limit))[:limit] + _cut_note(limit, len(body))
+    return body
+
+
 def _rendered(html, url, title, status, arguments: dict, strict: bool) -> str:
     """Content in the format asked for, with a heading that says where it is from."""
-    from .extract import _blocks, _fit, _join, _markdown, _plain_page
+    from .extract import _blocks, _plain_page
 
     form = _argument(arguments, "format", str, "markdown")
     if form not in ("markdown", "text", "html"):
         raise ToolError("format is markdown, text or html")
-    limit = max(100, min(_argument(arguments, "max_chars", int, 20_000), 200_000))
+    limit = _limit(arguments)
     query = _argument(arguments, "query", str)
     main = _argument(arguments, "main", bool, True)
     heading = f"URL: {url}\nTitle: {title or ''}\n"
     if status and status != 200:
         heading += f"Status: {status}\n"
     if form == "markdown":
-        if query:
-            body = _markdown(html, url, main, limit, None, query, False, strict)
-            body = body or "Nothing on the page matches the query."
-        else:
-            blocks = _blocks(html, url, main, None, strict)
-            body = _join(blocks)
-            if len(body) > limit:  # Cut as markdown(max_chars=) cuts: between sentences, rows.
-                body = _join(_fit(blocks, limit))[:limit] + _cut_note(limit, len(body))
+        body = _within(_blocks(html, url, main, None, strict), limit, query)
     else:
         body = _plain_page(html, main, strict) if form == "text" else html
         if len(body) > limit:
@@ -848,9 +863,20 @@ def _rendered(html, url, title, status, arguments: dict, strict: bool) -> str:
 def _from_response(response, arguments: dict) -> str:
     from .response import is_html
 
+    if response._pdf():
+        from .pdf import pdf_blocks
+
+        try:
+            blocks = pdf_blocks(response._body or b"")
+        except ImportError as error:
+            raise ToolError(f"{error}. Without it this server cannot read PDFs.") from None
+        heading = f"URL: {response.url}\nContent-Type: {response.content_type}\n\n"
+        query = _argument(arguments, "query", str)
+        body = _within(blocks, _limit(arguments), query) if blocks else "(no text in the PDF)"
+        return heading + body
     if not is_html(response.content_type):
         text = response.text
-        limit = max(100, min(_argument(arguments, "max_chars", int, 20_000), 200_000))
+        limit = _limit(arguments)
         heading = f"URL: {response.url}\nContent-Type: {response.content_type}\n\n"
         return heading + (
             text if len(text) <= limit else text[:limit] + _cut_note(limit, len(text))

@@ -635,6 +635,11 @@ fetch('/api/meta', {method: 'POST', body: '{}'})
 <script>window.__INITIAL_STATE__ = {"cart": {"items": 2}};</script></head>
 <body><p>state</p></body></html>"""
             return _response(200, page, [html])
+        if path == "/report.pdf":  # A PDF of two pages.
+            from pdfs import pdf_of
+
+            body = pdf_of("Pears in winter.\nThey keep well in a cellar.", "Apples in spring.")
+            return _response(200, body, [("Content-Type", "application/pdf")])
         return _response(404, b"<html><body>missing</body></html>", [html])
 
     def _sitemap(self, path):

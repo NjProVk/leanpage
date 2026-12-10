@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import importlib.util
 import threading
 import time
 
@@ -10,6 +11,7 @@ import pytest
 from helpers import run
 from leanpage import firecrawl
 from leanpage.response import Response
+from pdfs import pdf_of
 from servers import PIXEL
 from test_server import serving
 
@@ -55,6 +57,27 @@ def test_pages_become_documents_off_the_event_loop(monkeypatch):
     assert answer["data"]["markdown"].startswith("# Pears")
     assert answer["data"]["links"] == ["https://example.com/", "https://example.com/sweet"]
     assert threads and threading.main_thread() not in threads, "converted on the event loop"
+
+
+@pytest.mark.skipif(importlib.util.find_spec("pypdfium2") is None, reason="needs pypdfium2")
+def test_scrape_reads_a_pdf_as_text():
+    class Rendered(FakeSession):
+        async def get(self, url, **options):  # As a browser mode answers: no PDF bytes.
+            self.asked.append((url, options))
+            raw = options.get("mode") == "raw"
+            headers = {"content-type": "application/pdf"}
+            body = pdf_of("Pears in winter.", "Apples in spring.") if raw else None
+            return Response(url, 200, headers, "", 0.0, mode="raw" if raw else "fast", body=body)
+
+    session = Rendered()
+    body = {"url": "https://example.com/a.pdf", "timeout": 5000, "formats": ["markdown"]}
+    answer = asyncio.run(firecrawl.scrape(session, body))
+    assert answer["data"]["markdown"] == "Pears in winter.\n\n---\n\nApples in spring."
+    assert answer["data"]["metadata"]["contentType"] == "application/pdf"
+    assert [options for _, options in session.asked] == [
+        {"timeout": 5.0},
+        {"timeout": 5.0, "mode": "raw"},
+    ], "the bytes fetched again, without rendering"
 
 
 def test_scrape_answers_like_firecrawl():

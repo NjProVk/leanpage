@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import importlib.util
 import json
 import os
 import queue
@@ -263,6 +264,29 @@ def test_pages_are_read_off_the_event_loop_and_converted_once(monkeypatch):
     shown = body.split("\n\n[Cut at", 1)[0]
     assert len(shown) <= 500 and shown.endswith("Another one."), "cut between sentences"
     assert "[Cut at 500 characters of " in body
+
+
+@pytest.mark.skipif(importlib.util.find_spec("pypdfium2") is None, reason="needs pypdfium2")
+def test_fetch_reads_a_pdf_as_text():
+    async def scenario(origin):
+        server = Server(allow_private=True)
+        try:
+            for render in (True, False):
+                arguments = {"url": origin.url("/report.pdf"), "render": render}
+                result = await server.call("fetch", arguments)
+                text = result["content"][0]["text"]
+                assert not result.get("isError"), text
+                assert text == (
+                    f"URL: {origin.url('/report.pdf')}\nContent-Type: application/pdf\n\n"
+                    "Pears in winter.\nThey keep well in a cellar.\n\n---\n\nApples in spring."
+                )
+            arguments = {"url": origin.url("/report.pdf"), "render": False, "max_chars": 100}
+            short = await server.call("fetch", arguments | {"query": "apples"})
+            assert "Apples in spring." in short["content"][0]["text"]
+        finally:
+            await server.close()
+
+    run(scenario)
 
 
 @pytest.mark.child

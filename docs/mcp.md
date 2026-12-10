@@ -57,7 +57,7 @@ process list.
 
 | Tool | Does |
 | --- | --- |
-| `fetch(url, format="markdown", max_chars=20000, query=None, main=True, render=True, wait_for=None)` | The page as Markdown, plain text or its visible HTML, after a heading with its address and title. `query` keeps only the relevant parts ([parsing.md](parsing.md#for-language-models-and-search-indexes)); `main=False` keeps navigation, header and footer too; `render=False` reads the HTML as sent, without running scripts. Content cut at `max_chars` ends with a note that says so |
+| `fetch(url, format="markdown", max_chars=20000, query=None, main=True, render=True, wait_for=None)` | The page as Markdown, plain text or its visible HTML, after a heading with its address and title. `query` keeps only the relevant parts ([parsing.md](parsing.md#for-language-models-and-search-indexes)); `main=False` keeps navigation, header and footer too; `render=False` reads the HTML as sent, without running scripts. Content cut at `max_chars` ends with a note that says so. A PDF gives its text, page by page, when pypdfium2 is installed (`pip install "leanpage[pdf]"`; see [parsing.md](parsing.md#pdfs)) |
 | `extract(url, spec, render=True)` | The data a spec picks, as JSON, also as structured content. See [parsing.md](parsing.md#specs-pick-fields-from-a-page) |
 | `links(url, internal=None, render=False)` | The page's links, one per line |
 | `site_urls(url, limit=200, links=True)` | The site's addresses from its sitemaps and the start page's links ([sessions.md](sessions.md#a-sites-addresses)) |
