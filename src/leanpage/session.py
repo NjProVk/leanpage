@@ -50,7 +50,7 @@ from .httpmode import HttpClients
 from .integrations.otel import traced
 from .keep import DevCache, keep_evidence, load_local, load_state, save_state
 from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone, geolocation_of
-from .persona import Persona, geo_services, zone_from
+from .persona import LOCALES, Persona, geo_services, place_from
 from .persona import apply as apply_persona
 from .picture import pdf as pdf_params
 from .picture import shot
@@ -505,6 +505,7 @@ class AsyncSession:
         frames=True,
         block_consent: bool = False,
         init_script=None,
+        geo=None,
     ):
         self._mode = _mode(mode)
         # A person's input on open() pages, and a look around each page get() renders.
@@ -514,7 +515,19 @@ class AsyncSession:
         self._shadow_dom = bool(shadow_dom)  # Pages read with their open shadow roots.
         self._mobile = bool(mobile)  # Chrome on an Android phone instead of a desktop.
         self._auto_first = _auto_first(auto_first, self._mobile)
-        self._geolocation = geolocation_of(geolocation)
+        if geo not in (None, "auto"):
+            raise ValueError('geo takes "auto": timezone, language and location of the proxy')
+        # What is taken from where each proxy sends from, asked once per proxy.
+        self._auto = {
+            "timezone": timezone == "auto" or (geo == "auto" and timezone is None),
+            "locale": locale == "auto" or (geo == "auto" and locale is None),
+            "geolocation": geolocation == "auto" or (geo == "auto" and geolocation is None),
+        }
+        if self._auto["timezone"]:
+            timezone = "auto"
+        if locale == "auto":
+            locale = None
+        self._geolocation = None if geolocation == "auto" else geolocation_of(geolocation)
         self._seeds = itertools.count()
         self._wait_until = _wait_until(wait_until)
         self._blocked = _blocked(block_resources)
@@ -581,10 +594,10 @@ class AsyncSession:
         self._relays: dict[Proxy | None, Relay] = {}
         # Responses and the bytes they brought: in all, per mode and per proxy.
         self._traffic: dict = {"requests": 0, "received": 0, "modes": Counter(), "proxies": {}}
-        self._auto_zone = timezone == "auto"
+        self._auto_zone = any(self._auto.values())  # Something is asked per proxy.
         # mode="auto": (host, first path segment) -> whether its pages needed rendering.
         self._rendered_hosts: dict[tuple[str, str], bool] = {}
-        self._zones: dict[Proxy | None, str | None] = {}  # timezone="auto": found per proxy.
+        self._zones: dict[Proxy | None, dict] = {}  # "auto": where each proxy sends from.
         self._zone_lock = asyncio.Lock()
         self._engine: Engine | None = None
         self._contexts: OrderedDict[Proxy | None, str] = OrderedDict()
@@ -688,7 +701,7 @@ class AsyncSession:
                         "Storage.setCookies",
                         {"cookies": list(self._cookie_records), "browserContextId": context},
                     )
-                if self._geolocation is not None:  # As if the person had said yes.
+                if self._geolocation is not None or self._auto["geolocation"]:  # A yes.
                     await cdp.send(
                         "Browser.grantPermissions",
                         {"permissions": ["geolocation"], "browserContextId": context},
@@ -1006,8 +1019,9 @@ class AsyncSession:
                 await self._rate.wait(host)
             began = time.monotonic()
             try:
-                if plan.mode == "http":
-                    response = await self._load_http(engine, plan, proxy)
+                if plan.mode == "http":  # Its Accept-Language, with locale="auto".
+                    located = await self._located(engine, plan, proxy)
+                    response = await self._load_http(engine, located, proxy)
                 else:
                     located = await self._located(engine, plan, proxy)
                     response = await self._load(engine, located, proxy)
@@ -1238,35 +1252,52 @@ class AsyncSession:
                 engine.give_back(tab, reusable)
 
     async def _located(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Plan:
-        """`plan` with the timezone of where `proxy` sends from, for timezone="auto"."""
+        """`plan` with the timezone, language and location of where `proxy` sends from,
+        those asked for as "auto"."""
         if not self._auto_zone:
             return plan
-        zone = await self._zone_for(engine, proxy)
-        if zone is None:
-            return plan
-        return replace(plan, persona=replace(plan.persona or Persona(), timezone=zone))
+        persona, geolocation = await self._placed(engine, proxy, plan.persona)
+        return replace(plan, persona=persona, geolocation=geolocation or plan.geolocation)
+
+    async def _placed(self, engine: Engine, proxy: Proxy | None, persona):
+        """(persona, geolocation or None) as "auto" asks them for `proxy`."""
+        place = await self._place_for(engine, proxy)
+        changes = {}
+        if self._auto["timezone"] and place.get("timezone"):
+            changes["timezone"] = place["timezone"]
+        if self._auto["locale"] and LOCALES.get(place.get("country", "")):
+            changes["locale"] = LOCALES[place["country"]]
+        if changes:
+            persona = replace(persona or Persona(), **changes)
+        geolocation = place.get("coords") if self._auto["geolocation"] else None
+        return persona, geolocation
 
     async def _zone_for(self, engine: Engine, proxy: Proxy | None) -> str | None:
+        return (await self._place_for(engine, proxy)).get("timezone")
+
+    async def _place_for(self, engine: Engine, proxy: Proxy | None) -> dict:
         async with self._zone_lock:
             if proxy in self._zones:
                 return self._zones[proxy]
-            zone = None
+            place: dict = {}
             for service in geo_services():
                 plan = self._plan("GET", service, {"mode": "raw", "timeout": 10})
                 plan = replace(plan, persona=None)
                 try:
                     answer = await self._load(engine, plan, proxy)
                 except (LeanpageError, TimeoutError) as exc:
-                    log.info("No timezone from %s: %s", service, exc)
+                    log.info("No location from %s: %s", service, exc)
                     continue
-                zone = zone_from(answer.text) if answer.ok else None
-                if zone:
+                place = place_from(answer.text) if answer.ok else {}
+                if place.get("timezone"):
                     break
-            if zone is None:
+            if not place:
                 label = proxy.label if proxy else "the direct connection"
-                log.warning("No timezone found for %s; pages keep the browser's own", label)
-            self._zones[proxy] = zone
-            return zone
+                log.warning("No location found for %s; pages keep the browser's own", label)
+            if len(self._zones) >= _AUTO_HOSTS:  # A sticky pool's identities come and go.
+                self._zones.pop(next(iter(self._zones)))
+            self._zones[proxy] = place
+            return place
 
     async def _auto(self, method: str, url: str, **options) -> Response:
         """mode="auto": read first without rendering, in http mode where curl_cffi is
@@ -1601,10 +1632,9 @@ class AsyncSession:
         engine = self._attach()
         proxy = self._pool._pick() if self._pool else self._proxy
         persona = self._persona
+        placed = None  # geolocation="auto": the proxy's coordinates.
         if self._auto_zone:
-            zone = await self._zone_for(engine, proxy)
-            if zone:
-                persona = replace(persona or Persona(), timezone=zone)
+            persona, placed = await self._placed(engine, proxy, persona)
         if url is not None and self._rate:
             await self._rate.wait(urlsplit(url).hostname or "")
         await engine.take_slot((id(self), proxy))
@@ -1654,7 +1684,7 @@ class AsyncSession:
                     seed=self._next_seed(),
                 )
                 await page._initialize(None)
-                await self._dress(page, identity, persona)
+                await self._dress(page, identity, persona, placed)
                 for script in self._init_scripts:
                     await page.add_init_script(script)
             except BaseException:
@@ -1680,7 +1710,7 @@ class AsyncSession:
                     seed=self._next_seed(),
                 )
                 await popup._initialize(None)
-                await self._dress(popup, identity, persona)
+                await self._dress(popup, identity, persona, placed)
                 for script in self._init_scripts:
                     await popup.add_init_script(script)
                 popup._adopt = adopt
@@ -1752,7 +1782,9 @@ class AsyncSession:
         if tab.workers_dressed and engine and engine.chromium and engine.chromium.workers:
             engine.chromium.workers.remove_page(tab.session)
 
-    async def _dress(self, page, identity: dict | None, persona: Persona | None) -> None:
+    async def _dress(
+        self, page, identity: dict | None, persona: Persona | None, placed=None
+    ) -> None:
         """Give a page what this session's requests get: User-Agent, headers, screen."""
         override = dict((as_phone(identity) if self._mobile else identity) or {})
         agent = self._headers.get("user-agent")
@@ -1788,8 +1820,8 @@ class AsyncSession:
             await page.send(
                 "Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}
             )
-        if self._geolocation is not None:
-            latitude, longitude = self._geolocation
+        if self._geolocation is not None or placed is not None:
+            latitude, longitude = placed or self._geolocation
             await page.send(
                 "Emulation.setGeolocationOverride",
                 {"latitude": latitude, "longitude": longitude, "accuracy": 20},

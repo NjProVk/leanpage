@@ -28,12 +28,54 @@ def geo_services() -> tuple[str, ...]:
 
 
 def zone_from(text: str) -> str | None:
+    return place_from(text).get("timezone")
+
+
+# The language people of a country use, for locale="auto": where there are several, the
+# one most of them speak. A country missing here keeps the browser's own language.
+LOCALES = {
+    "AE": "ar-AE", "AR": "es-AR", "AT": "de-AT", "AU": "en-AU", "BD": "bn-BD", "BE": "nl-BE",
+    "BG": "bg-BG", "BR": "pt-BR", "BY": "ru-BY", "CA": "en-CA", "CH": "de-CH", "CL": "es-CL",
+    "CN": "zh-CN", "CO": "es-CO", "CZ": "cs-CZ", "DE": "de-DE", "DK": "da-DK", "EE": "et-EE",
+    "EG": "ar-EG", "ES": "es-ES", "FI": "fi-FI", "FR": "fr-FR", "GB": "en-GB", "GR": "el-GR",
+    "HK": "zh-HK", "HR": "hr-HR", "HU": "hu-HU", "ID": "id-ID", "IE": "en-IE", "IL": "he-IL",
+    "IN": "en-IN", "IT": "it-IT", "JP": "ja-JP", "KR": "ko-KR", "KZ": "ru-KZ", "LT": "lt-LT",
+    "LV": "lv-LV", "MX": "es-MX", "MY": "ms-MY", "NG": "en-NG", "NL": "nl-NL", "NO": "nb-NO",
+    "NZ": "en-NZ", "PE": "es-PE", "PH": "en-PH", "PK": "ur-PK", "PL": "pl-PL", "PT": "pt-PT",
+    "RO": "ro-RO", "RS": "sr-RS", "RU": "ru-RU", "SA": "ar-SA", "SE": "sv-SE", "SG": "en-SG",
+    "SI": "sl-SI", "SK": "sk-SK", "TH": "th-TH", "TR": "tr-TR", "TW": "zh-TW", "UA": "uk-UA",
+    "US": "en-US", "VN": "vi-VN", "ZA": "en-ZA",
+}  # fmt: skip
+
+
+def place_from(text: str) -> dict:
+    """What a geo service says of an address: "timezone", "country" (two letters) and
+    "coords" (latitude, longitude), those it gives. ipinfo, geojs and ip-api name them
+    differently."""
     try:
         answer = json.loads(text)
     except ValueError:
-        return None
-    zone = answer.get("timezone") if isinstance(answer, dict) else None
-    return zone if isinstance(zone, str) and "/" in zone else None
+        return {}
+    if not isinstance(answer, dict):
+        return {}
+    place: dict = {}
+    zone = answer.get("timezone")
+    if isinstance(zone, str) and "/" in zone:
+        place["timezone"] = zone
+    country = answer.get("country_code") or answer.get("countryCode") or answer.get("country")
+    if isinstance(country, str) and len(country) == 2:
+        place["country"] = country.upper()
+    try:
+        if isinstance(answer.get("loc"), str):  # ipinfo: "52.52,13.40"
+            latitude, longitude = (float(part) for part in answer["loc"].split(","))
+        else:
+            latitude = float(answer.get("latitude", answer.get("lat")))
+            longitude = float(answer.get("longitude", answer.get("lon")))
+        if -90 <= latitude <= 90 and -180 <= longitude <= 180:
+            place["coords"] = (latitude, longitude)
+    except (TypeError, ValueError):
+        pass
+    return place
 
 
 @dataclass(frozen=True)

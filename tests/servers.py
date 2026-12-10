@@ -586,7 +586,12 @@ fetch('/api/meta', {method: 'POST', body: '{}'})
 </article></main><footer><a href="/about">About</a></footer></body></html>"""
             return _response(200, page.encode(), [html])
         if path == "/geo":  # Stands in for ipinfo.io: where the asking address is.
-            answer = {"ip": "203.0.113.7", "country": "JP", "timezone": "Asia/Tokyo"}
+            answer = {
+                "ip": "203.0.113.7",
+                "country": "JP",
+                "timezone": "Asia/Tokyo",
+                "loc": "35.69,139.69",
+            }
             return _response(
                 200, json.dumps(answer).encode(), [("Content-Type", "application/json")]
             )

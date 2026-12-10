@@ -109,6 +109,38 @@ def test_auto_timezone_is_looked_up_once_per_proxy(monkeypatch):
     run(scenario)
 
 
+def test_geo_auto_takes_language_and_place_from_the_proxy(monkeypatch):
+    where = """async () => {
+      const coords = await new Promise((resolve, reject) =>
+        navigator.geolocation.getCurrentPosition(p => resolve(p.coords), reject));
+      return {timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+              languages: navigator.languages, latitude: coords.latitude};
+    }"""
+
+    async def scenario(origin):
+        monkeypatch.setenv("LEANPAGE_GEO_URL", origin.url("/geo"))
+        async with AsyncSession(mode="full", geo="auto") as session:
+            seen = (await session.get(origin.url("/"), evaluate=f"({where})()")).result
+            echo = (await session.get(origin.url("/headers"))).json()
+            async with await session.open(origin.url("/")) as page:
+                on_page = await page.evaluate(f"({where})()")
+        assert (
+            seen
+            == on_page
+            == {
+                "timezone": "Asia/Tokyo",
+                "languages": ["ja-JP", "ja"],
+                "latitude": 35.69,
+            }
+        )
+        assert echo["headers"]["accept-language"].startswith("ja-JP")
+        assert origin.paths().count("/geo") == 1, "asked once for the proxy"
+        with pytest.raises(ValueError, match="geo takes"):
+            AsyncSession(geo="Tokyo")
+
+    run(scenario)
+
+
 def test_privacy_options_are_checked():
     with pytest.raises(ValueError):
         AsyncSession(privacy="maximum")
