@@ -393,6 +393,11 @@ for (const type of ['pointermove', 'pointerdown', 'pointerup', 'mousedown', 'mou
                     'click', 'keydown', 'keyup', 'wheel', 'change']) {
   addEventListener(type, e => {
     if (!e.isTrusted) return;
+    // A busy page gets moves within one frame as one event; the others ride along in it.
+    const moves = type === 'pointermove' && e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    for (const move of moves.slice(0, -1))
+      seen.push({type, t: move.timeStamp, x: move.clientX, y: move.clientY,
+                 buttons: move.buttons, pressure: move.pressure, target: e.target.id || ''});
     seen.push({type, t: e.timeStamp, x: e.clientX, y: e.clientY, buttons: e.buttons,
                pressure: e.pressure ?? null, key: e.key ?? null, shift: e.shiftKey,
                repeat: e.repeat ?? null, dy: e.deltaY ?? null, target: e.target.id || '',
