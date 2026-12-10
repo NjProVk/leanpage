@@ -1,5 +1,6 @@
 """Parsing helpers: links, metadata, JSON-LD, tables, Markdown, and specs in two worlds."""
 
+import json
 import sys
 import time
 
@@ -8,7 +9,16 @@ import pytest
 from helpers import run
 from leanpage import AsyncSession, JavaScriptError
 from leanpage.document import Document
-from leanpage.extract import compile_spec, extract_html, json_ld, links, markdown, meta, tables
+from leanpage.extract import (
+    compile_spec,
+    extract_html,
+    json_ld,
+    links,
+    markdown,
+    meta,
+    page_data,
+    tables,
+)
 from leanpage.response import Response
 
 PAGE = "http://example.com/dir/page.html"
@@ -329,6 +339,75 @@ def test_markdown_main_content():
     assert md(role) == "Role main"
 
 
+CLUTTERED = """<div class="top"><a href="/">Home</a> <a href="/shop">Shop</a></div>
+<div id="cookie-notice"><p>We use cookies to make this site work, and to count our visits.</p>
+<button>Accept</button></div>
+<div class="wrap">
+ <div class="sidebar-left"><p>Popular: <a href="/1">Plums and how to dry them</a>,
+  <a href="/2">Figs for beginners</a>.</p></div>
+ <div class="story"><h1>Pears in winter</h1>
+  <p>Pears keep well in a cool cellar, wrapped in paper, for many weeks of the winter.</p>
+  <p>Check them often, and eat the ones that ripen first, before they turn soft.</p>
+  <div class="shareBar"><a href="/share">Share this page with your friends, by mail or chat</a></div>
+ </div>
+ <div class="related"><p>Read next: <a href="/apples">Apples in spring, and their trees</a>.</p></div>
+</div>
+<div class="newsletter-box"><p>Our weekly newsletter about fruit comes every Friday, for free.</p>
+</div>"""
+STORY = (
+    "# Pears in winter\n\nPears keep well in a cool cellar, wrapped in paper, for many weeks of "
+    "the winter.\n\nCheck them often, and eat the ones that ripen first, before they turn soft."
+)
+
+
+def test_main_content_without_main_is_found_by_text_and_link_density():
+    assert md(CLUTTERED) == STORY
+    assert "cookies" in md(CLUTTERED, main=False), "main=False still renders everything"
+    # A wrapper whose class names a sidebar, but which holds the page, is not left out.
+    wrapped = f'<div class="layout has-sidebar">{CLUTTERED}</div>'
+    assert md(wrapped) == STORY
+    # A page without long paragraphs keeps the old rule: all but nav, aside, header, footer.
+    short = '<header>Site</header><div class="box"><p>Short.</p><p>Also short.</p></div>'
+    assert md(short) == "Short.\n\nAlso short."
+    # Siblings that read as text join the chosen block; link lists do not.
+    split = """<div class="part"><p>The first part of the story, long enough to count,
+    with commas, and more words.</p></div><div class="part"><p>The second part of the story,
+    which follows on, with commas, and more.</p></div><div><a href="/x">Link one here</a>,
+    <a href="/y">and link two here as well</a></div>"""
+    found = md(split)
+    assert "first part" in found and "second part" in found and "Link one" not in found
+
+
+def test_main_auto_always_scores():
+    inside = f"<main>{CLUTTERED}</main>"
+    assert "cookies" in md(inside), "main=True keeps the whole <main>"
+    assert markdown(f"<body>{inside}</body>", PAGE, "auto") == STORY
+    with pytest.raises(ValueError):
+        markdown(inside, PAGE, "yes")
+
+
+def test_markdown_include_and_exclude_simple_selectors():
+    page = """<div class="a">A text</div><div id="b" data-x="1">B text</div>
+    <p class="a c">C text</p><span title="t">D text</span><div class="a"><p class="a">E</p></div>"""
+
+    def picked(**selectors) -> str:
+        return markdown(f"<body>{page}</body>", PAGE, **selectors)
+
+    assert picked(include=["div.a"]) == "A text\n\nE"
+    assert picked(include=["#b"]) == picked(include="[data-x=1]") == "B text"
+    assert picked(include=["p.a.c"]) == picked(include=['[class="a c"]']) == "C text"
+    assert picked(include=[".a"]) == "A text\n\nC text\n\nE", "nested matches once"
+    assert picked(include=["[title]", "#b"]) == picked(include="#b, [title]") == "B text\n\nD text"
+    assert picked(exclude=[".a", "span"]) == "B text"
+    assert picked(include=["div"], exclude=["#b"]) == "A text\n\nE"
+    assert picked(include=["DIV.a"]) == "A text\n\nE" and picked(include=["div.A"]) == "", (
+        "tags in any case, classes as written"
+    )
+    for wrong in ("div > p", "a:hover", "", "#", "[x=]]"):
+        with pytest.raises(ValueError):
+            picked(include=[wrong])
+
+
 def test_markdown_text_is_collapsed_and_escaped():
     assert md("<p>  a \n\t b&nbsp;&nbsp;c  </p><p>\n</p><p>&lt;div&gt; &amp; x &amp;amp;</p>") == (
         "a b c\n\n\\<div> & x \\&amp;"
@@ -443,6 +522,80 @@ def test_markdown_of_two_megabytes_in_well_under_a_second():
     assert text.count("## Title") == 5000 and "not html" not in text
     # About 0.45 s on a laptop; the margin is for slow CI machines.
     assert elapsed < 2, f"{elapsed:.2f} s"
+
+
+# --- page_data -----------------------------------------------------------------------------------
+
+NUXT_PAYLOAD = [
+    {"data": 1, "state": 2},
+    {"product": 3},
+    ["Reactive", 4],  # A reviver of Nuxt's own: the value inside.
+    {"name": 5, "tags": 6, "when": 7, "seen": 8, "big": 9, "gone": -1, "odd": -3, "map": 13},
+    {"count": 10, "loop": 14},
+    "Pear",
+    [11, -2, 12],  # -2: a hole in the array.
+    ["Date", "2024-01-02T03:04:05.000Z"],
+    ["Set", 11],
+    ["BigInt", "12345678901234567890"],
+    3,
+    "fresh",
+    "local",
+    ["Map", 11, 10],
+    {"self": 14},
+]
+DATA_PAGE = f"""<html><head>
+<script id="__NEXT_DATA__" type="application/json">{{"props": {{"pageProps": {{"id": 7}}}}}}</script>
+<script type="application/json" id="__NUXT_DATA__" data-ssr="true">{json.dumps(NUXT_PAYLOAD)}</script>
+<script>window.__INITIAL_STATE__ = {{"cart": {{"items": 2}}}};</script>
+<script>window.__APOLLO_STATE__={{"ROOT_QUERY": {{"x": 1}}}}
+window.other = 1</script>
+<script>window.__PRELOADED_STATE__ = JSON.parse("{{\\"user\\": null}}");</script>
+<script>window.__NUXT__=(function(a){{return {{a:a}}}}(1));</script>
+<script>window.__INITIAL_STATE__ = {{broken: 1}};</script>
+<script type="application/json" id="config">{{"theme": "dark"}}</script>
+<script type="application/json">[1, 2]</script>
+<script type="application/json" id="bad">{{not json</script>
+<script type="application/ld+json">{{"@type": "Thing"}}</script>
+</head><body><p>text</p></body></html>"""
+
+
+def test_page_data_finds_the_json_a_page_carries():
+    found = page_data(DATA_PAGE)
+    assert list(found) == [
+        "__NEXT_DATA__",
+        "__NUXT_DATA__",
+        "__INITIAL_STATE__",
+        "__APOLLO_STATE__",
+        "__PRELOADED_STATE__",
+        "config",
+        "script:1",
+    ]
+    assert found["__NEXT_DATA__"] == {"props": {"pageProps": {"id": 7}}}
+    assert found["__NUXT_DATA__"] == {
+        "data": {
+            "product": {
+                "name": "Pear",
+                "tags": ["fresh", None, "local"],
+                "when": "2024-01-02T03:04:05.000Z",
+                "seen": ["fresh"],
+                "big": 12345678901234567890,
+                "gone": None,
+                "odd": None,
+                "map": {"fresh": 3},
+            }
+        },
+        "state": {"count": 3, "loop": {"self": None}},
+    }, "devalue's format, decoded; a cycle is cut"
+    assert found["__INITIAL_STATE__"] == {"cart": {"items": 2}}, "the first one counts"
+    assert found["__APOLLO_STATE__"] == {"ROOT_QUERY": {"x": 1}}
+    assert found["__PRELOADED_STATE__"] == {"user": None}
+    assert found["config"] == {"theme": "dark"} and found["script:1"] == [1, 2]
+    assert page_data("<p>nothing here</p>") == {}
+    response = Response(BASE, 200, {"content-type": "text/html"}, DATA_PAGE, 0.0)
+    assert response.page_data() == found
+    assert Document(BASE, 200, {}, b"", DATA_PAGE, 0.0).page_data() == found
+    as_json = Response(BASE, 200, {"content-type": "application/json"}, DATA_PAGE, 0.0)
+    assert as_json.page_data() == {}
 
 
 # --- specs ---------------------------------------------------------------------------------------

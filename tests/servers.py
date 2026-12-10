@@ -653,6 +653,17 @@ fetch('/api/meta', {method: 'POST', body: '{}'})
             page = b"""<html><body style="margin:0"><button id="deep"
   onclick="this.textContent = 'deep clicked'">deep</button></body></html>"""
             return _response(200, page, [html])
+        if path == "/state":  # Data for the page's own scripts, in the forms frameworks use.
+            page = b"""<!doctype html><html><head><title>State</title>
+<script id="__NEXT_DATA__" type="application/json">{"props": {"pageProps": {"items": [1, 2]}}}</script>
+<script>window.__INITIAL_STATE__ = {"cart": {"items": 2}};</script></head>
+<body><p>state</p></body></html>"""
+            return _response(200, page, [html])
+        if path == "/report.pdf":  # A PDF of two pages.
+            from pdfs import pdf_of
+
+            body = pdf_of("Pears in winter.\nThey keep well in a cellar.", "Apples in spring.")
+            return _response(200, body, [("Content-Type", "application/pdf")])
         return _response(404, b"<html><body>missing</body></html>", [html])
 
     def _sitemap(self, path):

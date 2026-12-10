@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -152,6 +153,66 @@ def test_crawl_writes_a_json_line_per_page(tmp_path):
     assert done.returncode == 0 and "4 pages, 0 failed" in done.stderr
 
 
+def test_markdown_from_get_fetch_and_crawl(tmp_path):
+    with Served() as origin:
+        done = cli("get", origin.url("/article"), "--markdown")
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.startswith("# Pears & apples\n\nFruit is **good** for you.")
+        urls = tmp_path / "urls.txt"
+        urls.write_text(f"{origin.url('/article')}\n{origin.url('/static-list')}\n")
+        fetched = cli("fetch", str(urls), "--markdown", "--mode", "raw")
+        assert fetched.returncode == 0, fetched.stderr
+        lines = {line["url"]: line for line in map(json.loads, fetched.stdout.splitlines())}
+        assert lines[origin.url("/article")]["markdown"].startswith("# Pears & apples")
+        assert lines[origin.url("/static-list")]["markdown"].startswith("# Products")
+        folder = tmp_path / "site"
+        args = ("--mode", "raw", "--robots", "--deny", "*/quiet", "--markdown", "-o", str(folder))
+        crawled = cli("crawl", origin.url("/site/"), *args)
+    assert crawled.returncode == 0, crawled.stderr
+    names = sorted(path.name for path in folder.iterdir())
+    assert names == ["site.md", "site_a.md", "site_a_deep.md", "site_b.md"]
+    assert f"[/site/a/deep]({origin.url('/site/a/deep')})" in (folder / "site_a.md").read_text(
+        encoding="utf-8"
+    )
+    written = [json.loads(line) for line in crawled.stdout.splitlines()]
+    assert sorted(Path(line["file"]).name for line in written) == names
+    assert all("markdown" not in line and line["status"] == 200 for line in written)
+
+
+def test_markdown_files_have_safe_names_that_never_collide(tmp_path):
+    from leanpage.cli import _MarkdownFiles
+
+    (tmp_path / "old.md").write_text("from an earlier run")
+    files = _MarkdownFiles(tmp_path / "out", "https://example.com/docs/", keep=False)
+    named = [
+        files.path_for(url).name
+        for url in (
+            "https://example.com/",
+            "https://example.com/docs/intro.html",
+            "https://example.com/Docs/Intro",
+            "https://example.com/docs/intro?lang=de&x=1",
+            "https://example.com/a%20b/caf%C3%A9/",
+            "https://example.com/con",
+            "https://blog.example.com/post",
+            "https://example.com/../../etc/passwd",
+            "https://example.com/" + "x" * 300,
+        )
+    ]
+    assert named == [
+        "index.md",
+        "docs_intro.md",
+        "Docs_Intro-2.md",
+        "docs_intro_lang_de_x_1.md",
+        "a_b_café.md",
+        "con_.md",
+        "blog.example.com_post.md",
+        "etc_passwd.md",
+        "x" * 100 + ".md",
+    ]
+    going_on = _MarkdownFiles(tmp_path, "https://example.com/", keep=True)
+    assert going_on.path_for("https://example.com/old").name == "old-2.md", "kept from before"
+
+
 def test_api_lists_what_a_page_fetches():
     with Served() as origin:
         done = cli("api", origin.url("/spa"), "--wait-for", ".item")
@@ -161,6 +222,16 @@ def test_api_lists_what_a_page_fetches():
     assert "--mode raw" in done.stdout, "it says how to read the API directly"
     records = json.loads(found.stdout)
     assert {record["url"].rsplit("/", 1)[-1] for record in records} >= {"items?page=1", "meta"}
+
+
+def test_api_lists_the_data_a_page_carries():
+    with Served() as origin:
+        done = cli("api", origin.url("/state"))
+    assert done.returncode == 0, done.stderr
+    lines = done.stdout.splitlines()
+    sizes = {line.split()[0]: int(line.split()[1]) for line in lines if line.startswith("  __")}
+    assert sizes == {"__NEXT_DATA__": 39, "__INITIAL_STATE__": 20}, "compact JSON, in bytes"
+    assert "page_data()" in done.stdout, "it says how to read them"
 
 
 def test_sitemap_prints_a_sites_addresses():

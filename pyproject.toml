@@ -42,6 +42,8 @@ Issues = "https://github.com/NjProVk/leanpage/issues"
 parse = ["selectolax>=0.4"]
 # mode="http": requests as Chrome sends them, without Chrome.
 http = ["curl_cffi>=0.17"]
+# markdown() of PDF responses: their text.
+pdf = ["pypdfium2>=4.30"]
 # The interactive browser API and plain-HTTP mode: Browser, AsyncBrowser, pools.
 full = ["curl_cffi>=0.17", "selectolax>=0.4"]
 # Integrations, each in leanpage.integrations; see docs/integrations.md.

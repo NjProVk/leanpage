@@ -75,6 +75,8 @@ leanpage get https://example.com --screenshot page.png --full-page --viewport 12
 leanpage get https://example.com --pdf page.pdf
 leanpage get https://example.com --eval "document.title"
 leanpage get https://example.com --selector "h1"
+leanpage get https://example.com/article --markdown
+leanpage get https://example.com/report.pdf --mode raw --markdown
 leanpage get https://example.com -H "Accept-Language: de" -H "X-Token: abc"
 leanpage get https://example.com --proxy-file proxies.txt --retry 3
 ```
@@ -103,6 +105,7 @@ leanpage get https://example.com --proxy-file proxies.txt --retry 3
 | `--selector CSS` | Print the text of matching elements as JSON. Needs the `parse` extra. |
 | `--capture PATTERN` | Print the page's own responses whose URL matches (`*` wildcards) as JSON instead of the HTML. Repeatable. |
 | `--extract SPEC` | Print what an extraction spec found, as JSON. The spec is JSON or a `.json` file; see [parsing.md](parsing.md). |
+| `--markdown` | Print the page's main content as Markdown instead of the HTML, as `response.markdown()` gives it. A PDF gives its text, in raw or http mode and with `leanpage[pdf]`; see [parsing.md](parsing.md#pdfs). |
 
 `--eval`, `--screenshot`, `--pdf`, `--viewport`, `--capture`, `--wait-for`, `--stop-when` and
 `--humanize` need a rendered page: with `--mode raw`, `status` or `http` they end with exit code 2 before anything
@@ -142,10 +145,11 @@ cat urls.txt | leanpage fetch - --proxy-file proxies.txt --retries 2
 {"url": "https://shop.example/gone", "error": {"type": "NavigationError", "message": "net::ERR_NAME_NOT_RESOLVED"}}
 ```
 
-The default mode is `auto`. `--text` adds the HTML, `--capture PATTERN` the page's own API
-responses, `--extract SPEC` the fields a spec picks (as `data`), `--humanize` renders every page
-and looks around it first. Progress goes to standard error. The exit code is 0 when every address loaded, 1
-otherwise.
+The default mode is `auto`. `--text` adds the HTML, `--markdown` the main content as Markdown
+(as `markdown`), `--capture PATTERN` the page's own API responses, `--extract SPEC` the fields a
+spec picks (as `data`), `--humanize` renders every page and looks around it first. Progress goes
+to standard error. The exit code is 0 when every address loaded, 1 otherwise. A page whose
+Markdown could not be made (a PDF without `leanpage[pdf]`) has an `error` and counts as failed.
 
 ## `leanpage crawl URL`
 
@@ -169,8 +173,23 @@ leanpage crawl https://example.com/ --scope domain --deny "*/login*" --robots --
 | `--checkpoint FILE` | Keep the queue in FILE. Run the same command again after a stop to go on where it stopped; the output file is then appended to, not replaced. |
 
 Every option of `fetch` works too: `--mode` (default `auto`), `--concurrency`, proxies,
-`--extract`, `--capture`, `--text`, `--stop-when`, `--humanize`. The last line on stderr counts the pages and
-the failures. See [sessions.md](sessions.md#crawling-a-site).
+`--extract`, `--capture`, `--text`, `--markdown`, `--stop-when`, `--humanize`. The last line on
+stderr counts the pages and the failures. See [sessions.md](sessions.md#crawling-a-site).
+
+With `--markdown` and `-o DIR`, `-o` names a folder instead: each page goes to a `.md` file in
+it, and the JSON lines go to standard output, each with `file`, the file it wrote, instead of
+`markdown`. Without `--markdown`, `-o` is the JSON Lines file as before.
+
+```bash
+leanpage crawl https://example.com/docs/ --markdown -o docs-md > pages.jsonl
+```
+
+A file is named after the page's address: its path with `/` as `_`, then its query
+(`docs/intro.html` becomes `docs_intro.md`, `/` becomes `index.md`, a page on another host
+starts with the host). Characters that are not letters, digits, `.`, `-` or `_` become `_`, and
+names are cut at 100 characters. No two pages get the same name, in any case: the second one
+gets `-2`, the next `-3`. Files from an earlier run are overwritten, except with `--checkpoint`,
+where the run goes on from an earlier one and its files are kept.
 
 ```bash
 leanpage crawl https://example.com/ --sitemaps --checkpoint crawl.state -o site.jsonl
@@ -237,18 +256,37 @@ The last line on stderr counts the pages per outcome. The exit code is 0 when no
 ## `leanpage api URL`
 
 Loads a page and lists the requests it made for its data, with their method, status and size,
-and the command that reads one directly:
+and the command that reads one directly. Then the JSON the page carries in its own HTML for its
+scripts (`__NEXT_DATA__`, `__NUXT_DATA__`, `window.__INITIAL_STATE__`, ...), a line per source
+with its size in bytes; `response.page_data()` reads it, see
+[parsing.md](parsing.md#page_data).
 
 ```bash
 leanpage api https://shop.example/catalog --wait-for ".product"
 leanpage api https://shop.example/catalog --json      # the responses themselves
 ```
 
+```text
+METHOD  STATUS KIND      SIZE  URL
+GET     200    json      5321  https://shop.example/api/products?page=1
+
+Read one directly, without rendering (a few milliseconds):
+  leanpage get 'https://shop.example/api/products?page=1' --mode raw
+
+JSON in the page itself, for its scripts (bytes):
+  __NEXT_DATA__        48213
+  __APOLLO_STATE__     12077
+```
+
+The exit code is 0 when it found either, 1 when it found neither. `--json` prints only the
+captured responses.
+
 ## `leanpage serve`
 
 Answers an HTTP API, so that programs in any language can use leanpage: `POST /fetch`,
 `POST /batch` (JSON Lines as results arrive), `GET /health`, `GET /metrics` (Prometheus), and
-Firecrawl's `POST /v2/scrape`, `/v2/crawl` and `/v2/map`, for Firecrawl's SDKs and tools.
+Firecrawl's `POST /v2/scrape`, `/v2/batch/scrape`, `/v2/crawl` and `/v2/map`, for Firecrawl's
+SDKs and tools.
 
 ```bash
 LEANPAGE_TOKEN=change-me leanpage serve --port 8000 --proxy-file proxies.txt
