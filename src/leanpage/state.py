@@ -73,12 +73,21 @@ def _validate_cookie(cookie) -> dict:
 
 def _validate_state(state) -> dict:
     if isinstance(state, dict) and state.get("leanpage") == 1 and "version" not in state:
-        # A Session's state= file: its cookies, and no storage of origins.
+        # A Session's state= file: its cookies, and the localStorage of origins it read.
         cookies = state.get("cookies")
+        origins = state.get("origins")
         state = {
             "version": 1,
             "cookies": cookies if isinstance(cookies, list) else None,
-            "origins": [],
+            "origins": [
+                {
+                    "origin": item.get("origin"),
+                    "localStorage": item.get("localStorage"),
+                    "sessionStorage": [],
+                }
+                for item in (origins if isinstance(origins, list) else [])
+                if isinstance(item, dict)
+            ],
             "omitted_partitioned_cookies": 0,
         }
     if (

@@ -60,12 +60,38 @@ def load_state(path: Path) -> list[dict]:
     ]
 
 
-def save_state(path: Path, cookies: list[dict]) -> None:
+def load_local(path: Path) -> dict[str, list]:
+    """The localStorage of each origin a state file keeps: {origin: [[key, value], ...]}."""
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    kept = {}
+    for item in saved.get("origins", ()) if isinstance(saved, dict) else ():
+        if not isinstance(item, dict) or not isinstance(item.get("origin"), str):
+            continue
+        entries = [
+            list(entry)
+            for entry in item.get("localStorage", ())
+            if isinstance(entry, list)
+            and len(entry) == 2
+            and all(isinstance(v, str) for v in entry)
+        ]
+        if entries:
+            kept[item["origin"]] = entries
+    return kept
+
+
+def save_state(path: Path, cookies: list[dict], local: dict | None = None) -> None:
     unique: dict[tuple, dict] = {}
     for cookie in cookies:
         record = {key: cookie[key] for key in _COOKIE_FIELDS if cookie.get(key) is not None}
         unique[(record.get("name"), record.get("domain"), record.get("path"))] = record
     state = {"leanpage": 1, "saved": int(time.time()), "cookies": list(unique.values())}
+    if local:
+        state["origins"] = [
+            {"origin": origin, "localStorage": entries} for origin, entries in local.items()
+        ]
     _write_atomically(path, json.dumps(state, ensure_ascii=False, indent=1))
 
 

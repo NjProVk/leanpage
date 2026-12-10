@@ -47,7 +47,7 @@ from .extract import compile_spec, extract_html, typed
 from .fingerprint import Fingerprint
 from .httpmode import HttpClients
 from .integrations.otel import traced
-from .keep import DevCache, keep_evidence, load_state, save_state
+from .keep import DevCache, keep_evidence, load_local, load_state, save_state
 from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone, geolocation_of
 from .persona import Persona, geo_services, zone_from
 from .persona import apply as apply_persona
@@ -145,6 +145,7 @@ _RENDER_ONLY = (
     "scroll",
     "collect",
     "wait_for_response",
+    "init_script",
 )
 # What Storage.setCookies accepts of a cookie record, such as one from `get_cookies()`.
 _COOKIE_FIELDS = frozenset(
@@ -201,6 +202,36 @@ def _has_selectolax() -> bool:
     except ImportError:
         return False
     return True
+
+
+def _scripts(value, name: str) -> tuple[str, ...]:
+    """One script or a list of them, as JavaScript source."""
+    if value is None:
+        return ()
+    scripts = (value,) if isinstance(value, str) else tuple(value)
+    if not all(isinstance(script, str) and script.strip() for script in scripts):
+        raise ValueError(f"{name} takes JavaScript source, or a list of sources")
+    return scripts
+
+
+# What a page keeps in localStorage, for a state file; at most this much per origin.
+_LOCAL = """(() => { try {
+  return [location.origin, Object.entries(localStorage)];
+} catch (error) { return null; } })()"""
+_LOCAL_LIMIT = 512 * 1024
+_LOCAL_ORIGINS = 200
+
+
+def _restoring(local: dict) -> str:
+    """A script that puts a state file's localStorage back, in a document of an origin
+    that has none yet: what the site has written since is never overwritten."""
+    saved = json_module.dumps(local, ensure_ascii=False).replace("</", "<\\/")
+    return (
+        "(() => { const saved = " + saved + "; const items = saved[location.origin];"
+        " if (!items) return; try { if (localStorage.length) return;"
+        " for (const [key, value] of items) localStorage.setItem(key, value); }"
+        " catch (error) {} })();"
+    )
 
 
 def _frames(value):
@@ -472,6 +503,7 @@ class AsyncSession:
         auto_first: str | None = None,
         frames=True,
         block_consent: bool = False,
+        init_script=None,
     ):
         self._mode = _mode(mode)
         # A person's input on open() pages, and a look around each page get() renders.
@@ -513,9 +545,16 @@ class AsyncSession:
             privacy, fingerprint, seed, timezone, locale
         )
         self._state = Path(state) if state else None
+        # localStorage per origin, read from rendered pages while there is a state file.
+        self._local: dict[str, list] = {}
+        restore = ()
         if self._state is not None:
             _pairs, saved = _cookies(load_state(self._state))
             self._cookie_records = tuple(self._cookie_records) + tuple(saved)
+            self._local = load_local(self._state)
+            if self._local:
+                restore = (_restoring(self._local),)
+        self._init_scripts = restore + _scripts(init_script, "init_script")
         self._debug_dir = debug_dir or os.environ.get("LEANPAGE_DEBUG_DIR") or None
         self._dev_cache = DevCache(dev_cache, dev_cache_ttl) if dev_cache else None
         if max_bytes is not None and (
@@ -727,6 +766,7 @@ class AsyncSession:
         collect = options.pop("collect", None)
         document = options.pop("_document", None)  # From mode="auto": see _auto.
         save_to = options.pop("_save_to", None)  # From download(): the body goes there.
+        init_script = _scripts(options.pop("init_script", None), "init_script")
         if (
             scroll is not None
             and scroll != "end"
@@ -753,6 +793,7 @@ class AsyncSession:
                 "scroll": scroll,
                 "collect": collect,
                 "wait_for_response": awaited,
+                "init_script": init_script,
             }
             unusable = [name for name in _RENDER_ONLY if asked[name]]
             if mode == "status" and extract is not None and not unusable:
@@ -844,6 +885,7 @@ class AsyncSession:
             block_urls=block_urls,
             frames=frames,
             save_to=save_to,
+            init_scripts=self._init_scripts + init_script,
             viewport=page_size,
             evaluate=evaluate,
             screenshot=screenshot,
@@ -1122,6 +1164,8 @@ class AsyncSession:
                         response.data = typed(plan.extract, found)
                     if plan.capture:
                         response.captured = await tab.captures_read()
+                    if self._state is not None:  # Its localStorage, for the state file.
+                        self._remember(await tab._value(_LOCAL))
                     if plan.screenshot:
                         response.screenshot = await tab.screenshot()
                     if plan.pdf:
@@ -1587,6 +1631,8 @@ class AsyncSession:
                 )
                 await page._initialize(None)
                 await self._dress(page, identity, persona)
+                for script in self._init_scripts:
+                    await page.add_init_script(script)
             except BaseException:
                 spawn(cdp.send("Target.closeTarget", {"targetId": target}, timeout=5))
                 page = None
@@ -1611,11 +1657,17 @@ class AsyncSession:
                 )
                 await popup._initialize(None)
                 await self._dress(popup, identity, persona)
+                for script in self._init_scripts:
+                    await popup.add_init_script(script)
                 popup._adopt = adopt
+                if self._state is not None:
+                    popup._before_close = self._remember_page
                 self._pages.add(popup)
                 return popup
 
             page._adopt = adopt
+            if self._state is not None:
+                page._before_close = self._remember_page
             self._pages.add(page)
             if url is not None:
                 site = _site(url)
@@ -1775,7 +1827,26 @@ class AsyncSession:
         if target is None:
             raise ValueError("No path: pass one, or create the session with state=...")
         cookies = await self.get_cookies()
-        await asyncio.to_thread(save_state, target, cookies)
+        for page in tuple(self._pages):  # Open pages: their localStorage as it is now.
+            with contextlib.suppress(LeanpageError, TimeoutError):
+                self._remember(await page.evaluate(_LOCAL, timeout=5))
+        await asyncio.to_thread(save_state, target, cookies, self._local)
+
+    async def _remember_page(self, page) -> None:
+        self._remember(await page.evaluate(_LOCAL, timeout=5))
+
+    def _remember(self, found) -> None:
+        """Keep what _LOCAL read, for the state file."""
+        if not found or not isinstance(found, list) or len(found) != 2:
+            return
+        origin, entries = found
+        if not isinstance(origin, str) or not origin.startswith(("http://", "https://")):
+            return
+        self._local.pop(origin, None)
+        if entries and sum(len(key) + len(value) for key, value in entries) <= _LOCAL_LIMIT:
+            self._local[origin] = entries
+        while len(self._local) > _LOCAL_ORIGINS:
+            del self._local[next(iter(self._local))]
 
     async def get_cookies(self) -> list[dict]:
         """This session's cookies as Chromium reports them (name, value, domain, path, ...).
@@ -1809,6 +1880,10 @@ class AsyncSession:
         await self._http.close()
         if self._resolver is not None:
             self._resolver.close()
+        if self._state is not None and self._pages:  # Read while the pages are there.
+            for page in tuple(self._pages):
+                with contextlib.suppress(LeanpageError, TimeoutError):
+                    self._remember(await page.evaluate(_LOCAL, timeout=5))
         await asyncio.gather(*(page.close() for page in tuple(self._pages)), return_exceptions=True)
         if self._state is not None and self._contexts:
             try:

@@ -52,6 +52,7 @@ class RequestOptions(TypedDict, total=False):
     har: Any
     frames: bool | Literal["same-site"]
     block_consent: bool
+    init_script: str | Sequence[str]
 
 
 class ManyOptions(RequestOptions, total=False):
@@ -104,3 +105,4 @@ class SessionOptions(TypedDict, total=False):
     auto_first: Literal["http", "raw"] | None
     frames: bool | Literal["same-site"]
     block_consent: bool
+    init_script: str | Sequence[str]

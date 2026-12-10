@@ -112,6 +112,7 @@ class AsyncPage(Actions):
         self._popups: set = set()
         # Shared with the pages it opened as tabs of its window: which one is in front.
         self._window: _Window | None = None
+        self._before_close = None  # The session's last look at the page: its localStorage.
 
     @property
     def _top(self) -> "AsyncPage":
@@ -858,6 +859,10 @@ class AsyncPage(Actions):
         )
 
     async def close(self) -> None:
+        if self._close_task is None and self._before_close is not None and not self._closed:
+            last, self._before_close = self._before_close, None
+            with contextlib.suppress(Exception):
+                await last(self)
         if self._close_task is None:
             if self._window is not None and self._window.front is self:
                 self._window.front = None  # Chromium shows another tab: which, it decides.

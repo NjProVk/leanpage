@@ -304,3 +304,41 @@ def test_frames_and_consent_banners_can_be_left_out():
             )
 
     run(scenario)
+
+
+def test_init_scripts_and_local_storage_in_the_state_file(tmp_path):
+    import json
+
+    async def scenario(origin):
+        async with AsyncSession(init_script="window.mark = 'session'") as session:
+            both = await session.get(
+                origin.url("/"),
+                init_script="window.extra = 2",
+                evaluate="[window.mark, window.extra]",
+            )
+            assert both.result == ["session", 2]
+            plain = await session.get(origin.url("/"), evaluate="[window.mark, window.extra]")
+            assert plain.result == ["session", None], "the request's script went with it"
+            with pytest.raises(ValueError, match="does not render"):
+                await session.get(origin.url("/"), mode="raw", init_script="1")
+            async with await session.open(origin.url("/")) as page:
+                assert await page.evaluate("window.mark") == "session"
+
+        state = tmp_path / "state.json"
+        async with AsyncSession(state=state) as session:
+            await session.get(origin.url("/"), evaluate="localStorage.setItem('token', 'abc')")
+        kept = json.loads(state.read_text(encoding="utf-8"))
+        assert kept["origins"] == [
+            {"origin": origin.url("/")[:-1], "localStorage": [["token", "abc"]]}
+        ]
+        async with AsyncSession(state=state) as session:
+            back = await session.get(origin.url("/"), evaluate="localStorage.getItem('token')")
+            assert back.result == "abc", "put back in a new session"
+            async with await session.open(origin.url("/")) as page:
+                await page.evaluate("localStorage.setItem('token', 'new')")
+                await page.reload()
+                assert await page.evaluate("localStorage.getItem('token')") == "new"
+        kept = json.loads(state.read_text(encoding="utf-8"))
+        assert kept["origins"][0]["localStorage"] == [["token", "new"]], "as the page left it"
+
+    run(scenario)

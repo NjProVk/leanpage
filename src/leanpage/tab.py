@@ -252,6 +252,7 @@ class Plan:
     har: Any = None  # A path: everything the tab sends and gets, written as HAR.
     frames: Any = True  # False: no frame is loaded; "same-site": only those of the page's site.
     save_to: Any = None  # A Path: raw mode writes the body there instead of keeping it.
+    init_scripts: tuple[str, ...] = ()  # Run in every document before the page's own.
 
 
 class Tab:
@@ -281,6 +282,7 @@ class Tab:
         self.changed = asyncio.Event()
         self._applied: dict = {}  # Settings in force on this target.
         self._script: str | None = None  # The id of the persona's script on this target.
+        self._init_ids: list[str] = []  # Of the plan's init_scripts on this target.
         self._removers: list = []
         self.loads = 0  # Requests this tab has served: more than one, it was reused.
         self.workers_dressed = False  # Its workers get the session's profile.
@@ -477,6 +479,10 @@ class Tab:
             "geolocation": plan.geolocation,
             "bare": bool(plan.screenshot or plan.pdf),
             "persona": persona,
+            # Nothing runs in raw and status mode: whatever the tab has can stay.
+            "scripts": self._applied.get("scripts", ())
+            if plan.mode in EARLY
+            else plan.init_scripts,
             # Dropped by Chromium before they are sent: no pause, no round trip each.
             "blocked": tuple(pattern for pattern in plan.block_urls if "?" not in pattern)
             if plan.mode not in EARLY and Tab.native_blocking
@@ -513,6 +519,8 @@ class Tab:
                 calls.append(self._send("Emulation.setScrollbarsHidden", {"hidden": value}))
             elif name == "persona":
                 calls.append(self._persona(value or Persona()))
+            elif name == "scripts":
+                calls.append(self._scripts(value or ()))
             elif name == "blocked" and Tab.native_blocking:
                 calls.append(self._send("Network.setBlockedURLs", {"urls": list(value)}))
         if calls:
@@ -528,6 +536,17 @@ class Tab:
                 await self.prepare(plan, identity)
                 return
         self._applied = wanted
+
+    async def _scripts(self, sources: tuple[str, ...]) -> None:
+        old, self._init_ids = self._init_ids, []
+        for identifier in old:
+            with contextlib.suppress(ProtocolError):
+                await self._send(
+                    "Page.removeScriptToEvaluateOnNewDocument", {"identifier": identifier}
+                )
+        for source in sources:
+            added = await self._send("Page.addScriptToEvaluateOnNewDocument", {"source": source})
+            self._init_ids.append(added["identifier"])
 
     async def _persona(self, persona: Persona) -> None:
         self._script = await apply_persona(self._send, persona, self._script)
