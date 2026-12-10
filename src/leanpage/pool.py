@@ -7,6 +7,7 @@ from typing import Literal
 from . import compat
 from .browser import AsyncBrowser
 from .chromium import QUIET_ARGS, Chromium
+from .engine import create
 from .errors import BrowserClosedError, ProtocolError
 from .fonts import FontPreferences
 from .relay import Relay
@@ -137,7 +138,17 @@ class AsyncBrowserPool:
                 params |= {"proxyServer": browser.proxy.server, "proxyBypassList": "<-loopback>"}
             else:
                 params["proxyServer"] = "direct://"
-            result = await host.engine.cdp.send("Target.createBrowserContext", params)
+            # Cancelled before Chromium answers, the context is disposed when it does: it
+            # would otherwise live on with nobody knowing its id.
+            result = await create(
+                host.engine.cdp,
+                "Target.createBrowserContext",
+                params,
+                lambda made: (
+                    "Target.disposeBrowserContext",
+                    {"browserContextId": made["browserContextId"]},
+                ),
+            )
             context_id = result["browserContextId"]
             try:
                 await host.engine.cdp.send(
