@@ -268,6 +268,7 @@ class Tab:
         self._script: str | None = None  # The id of the persona's script on this target.
         self._removers: list = []
         self.loads = 0  # Requests this tab has served: more than one, it was reused.
+        self.workers_dressed = False  # Its workers get the session's profile.
         # Where the mouse is on this tab: it stays there from one request to the next.
         seed = owner._next_seed() if hasattr(owner, "_next_seed") else None
         self.input_state = human.InputState(random.Random(seed) if seed is not None else None)
@@ -1084,6 +1085,9 @@ class Tab:
         for remove in self._removers:
             remove()
         self._removers.clear()
+        closed = getattr(self.owner, "_tab_closed", None)
+        if closed is not None:
+            closed(self)
         if self.target and not self.cdp._closed:
             with contextlib.suppress(LeanpageError, TimeoutError):
                 await self.cdp.send("Target.closeTarget", {"targetId": self.target}, timeout=5)

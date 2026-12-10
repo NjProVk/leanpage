@@ -445,6 +445,14 @@ customElements.define('inner-part', class extends HTMLElement {
 });
 </script></body></html>"""
             return _response(200, page, [html])
+        if path == "/worker":  # What a page and its dedicated worker each report.
+            page = b"""<!doctype html><html><body><pre id="seen"></pre><script>
+const code = "postMessage([navigator.hardwareConcurrency, navigator.userAgent])";
+const worker = new Worker(URL.createObjectURL(new Blob([code])));
+worker.onmessage = e => document.querySelector('#seen').textContent = JSON.stringify({
+  page: [navigator.hardwareConcurrency, navigator.userAgent], worker: e.data});
+</script></body></html>"""
+            return _response(200, page, [html])
         if path == "/watch-frame":  # A short page around a frame that scrolls on its own.
             page = b"""<!doctype html><html><body style="margin:0">
 <iframe id="box" src="/tall" style="position:absolute;left:400px;top:100px;border:0"

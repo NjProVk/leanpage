@@ -199,7 +199,7 @@ def _has_selectolax() -> bool:
 
 
 def _persona(privacy, fingerprint, seed, timezone, locale):
-    """(Persona or None, screen size) for a session's privacy options."""
+    """(Persona or None, screen size, Fingerprint or None) for a session's privacy options."""
     if privacy not in {False, True, "extended"}:
         raise ValueError('privacy must be False, True or "extended"')
     if fingerprint is not None and not isinstance(fingerprint, Fingerprint):
@@ -213,14 +213,14 @@ def _persona(privacy, fingerprint, seed, timezone, locale):
         profile = Fingerprint.generate(seed, protection=protection)
     if profile is None:
         persona = Persona(timezone=None if timezone == "auto" else timezone, locale=locale)
-        return (persona or None), SCREEN
+        return (persona or None), SCREEN, None
     persona = Persona(
         timezone=profile.timezone if timezone in (None, "auto") else timezone,
         locale=locale or profile.locale,
         cores=profile.hardware_concurrency,
         script=profile.init_script(),
     )
-    return persona, (profile.width, profile.height)
+    return persona, (profile.width, profile.height), profile
 
 
 def _estimated(mode: str, headers: dict, tab: Tab) -> int:
@@ -463,7 +463,9 @@ class AsyncSession:
         self._base_url = base_url
         self._rate = RateLimit.of(rate_limit)
         self._viewport = _viewport(viewport)
-        self._persona, self._screen = _persona(privacy, fingerprint, seed, timezone, locale)
+        self._persona, self._screen, self._profile = _persona(
+            privacy, fingerprint, seed, timezone, locale
+        )
         self._state = Path(state) if state else None
         if self._state is not None:
             _pairs, saved = _cookies(load_state(self._state))
@@ -619,6 +621,8 @@ class AsyncSession:
     @staticmethod
     def _dispose(engine: Engine, cdp, context: str) -> None:
         engine.forget((context,))
+        if engine.chromium is not None and engine.chromium.workers is not None:
+            engine.chromium.workers.remove_context(context)
         if not cdp._closed:
             spawn(
                 cdp.send("Target.disposeBrowserContext", {"browserContextId": context}, timeout=5)
@@ -987,6 +991,9 @@ class AsyncSession:
                     identity = await engine.identity()
                     budget.reschedule(budget.when() + (loop_clock() - before))
                     await tab.prepare(plan, identity)
+                    if self._profile is not None and not tab.workers_dressed:
+                        await self._dress_workers(engine, tab.session, tab.target, plan.persona)
+                        tab.workers_dressed = True
                     timings["tab"], mark = clock() - mark, clock()
                     await tab.navigate()
                     timings["navigate"], mark = clock() - mark, clock()
@@ -1493,6 +1500,30 @@ class AsyncSession:
             release(page)
             raise
 
+    async def _dress_workers(self, engine, session: str, target: str, persona) -> None:
+        """The workers a page starts, and frames of other sites in processes of their own,
+        get the profile the page has: a script could otherwise compare what they say."""
+        workers = engine.chromium.workers if engine.chromium else None
+        if workers is None:
+            return
+        profile = self._profile
+        if persona is not None and (persona.timezone or persona.locale):
+            profile = replace(
+                profile,
+                timezone=persona.timezone or profile.timezone,
+                locale=persona.locale or profile.locale,
+            )
+        identity = await engine.identity() or {}
+        if self._mobile:
+            identity = as_phone(identity) or identity
+        await workers.register(session, target, profile, identity)
+
+    def _tab_closed(self, tab) -> None:
+        """A tab of this session is gone: so is what was set up for its workers."""
+        engine = self._engine
+        if tab.workers_dressed and engine and engine.chromium and engine.chromium.workers:
+            engine.chromium.workers.remove_page(tab.session)
+
     async def _dress(self, page, identity: dict | None, persona: Persona | None) -> None:
         """Give a page what this session's requests get: User-Agent, headers, screen."""
         override = dict((as_phone(identity) if self._mobile else identity) or {})
@@ -1504,6 +1535,8 @@ class AsyncSession:
             override["acceptLanguage"] = language[1] if language else persona.languages
         if persona:
             await apply_persona(page.send, persona, None)
+        if self._profile is not None:
+            await self._dress_workers(self._attach(), page.session_id, page.target_id, persona)
         if override:
             await page.send("Emulation.setUserAgentOverride", override)
         extra = {name: value for key, (name, value) in self._headers.items() if key != "user-agent"}

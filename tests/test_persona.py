@@ -1,5 +1,8 @@
 """What a session's pages say about the machine: screen, devices, timezone, language, GPU."""
 
+import json
+import re
+
 import pytest
 
 import leanpage.engine as engine_module
@@ -144,5 +147,25 @@ def test_a_mobile_session_is_a_phone_where_it_says():
         async with AsyncSession() as desktop:
             agent = await (await desktop.open(origin.url("/"))).evaluate("navigator.userAgent")
             assert "Mobile" not in agent
+
+    run(scenario)
+
+
+def test_workers_report_the_same_profile_as_their_page():
+    # A page script could compare: the worker said the server's own CPU count.
+    from dataclasses import replace
+
+    profile = replace(Fingerprint.generate(1), hardware_concurrency=3)
+
+    async def scenario(origin):
+        async with AsyncSession(fingerprint=profile) as session:
+            for _ in range(2):  # The second time on a reused tab.
+                page = await session.get(origin.url("/worker"), wait_for="#seen:not(:empty)")
+                seen = json.loads(re.search(r'<pre id="seen">(.*?)</pre>', page.text)[1])
+                assert seen["page"][0] == 3 and seen["worker"] == seen["page"], seen
+            async with await session.open(origin.url("/worker")) as live:
+                await live.wait_for("#seen:not(:empty)")
+                seen = json.loads(await live.text("#seen"))
+                assert seen["worker"] == seen["page"], seen
 
     run(scenario)
