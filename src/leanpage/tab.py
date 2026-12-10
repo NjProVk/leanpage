@@ -23,6 +23,7 @@ from .errors import (
     ProxyError,
 )
 from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone
+from .network import HarRecorder
 from .persona import Persona
 from .persona import apply as apply_persona
 from .proxy import Proxy
@@ -237,6 +238,8 @@ class Plan:
     # mode="auto": the document the raw read brought, (status, reason, headers, body),
     # handed to Chromium instead of asking the site for it again.
     document: Any = None
+    wait_for_response: tuple[str, ...] = ()  # Read once these have been answered.
+    har: Any = None  # A path: everything the tab sends and gets, written as HAR.
 
 
 class Tab:
@@ -269,6 +272,7 @@ class Tab:
         self._removers: list = []
         self.loads = 0  # Requests this tab has served: more than one, it was reused.
         self.workers_dressed = False  # Its workers get the session's profile.
+        self.har: HarRecorder | None = None  # Recording this request, with plan.har.
         # Where the mouse is on this tab: it stays there from one request to the next.
         seed = owner._next_seed() if hasattr(owner, "_next_seed") else None
         self.input_state = human.InputState(random.Random(seed) if seed is not None else None)
@@ -429,6 +433,9 @@ class Tab:
         """Make this tab ready for `plan`, sending only what differs from its current state."""
         self._begin(plan)
         self.loads += 1
+        if self.har is not None:
+            self.har.close()
+        self.har = HarRecorder(self.cdp, self.session) if plan.har else None
         self.changed.clear()
         auth = self.proxy is not None and self.proxy.http_login
         override = dict(identity or {})
@@ -761,6 +768,7 @@ class Tab:
             self._capturing -= 1
             if not self._capturing:
                 self._captured_all.set()
+            self.changed.set()  # For wait_for_response.
 
     async def captures_read(self, patience: float = 2.0) -> list[dict]:
         """The recorded responses, once the bodies being read have arrived."""
@@ -896,6 +904,20 @@ class Tab:
             await self._settled()
         if self.plan.wait_for is not None:
             await self._present(self.plan.wait_for, 0.05)
+        if self.plan.wait_for_response:
+            await self._answered(self.plan.wait_for_response)
+
+    async def _answered(self, patterns: tuple[str, ...]) -> None:
+        """Until each pattern has a recorded response, its body read."""
+        tests = [_url_matcher((pattern,)) for pattern in patterns]
+        while True:
+            self.changed.clear()
+            self._alive()
+            if self._captured_all.is_set() and all(
+                any(test.fullmatch(record["url"]) for record in self.captured) for test in tests
+            ):
+                return
+            await self.changed.wait()
 
     async def _present(self, selector: str, interval: float) -> None:
         """Until an element matches. The page watches its own DOM and answers the moment
@@ -1085,6 +1107,9 @@ class Tab:
         for remove in self._removers:
             remove()
         self._removers.clear()
+        if self.har is not None:
+            self.har.close()
+            self.har = None
         closed = getattr(self.owner, "_tab_closed", None)
         if closed is not None:
             closed(self)

@@ -355,12 +355,14 @@ page.dialogs = "dismiss"                        # default "accept"; or a functio
 
 | Reading | Input |
 | --- | --- |
-| `title()`, `url`, `text(sel)`, `texts(sel)`, `count(sel)`, `attribute(sel, name)`, `value(sel)`, `content()`, `evaluate(js)`, `screenshot()` | `click(sel, button=, count=)`, `type(sel, text, delay=)`, `press(sel, "Control+a")`, `fill`, `select`, `check`, `uncheck`, `upload`, `hover`, `focus`, `scroll`, `key_down`, `key_up`, `mouse_down`, `mouse_up`, `mouse_move`, `wait_for(sel, visible=, hidden=)` |
+| `title()`, `url`, `text(sel)`, `texts(sel)`, `count(sel)`, `attribute(sel, name)`, `value(sel)`, `content()`, `evaluate(js)`, `screenshot()`, `expect_response(pattern)`, `wait_for_response(pattern)`, `har_start()`/`har_save(path)` | `click(sel, button=, count=)`, `type(sel, text, delay=)`, `press(sel, "Control+a")`, `fill`, `select`, `check`, `uncheck`, `upload`, `hover`, `focus`, `scroll`, `key_down`, `key_up`, `mouse_down`, `mouse_up`, `mouse_move`, `wait_for(sel, visible=, hidden=)` |
 
 With `humanize=True`, for the session, one page or one call, input takes a person's paths and
 time: the mouse travels to an element along a slightly bent path and stops somewhere around its
 middle, buttons and keys stay down for a moment, typing has a rhythm, and pages scroll with the
 wheel. `key_down()` and `mouse_down()` hold a key or a button until `key_up()` and `mouse_up()`.
+`page.route()` answers, refuses or changes the page's own requests before they leave, as for
+mocks, and costs nothing on pages without routes.
 
 All of it is in [docs/pages.md](https://github.com/NjProVk/leanpage/blob/main/docs/pages.md).
 
@@ -565,7 +567,7 @@ here):
 
 ```json
 {
-  "leanpage": "0.6.0",
+  "leanpage": "0.7.0",
   "browser": "/home/app/.cache/leanpage/browsers/chrome-158.0.8127.107-linux64/chrome-linux64/chrome",
   "sandbox": "on",
   "shared_memory": "ok",

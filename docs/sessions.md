@@ -142,6 +142,8 @@ response = session.request("GET", url, ...)
 | `mode`, `timeout`, `wait_until`, `verify`, `block_resources`, `block_urls`, `fresh`, `viewport`, `retry` (or `retries`) | Override the session's setting for this request. |
 | `evaluate`, `screenshot`, `pdf` | See [capture.md](capture.md). |
 | `capture` | URL patterns (`*` wildcards) of the page's own requests whose responses to keep in `response.captured`. See [The page's own API calls](#the-pages-own-api-calls). |
+| `wait_for_response` | URL patterns: the page is read once each has been answered; those responses are in `response.captured`. |
+| `har` | A file to write what the tab sent and got for this request, as HAR 1.2: headers, sizes and timings, without bodies. Not in `mode="http"`. |
 | `extract` | A spec of the fields to pick from the page; the result is `response.data`. See [parsing.md](parsing.md). |
 | `humanize` | Look around the page with the mouse and the wheel before reading it, or not, whatever the session says. See [Looking around first](#looking-around-first). |
 | `shadow_dom` | `True`: open shadow roots go into the HTML in their hosts' place, slots filled. See [Shadow DOM, scrolling, phones](#shadow-dom-scrolling-phones). |

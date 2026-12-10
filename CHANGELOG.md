@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.0
+
+### Added
+
+- `page.route(pattern, handler)`: a live page's requests answered here (`route.fulfill(json=
+  ...)`), refused (`route.abort()`) or sent on changed (`route.continue_(headers=...)`)
+  before they leave; `unroute()` removes them. Requests no route matches are not stopped,
+  so a page without routes costs nothing more.
+- `page.expect_response(pattern)` and `page.wait_for_response(pattern)`: the next response
+  whose address matches, with its body, as `capture` records it. `get(url,
+  wait_for_response=...)` reads the page once those responses have come.
+- HAR 1.2: `page.har_start(content=...)` and `page.har_save(path)` on live pages, and
+  `get(url, har="page.har")` for one load.
+
+### Fixed
+
+- With `humanize`, the first action on a page could put the mouse on its element without
+  any travel: the mouse was placed in the window before every first action, a wheel turn
+  needed or not. It is placed there only for a wheel turn now.
+
 ## 0.6.0
 
 ### Added

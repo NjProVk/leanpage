@@ -22,6 +22,16 @@ from .errors import BrowserClosedError, LeanpageError, NavigationError, Protocol
 from .fingerprint import Fingerprint
 from .human import InputState, glide, jump
 from .locators import query
+from .network import (
+    HarRecorder,
+    Request,
+    ResponseWaiter,
+    Route,
+    _Expectation,
+    fetch_pattern,
+    run_handler,
+    url_matcher,
+)
 from .proxy import Proxy
 from .turnstile import ChallengeStatus, Turnstile
 from .waits import SETTLED, Navigation, NetworkIdle
@@ -88,6 +98,10 @@ class AsyncPage(Actions):
         self._turnstile = Turnstile(self, turnstile_timeout) if auto_turnstile else None
         self._close_task: asyncio.Task | None = None
         self._wait_events: set[asyncio.Event] = set()
+        # (pattern, test, handler) of route(), newest last: the newest match decides.
+        self._routes: list[tuple] = []
+        self._listening = False  # Fetch events are listened to: interception is on.
+        self._har: HarRecorder | None = None
 
     @property
     def _top(self) -> "AsyncPage":
@@ -167,22 +181,91 @@ class AsyncPage(Actions):
             await self.evaluate(script)
         for script in init_scripts:
             await self.add_init_script(script)
-        auth = self._proxy is not None and self._proxy.http_login
-        files = self._file_filter is not None
-        if auth or self._blocked or files:
-            self._on("Fetch.requestPaused", self._request_paused)
-            self._on("Fetch.authRequired", self._auth_required)
-            # One Fetch.enable for everything: a second call would replace these patterns,
-            # and the proxy's login would stop working.
-            patterns = [{"urlPattern": "*", "resourceType": kind} for kind in self._blocked]
-            if auth:
-                # The proxy asks for the login on a context's first request, a document;
-                # Chromium keeps it for that context, so scripts, styles and XHR go through
-                # without stopping here.
-                patterns.append({"urlPattern": "*", "resourceType": "Document"})
-            if files:
-                patterns.append({"urlPattern": "file:*"})
+        await self._intercept()
+
+    async def _intercept(self) -> None:
+        """Stop the requests something here decides about, and only those. One Fetch.enable
+        for everything: a second call replaces the patterns of the first, and the proxy's
+        login would stop working."""
+        auth = bool(self._proxy is not None and self._proxy.http_login)
+        patterns = [{"urlPattern": "*", "resourceType": kind} for kind in self._blocked]
+        if auth:
+            # The proxy asks for the login on a context's first request, a document;
+            # Chromium keeps it for that context, so scripts, styles and XHR go through
+            # without stopping here.
+            patterns.append({"urlPattern": "*", "resourceType": "Document"})
+        if self._file_filter is not None:
+            patterns.append({"urlPattern": "file:*"})
+        patterns += [
+            {"urlPattern": fetch_pattern(pattern), "requestStage": "Request"}
+            for pattern, _test, _handler in self._routes
+        ]
+        if patterns or auth:
+            if not self._listening:
+                self._on("Fetch.requestPaused", self._request_paused)
+                self._on("Fetch.authRequired", self._auth_required)
+                self._listening = True
             await self.send("Fetch.enable", {"patterns": patterns, "handleAuthRequests": auth})
+        elif self._listening:
+            await self.send("Fetch.disable")  # The last route is gone: nothing stops now.
+
+    async def route(self, pattern, handler) -> None:
+        """Decide about the page's requests whose address matches, before they are sent:
+        `handler(route)` answers one (`route.fulfill(json=...)`), refuses it
+        (`route.abort()`) or sends it on changed (`route.continue_(headers=...)`). It may
+        be async. `pattern` takes `*` and `?`, or is a re.Pattern or a function of the
+        address. The newest matching route decides; requests no route matches are not
+        stopped at all."""
+        if not callable(handler):
+            raise ValueError("handler must be a function that takes a Route")
+        self._routes.append((pattern, url_matcher(pattern), handler))
+        await self._intercept()
+
+    async def unroute(self, pattern, handler=None) -> None:
+        """Remove the routes of `pattern` (only `handler`'s, when it is given)."""
+        self._routes = [
+            route
+            for route in self._routes
+            if not (route[0] == pattern and (handler is None or route[2] is handler))
+        ]
+        await self._intercept()
+
+    def expect_response(self, pattern, *, timeout: float | None = None):
+        """Wait for the next response whose address matches, armed before the action:
+
+            async with page.expect_response("*/api/items*") as items:
+                await page.click("#more")
+            record = await items.value
+
+        The record is that of `capture`: url, method, status, type, headers, and the body
+        as `json`, `text` or `base64`."""
+        wait = self.timeout if timeout is None else timeout
+        return _Expectation(lambda: ResponseWaiter(self._cdp, self.session_id, pattern, wait))
+
+    async def wait_for_response(self, pattern, *, timeout: float | None = None) -> dict:
+        """The next response whose address matches, from now on; see `expect_response`
+        for one an action of yours sets off."""
+        self._check()
+        wait = self.timeout if timeout is None else timeout
+        return await ResponseWaiter(self._cdp, self.session_id, pattern, wait).wait()
+
+    async def har_start(self, *, content: bool = False) -> None:
+        """Record every request of the page and its response from now on, for
+        `har_save()`. With `content=True` the bodies too, kept in memory until then."""
+        self._check()
+        if self._har is not None:
+            self._har.close()
+        self._har = HarRecorder(self._cdp, self.session_id, content=content)
+
+    async def har_save(self, path) -> dict:
+        """Stop recording and write what was recorded as a HAR 1.2 file."""
+        if self._har is None:
+            raise LeanpageError("Nothing is being recorded: call har_start() first")
+        recorder, self._har = self._har, None
+        title = ""
+        with contextlib.suppress(Exception):
+            title = await self.title()
+        return await recorder.save(path, title=title, url=self.url)
 
     def _response_received(self, event: dict) -> None:
         if event.get("type") == "Document" and event.get("frameId") == self._frame_id:
@@ -251,6 +334,17 @@ class AsyncPage(Actions):
             if self._file_filter is not None and url[:5].lower() == "file:":
                 if not await self._file_allowed(url):
                     await self.send("Fetch.failRequest", params | {"errorReason": "AccessDenied"})
+                    return
+            for _pattern, test, handler in reversed(self._routes):
+                if test(url):
+                    route = Route(Request(event))
+                    try:
+                        await run_handler(handler, route)
+                    except Exception as exc:  # The page must not hang on a failing handler.
+                        log.warning("route handler failed for %s, sent on: %r", url, exc)
+                        route = Route(Request(event))
+                    method, decided = route.command()
+                    await self.send(method, params | decided)
                     return
             if event.get("resourceType") in self._blocked:
                 await self.send("Fetch.failRequest", params | {"errorReason": "BlockedByClient"})
@@ -613,6 +707,9 @@ class AsyncPage(Actions):
 
     async def close(self) -> None:
         if self._close_task is None:
+            if self._har is not None:
+                self._har.close()
+                self._har = None
             self._closed = True
             for changed in tuple(self._wait_events):
                 changed.set()

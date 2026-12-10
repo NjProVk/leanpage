@@ -16,6 +16,28 @@ class _PageExpectation:
         return self._page._owner._call(self._manager.__aexit__(exc_type, exc, traceback))
 
 
+class _ResponseExpectation:
+    """`with page.expect_response(pattern) as response:` ... `response.value`."""
+
+    def __init__(self, page: "Page", manager):
+        self._page = page
+        self._manager = manager
+
+    def __enter__(self):
+        self._page._owner._call(self._manager.__aenter__())
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        return self._page._owner._call(self._manager.__aexit__(exc_type, exc, traceback))
+
+    @property
+    def value(self) -> dict:
+        async def result():
+            return await self._manager.value
+
+        return self._page._owner._call(result())
+
+
 class _Blocking:
     """Blocking twins of the reading and input methods of a page or a frame."""
 
@@ -146,6 +168,25 @@ class Page(_Blocking):
 
     def mouse_move(self, x, y, **kwargs):
         return self._run(self._page.mouse_move(x, y, **kwargs))
+
+    def route(self, pattern, handler):
+        """As AsyncPage.route; `handler` runs on leanpage's thread: keep it quick."""
+        return self._run(self._page.route(pattern, handler))
+
+    def unroute(self, pattern, handler=None):
+        return self._run(self._page.unroute(pattern, handler))
+
+    def expect_response(self, pattern, **kwargs):
+        return _ResponseExpectation(self, self._page.expect_response(pattern, **kwargs))
+
+    def wait_for_response(self, pattern, **kwargs):
+        return self._run(self._page.wait_for_response(pattern, **kwargs))
+
+    def har_start(self, **kwargs):
+        return self._run(self._page.har_start(**kwargs))
+
+    def har_save(self, path):
+        return self._run(self._page.har_save(path))
 
     @property
     def dialogs(self):

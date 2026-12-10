@@ -220,6 +220,55 @@ far down a long page a few seconds. Without it nothing changes and input is as q
 `humanize` changes how input looks to the page. Whether a site's bot protection lets a visit
 through also depends on the address, the browser and much else.
 
+## The page's own requests
+
+A page's requests can be answered here, refused or changed before they leave, waited for,
+and written down as HAR:
+
+```python
+page.route("*/api/items*", lambda route: route.fulfill(json={"items": []}))   # a mock
+page.route("*analytics*", lambda route: route.abort())                       # refused
+page.route("*/api/search*", lambda route: route.continue_(
+    headers={**route.request.headers, "X-Debug": "1"}))                     # changed
+
+with page.expect_response("*/api/items*") as items:       # armed before the click
+    page.click("#more")
+print(items.value["json"])
+
+late = page.wait_for_response("*/api/stats*", timeout=10)  # the next one from now
+
+page.har_start(content=True)                               # bodies too, kept in memory
+page.goto("https://example.com")
+page.har_save("example.har")
+```
+
+`route(pattern, handler)` stops the requests whose address matches before they are sent.
+The handler gets a `route` with `route.request` (`url`, `method`, `headers`, `post_data`,
+`resource_type`) and decides once: `fulfill(status=, headers=, body=, json=,
+content_type=)` answers here and the network never sees the request; `abort(reason=)`
+fails it ("failed", "aborted", "accessdenied", "blockedbyclient" and the other network
+errors); `continue_(url=, method=, headers=, post_data=)` sends it on with what is given
+changed (`headers` replace them all). A handler that decides nothing lets the request go
+as it was. Handlers may be async; in the blocking API they run on leanpage's thread, so
+keep them quick. The newest matching route decides, and `unroute(pattern)` removes routes.
+A pattern takes `*` and `?`, or is a compiled regular expression or a function of the
+address (those two make every request stop, to be tested here).
+
+Requests no route matches are not stopped at all: a page without routes costs nothing
+more than before, and `unroute()` of the last route turns interception off again. Routes
+cover the page and the frames in its process; frames from other sites that run in
+processes of their own are not routed.
+
+`expect_response()` and `wait_for_response()` give the record `capture` gives: `url`,
+`method`, `status`, `type`, `headers`, `request_body`, and the body as `json`, `text` or
+`base64`. They listen to the network only while they wait. A request that fails gives a
+record with `error`. Use `expect_response` around the action that sets the request off:
+`wait_for_response` only sees responses that begin after it was called.
+
+`har_start()` records every request of the page from then on and `har_save(path)` writes
+HAR 1.2, the format browser developer tools and proxies read. Without `content=True` the
+bodies are left out and only sizes, headers and timings are kept, which costs little memory.
+
 ## Dialogs
 
 `alert()`, `confirm()` and `prompt()` would stop a page until someone answers. Pages answer

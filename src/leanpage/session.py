@@ -140,6 +140,7 @@ _RENDER_ONLY = (
     "shadow_dom",
     "scroll",
     "collect",
+    "wait_for_response",
 )
 # What Storage.setCookies accepts of a cookie record, such as one from `get_cookies()`.
 _COOKIE_FIELDS = frozenset(
@@ -662,6 +663,10 @@ class AsyncSession:
         viewport = options.pop("viewport", None)
         evaluate = options.pop("evaluate", None)
         capture = _urls(options.pop("capture", None)) or ()
+        awaited = _urls(options.pop("wait_for_response", None)) or ()
+        har = options.pop("har", None)
+        if awaited:  # What is waited for is recorded as `capture` records it.
+            capture = tuple(dict.fromkeys((*capture, *awaited)))
         extract = options.pop("extract", None)
         fetch_from = options.pop("fetch_from", None)
         if extract is not None:
@@ -706,6 +711,7 @@ class AsyncSession:
                 "shadow_dom": shadow_dom,
                 "scroll": scroll,
                 "collect": collect,
+                "wait_for_response": awaited,
             }
             unusable = [name for name in _RENDER_ONLY if asked[name]]
             if mode == "status" and extract is not None and not unusable:
@@ -761,6 +767,8 @@ class AsyncSession:
         page_size = self._viewport if viewport is None else _viewport(viewport)
         if mode in EARLY or mode == "http":
             page_size = None  # Nothing is laid out, so there is nothing to size.
+        if mode == "http" and har:
+            raise ValueError('har records what a browser tab sends; mode="http" uses none')
         if mode == "http" and self._mobile:
             raise ValueError(
                 'mobile=True is for browser modes: mode="http" sends what desktop Chrome sends'
@@ -807,6 +815,8 @@ class AsyncSession:
             mobile=self._mobile,
             geolocation=self._geolocation,
             document=document if mode == "fast" else None,
+            wait_for_response=awaited,
+            har=har,
             humanize=mode not in EARLY
             and mode != "http"
             and bool(self._humanize if humanize is None else humanize),
@@ -1065,6 +1075,8 @@ class AsyncSession:
             response.transferred = tab.transferred
             if plan.mode in EARLY:  # Ended at the response, before Chrome counted it.
                 response.transferred = max(tab.transferred, _estimated(plan.mode, headers, tab))
+            if tab.har is not None:
+                await tab.har.save(plan.har, title=response.title or "", url=response.url)
             if plan.method == "GET":
                 for address in (urldefrag(plan.url)[0], urldefrag(response.url)[0]):
                     self._seen[hash(address)] = None

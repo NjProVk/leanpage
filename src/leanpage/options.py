@@ -48,6 +48,8 @@ class RequestOptions(TypedDict, total=False):
     shadow_dom: bool
     scroll: int | Literal["end"]
     collect: str
+    wait_for_response: str | Sequence[str]
+    har: Any
 
 
 class ManyOptions(RequestOptions, total=False):
