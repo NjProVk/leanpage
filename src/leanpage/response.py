@@ -314,9 +314,10 @@ class Response:
 
         return tables(self._html_text())
 
-    def markdown(self, main: bool = True, **options) -> "str | list[str]":
-        """The page as Markdown; `main=True` keeps only its main content. Options for
-        language models: `max_chars`, `chunks`, `query`, `references`; see
+    def markdown(self, main: "bool | str" = True, **options) -> "str | list[str]":
+        """The page as Markdown; `main=True` keeps only its main content, `main="auto"`
+        always finds it by scoring. `include` and `exclude` take simple selectors. Options
+        for language models: `max_chars`, `chunks`, `query`, `references`; see
         `extract.markdown`."""
         from .extract import markdown
 

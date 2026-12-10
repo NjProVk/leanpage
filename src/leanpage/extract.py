@@ -1078,38 +1078,289 @@ def _join(blocks: list) -> str:
     return "\n\n".join(text for _, text in blocks)
 
 
-def _content(tree: _Tree, main: bool) -> tuple[list[_Node], frozenset, set]:
+def _content(tree: _Tree, main, include=None, exclude=None) -> tuple[list[_Node], frozenset, set]:
     """What to render: the nodes, plus the tags and the elements to leave out."""
+    if main not in (True, False, "auto"):
+        raise ValueError('main is True, False or "auto"')
     whole = [tree.body or tree.root]
+    left_out = set(_selected(tree, exclude, outermost=False)) if exclude else set()
+    if include:
+        chosen = [node for node in _selected(tree, include, True) if node not in left_out]
+        return chosen, frozenset(), left_out
     if not main:
-        return whole, frozenset(), set()
-    for node in tree.mains:
-        if not _invisible(node):
-            return [node], frozenset(), set()
-    chosen = []
-    for node in tree.articles:
-        above = node.parent
-        while above is not None:
-            if above.tag in ("article", "nav", "aside") or above in tree.banners:
-                break
-            above = above.parent
-        else:
+        return whole, frozenset(), left_out
+    if main is True:
+        for node in tree.mains:
             if not _invisible(node):
-                chosen.append(node)
-    if chosen:
-        return chosen, frozenset(), set()
-    return whole, frozenset({"nav", "aside"}), tree.banners
+                return [node], frozenset(), left_out
+        chosen = []
+        for node in tree.articles:
+            above = node.parent
+            while above is not None:
+                if above.tag in ("article", "nav", "aside") or above in tree.banners:
+                    break
+                above = above.parent
+            else:
+                if not _invisible(node):
+                    chosen.append(node)
+        if chosen:
+            return chosen, frozenset(), left_out
+    chosen, boilerplate = _readable(tree)
+    return chosen or whole, frozenset({"nav", "aside"}), tree.banners | boilerplate | left_out
+
+
+# --- Main content without <main>: scored as Readability scores it ------------------------------
+
+_NAMES = re.compile(r"[a-z0-9]+")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+# Class and id words of blocks around the content: left out, and they count against a block.
+_CLUTTER_WORDS = frozenset({"nav", "ad", "ads", "menu"})
+_CLUTTER_STEMS = (
+    "cookie", "consent", "gdpr", "share", "sharing", "social", "related", "comment",
+    "newsletter", "subscribe", "sidebar", "footer", "navbar", "navigation", "breadcrumb",
+    "banner", "promo", "advert", "sponsor", "popup",
+)  # fmt: skip
+_CLUTTER_ROLES = frozenset({"navigation", "complementary", "banner", "contentinfo"})
+# Words that make a block more likely to be the content, and never clutter.
+_CONTENT_WORDS = frozenset(
+    {"article", "body", "content", "entry", "hentry", "main", "post", "text", "blog", "story"}
+)
+_TAG_SCORES = {
+    "div": 5, "pre": 3, "td": 3, "blockquote": 3, "address": -3, "ol": -3, "ul": -3,
+    "dl": -3, "dd": -3, "dt": -3, "li": -3, "form": -3, "th": -5,
+    "h1": -5, "h2": -5, "h3": -5, "h4": -5, "h5": -5, "h6": -5,
+}  # fmt: skip
+_PARAGRAPHS = frozenset({"p", "pre", "td", "blockquote"})
+_TEXT_BOXES = frozenset({"div", "section", "article", "main"})  # Paragraphs when not blocky.
+_SENTENCE = re.compile(r"\.( |$)")
+
+
+def _class_words(node: _Node) -> list[str]:
+    if not node.source:
+        return []
+    found = []
+    for name in ("class", "id"):
+        value = node.get(name)
+        if value:
+            found += _NAMES.findall(_CAMEL.sub(" ", value).lower())
+    return found
+
+
+def _clutter_word(word: str) -> bool:
+    return word in _CLUTTER_WORDS or word.startswith(_CLUTTER_STEMS)
+
+
+def _cluttered(node: _Node) -> bool:
+    """Whether the class, id or role say this block is around the content, not in it."""
+    source = node.source.lower()
+    if "class" not in source and "id" not in source and "role" not in source:
+        return False
+    words = _class_words(node)
+    if any(word in _CONTENT_WORDS for word in words):
+        return False
+    return any(map(_clutter_word, words)) or (node.get("role") or "").lower() in _CLUTTER_ROLES
+
+
+def _chars(text: str) -> int:
+    return len(" ".join(text.split()))
+
+
+def _readable(tree: _Tree) -> tuple[list[_Node], set]:
+    """The main content of a page as Readability finds it, and the clutter to leave out.
+
+    Paragraphs of 25 characters or more give their ancestors points (more for commas and
+    length); a block's points are cut by the share of its text that is link text, and
+    class and id words add or take away. The best block is chosen, with those of its
+    siblings that score nearly as well or read as text. Blocks whose class, id or role
+    names clutter (cookie, share, related, sidebar, ...) are left out, unless they hold
+    most of the page. The list is empty when no block stands out."""
+    root = tree.body or tree.root
+    cut = tree.banners
+    full: dict[_Node, int] = {}  # Text of everything visible inside.
+    chars: dict[_Node, int] = {}  # Text, links and commas without the clutter inside.
+    links: dict[_Node, int] = {}
+    commas: dict[_Node, int] = {}
+    order: list[_Node] = []  # Elements outside the clutter, in document order.
+    suspects: list[_Node] = []
+
+    def measure(node: _Node, in_link: bool, listed: bool, excluded) -> None:
+        if listed:
+            order.append(node)
+        size = linked = marks = every = 0
+        for child in node.children:
+            if child.__class__ is str:
+                length = _chars(child)
+                every += length
+                size += length
+                linked += length if in_link else 0
+                marks += child.count(",")
+            elif not (child in cut or child.tag in ("nav", "aside") or _invisible(child)):
+                out = excluded(child)
+                measure(child, in_link or child.tag == "a", listed and not out, excluded)
+                every += full[child]
+                if not out:
+                    size += chars[child]
+                    linked += links[child]
+                    marks += commas[child]
+        full[node], chars[node], links[node], commas[node] = every, size, linked, marks
+
+    def suspected(node: _Node) -> bool:
+        if _cluttered(node):
+            suspects.append(node)
+            return True
+        return False
+
+    measure(root, False, True, suspected)
+    clutter = {node for node in suspects if full[node] * 2 <= full[root]}
+    if len(clutter) < len(suspects):  # One holds most of the page: count it in after all.
+        order.clear()
+        measure(root, False, True, clutter.__contains__)
+    scores: dict[_Node, float] = {}
+    for node in order:
+        tag = node.tag
+        if tag not in _PARAGRAPHS and (tag not in _TEXT_BOXES or node.blocky):
+            continue
+        if chars[node] < 25:
+            continue
+        points = 1 + commas[node] + min(chars[node] // 100, 3)
+        above, level = node.parent, 0
+        while above is not None and above is not tree.root and above.tag != "html" and level < 5:
+            if above not in scores:
+                words = _class_words(above)
+                weight = 25 * any(word in _CONTENT_WORDS for word in words)
+                weight -= 25 * any(map(_clutter_word, words))
+                scores[above] = _TAG_SCORES.get(above.tag, 0) + weight
+            scores[above] += points / (1 if level == 0 else 2 if level == 1 else level * 3)
+            above, level = above.parent, level + 1
+    for node, score in scores.items():
+        if chars[node]:
+            scores[node] = score * (1 - links[node] / chars[node])
+    if not scores:
+        return [], clutter
+    best = max(scores, key=scores.__getitem__)  # The first of equals: the same every time.
+    if best is root or best.tag in ("html", "body"):
+        return [], clutter
+    while best.parent is not root and best.parent is not None:
+        siblings = [child for child in best.parent.children if child.__class__ is not str]
+        if len(siblings) != 1:
+            break
+        best = best.parent
+    parent = best.parent
+    if parent is None:
+        return [best], clutter
+    top = scores.get(best, 0.0)
+    floor = max(10.0, top * 0.2)
+    style = best.get("class") if best.source else None
+    chosen = []
+    for sibling in parent.children:
+        if sibling.__class__ is str or sibling not in chars:
+            continue
+        if sibling is best:
+            chosen.append(sibling)
+            continue
+        bonus = top * 0.2 if style and sibling.get("class") == style else 0.0
+        if sibling in scores and scores[sibling] + bonus >= floor:
+            chosen.append(sibling)
+        elif sibling.tag == "p" and chars[sibling]:
+            density = links[sibling] / chars[sibling]
+            if chars[sibling] > 80 and density < 0.25:
+                chosen.append(sibling)
+            elif density == 0:
+                parts: list[str] = []
+                _plain_text(sibling, parts)
+                if _SENTENCE.search(" ".join("".join(parts).split())):
+                    chosen.append(sibling)
+    return chosen, clutter
+
+
+# --- Simple selectors for include= and exclude= ------------------------------------------------
+
+_SELECTOR_TAG = re.compile(r"[A-Za-z][A-Za-z0-9-]*|\*")
+_SELECTOR_PART = re.compile(
+    r"""\.(-?[_A-Za-z][-\w]*)|#([-\w]+)"""
+    r"""|\[\s*([^\s\]="'~|^$*]+)\s*(?:=\s*("[^"]*"|'[^']*'|[^\]\s"']+)\s*)?\]"""
+)
+
+
+@functools.lru_cache(maxsize=256)
+def _compound(text: str) -> tuple:
+    """'div.note[data-x=1]' -> (tag, [(attribute, value or None, is_class)])."""
+    source = text.strip()
+    found = _SELECTOR_TAG.match(source)
+    tag = found.group(0).lower() if found else None
+    position = found.end() if found else 0
+    tests = []
+    while position < len(source):
+        part = _SELECTOR_PART.match(source, position)
+        if part is None:
+            raise ValueError(
+                f"{text!r} is not a selector this takes: a tag, .class, #id, [attr] or "
+                "[attr=value], alone or together as in div.note[data-x=1]"
+            )
+        name, ident, attribute, value = part.groups()
+        if name is not None:
+            tests.append(("class", name, True))
+        elif ident is not None:
+            tests.append(("id", ident, False))
+        else:
+            if value is not None and value[:1] in "'\"":
+                value = value[1:-1]
+            tests.append((attribute.lower(), value, False))
+        position = part.end()
+    if tag is None and not tests:
+        raise ValueError(f"{text!r} is not a selector: a tag, .class, #id or [attr] is needed")
+    return (None if tag == "*" else tag), tuple(tests)
+
+
+def _matches(node: _Node, compound: tuple) -> bool:
+    tag, tests = compound
+    if tag is not None and node.tag != tag:
+        return False
+    for attribute, value, is_class in tests:
+        found = node.get(attribute) if node.source else None
+        if found is None:
+            return False
+        if is_class:
+            if value not in found.split():
+                return False
+        elif value is not None and found != value:
+            return False
+    return True
+
+
+def _selected(tree: _Tree, selectors, outermost: bool) -> list[_Node]:
+    """Elements matching any of the selectors, in document order; with `outermost`, none
+    inside another that matched."""
+    if isinstance(selectors, str):
+        selectors = [selectors]
+    compounds = [_compound(part) for text in selectors for part in str(text).split(",")]
+    found: list[_Node] = []
+
+    def walk(node: _Node) -> None:
+        for child in node.children:
+            if child.__class__ is str:
+                continue
+            if any(_matches(child, compound) for compound in compounds):
+                found.append(child)
+                if outermost:
+                    continue
+            walk(child)
+
+    walk(tree.root)
+    return found
 
 
 def markdown(
     html: str,
     base_url: str,
-    main: bool = True,
+    main: "bool | str" = True,
     *,
     max_chars: int | None = None,
     chunks: int | None = None,
     query: str | None = None,
     references: bool = False,
+    include: "str | list[str] | None" = None,
+    exclude: "str | list[str] | None" = None,
 ) -> "str | list[str]":
     """The page as readable Markdown.
 
@@ -1119,8 +1370,16 @@ def markdown(
     elements are left out.
 
     With `main=True` only the main content is kept: the page's <main> if it has one, else
-    its <article> elements, else the whole page without <nav>, <aside> and the page's own
-    <header> and <footer>. `main=False` renders the whole page.
+    its <article> elements, else the block that scores best on text and link density, as
+    Readability scores it, with blocks whose class or id names clutter (cookie, share,
+    related, sidebar, ...) and <nav>, <aside> and the page's own <header> and <footer> left
+    out. `main="auto"` always scores, also where there is a <main>. `main=False` renders
+    the whole page.
+
+    include     only the elements matching these selectors, in page order (`main` is then
+                not used); exclude: leave out the elements matching these. Simple
+                selectors: a tag, .class, #id, [attr], [attr=value], or several together
+                as in div.note; a string may list several, separated by commas
 
     For language models and search indexes:
 
@@ -1136,17 +1395,30 @@ def markdown(
     references  links and images as numbered references, `[text][1]`, with the addresses
                 listed at the end (of each piece, with `chunks`)
     """
-    return _markdown(html, base_url, main, max_chars, chunks, query, references)
+    return _markdown(
+        html, base_url, main, max_chars, chunks, query, references, include=include, exclude=exclude
+    )
 
 
-def _markdown(html, base_url, main, max_chars, chunks, query, references, strict=False):
+def _markdown(
+    html, base_url, main, max_chars, chunks, query, references, strict=False, **selectors
+):
     """`markdown`; `strict` leaves out what `_concealed` finds as well."""
+    _check_sizes(max_chars, chunks)
+    numbers: dict | None = {} if references else None
+    blocks = _blocks(html, base_url, main, numbers, strict, **selectors)
+    return _finished(blocks, numbers, max_chars, chunks, query)
+
+
+def _check_sizes(max_chars, chunks) -> None:
     if chunks is not None and (isinstance(chunks, bool) or chunks < 1):
         raise ValueError("chunks is a size in characters, at least 1")
     if max_chars is not None and max_chars < 1:
         raise ValueError("max_chars must be at least 1")
-    numbers: dict | None = {} if references else None
-    blocks = _blocks(html, base_url, main, numbers, strict)
+
+
+def _finished(blocks: list, numbers: dict | None, max_chars, chunks, query) -> "str | list[str]":
+    """Blocks as the text, the pieces or the relevant parts `markdown`'s options ask for."""
     if chunks is None and query is None and max_chars is None and numbers is None:
         return _join(blocks)
     urls = {number: url for url, number in (numbers or {}).items()}
@@ -1170,10 +1442,16 @@ def _markdown(html, base_url, main, max_chars, chunks, query, references, strict
 
 
 def _blocks(
-    html: str, base_url: str, main: bool, references: dict | None, strict: bool = False
+    html: str,
+    base_url: str,
+    main,
+    references: dict | None,
+    strict: bool = False,
+    include=None,
+    exclude=None,
 ) -> list:
     tree = _Tree(html)
-    nodes, cut_tags, cut = _content(tree, main)
+    nodes, cut_tags, cut = _content(tree, main, include, exclude)
     resolve = _Resolver(_base_of(base_url, tree.base))
     renderer = _Markdown(resolve, tree.layout, cut_tags, cut, references, strict)
     blocks: list = []
@@ -1182,7 +1460,7 @@ def _blocks(
     return blocks
 
 
-def _plain_page(html: str, main: bool = True, strict: bool = False) -> str:
+def _plain_page(html: str, main=True, strict: bool = False) -> str:
     """The page's text without markup: a line per block, whitespace collapsed, at most one
     empty line in a row. What `markdown` leaves out is left out here too."""
     tree = _Tree(html)

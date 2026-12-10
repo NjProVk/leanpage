@@ -329,6 +329,75 @@ def test_markdown_main_content():
     assert md(role) == "Role main"
 
 
+CLUTTERED = """<div class="top"><a href="/">Home</a> <a href="/shop">Shop</a></div>
+<div id="cookie-notice"><p>We use cookies to make this site work, and to count our visits.</p>
+<button>Accept</button></div>
+<div class="wrap">
+ <div class="sidebar-left"><p>Popular: <a href="/1">Plums and how to dry them</a>,
+  <a href="/2">Figs for beginners</a>.</p></div>
+ <div class="story"><h1>Pears in winter</h1>
+  <p>Pears keep well in a cool cellar, wrapped in paper, for many weeks of the winter.</p>
+  <p>Check them often, and eat the ones that ripen first, before they turn soft.</p>
+  <div class="shareBar"><a href="/share">Share this page with your friends, by mail or chat</a></div>
+ </div>
+ <div class="related"><p>Read next: <a href="/apples">Apples in spring, and their trees</a>.</p></div>
+</div>
+<div class="newsletter-box"><p>Our weekly newsletter about fruit comes every Friday, for free.</p>
+</div>"""
+STORY = (
+    "# Pears in winter\n\nPears keep well in a cool cellar, wrapped in paper, for many weeks of "
+    "the winter.\n\nCheck them often, and eat the ones that ripen first, before they turn soft."
+)
+
+
+def test_main_content_without_main_is_found_by_text_and_link_density():
+    assert md(CLUTTERED) == STORY
+    assert "cookies" in md(CLUTTERED, main=False), "main=False still renders everything"
+    # A wrapper whose class names a sidebar, but which holds the page, is not left out.
+    wrapped = f'<div class="layout has-sidebar">{CLUTTERED}</div>'
+    assert md(wrapped) == STORY
+    # A page without long paragraphs keeps the old rule: all but nav, aside, header, footer.
+    short = '<header>Site</header><div class="box"><p>Short.</p><p>Also short.</p></div>'
+    assert md(short) == "Short.\n\nAlso short."
+    # Siblings that read as text join the chosen block; link lists do not.
+    split = """<div class="part"><p>The first part of the story, long enough to count,
+    with commas, and more words.</p></div><div class="part"><p>The second part of the story,
+    which follows on, with commas, and more.</p></div><div><a href="/x">Link one here</a>,
+    <a href="/y">and link two here as well</a></div>"""
+    found = md(split)
+    assert "first part" in found and "second part" in found and "Link one" not in found
+
+
+def test_main_auto_always_scores():
+    inside = f"<main>{CLUTTERED}</main>"
+    assert "cookies" in md(inside), "main=True keeps the whole <main>"
+    assert markdown(f"<body>{inside}</body>", PAGE, "auto") == STORY
+    with pytest.raises(ValueError):
+        markdown(inside, PAGE, "yes")
+
+
+def test_markdown_include_and_exclude_simple_selectors():
+    page = """<div class="a">A text</div><div id="b" data-x="1">B text</div>
+    <p class="a c">C text</p><span title="t">D text</span><div class="a"><p class="a">E</p></div>"""
+
+    def picked(**selectors) -> str:
+        return markdown(f"<body>{page}</body>", PAGE, **selectors)
+
+    assert picked(include=["div.a"]) == "A text\n\nE"
+    assert picked(include=["#b"]) == picked(include="[data-x=1]") == "B text"
+    assert picked(include=["p.a.c"]) == picked(include=['[class="a c"]']) == "C text"
+    assert picked(include=[".a"]) == "A text\n\nC text\n\nE", "nested matches once"
+    assert picked(include=["[title]", "#b"]) == picked(include="#b, [title]") == "B text\n\nD text"
+    assert picked(exclude=[".a", "span"]) == "B text"
+    assert picked(include=["div"], exclude=["#b"]) == "A text\n\nE"
+    assert picked(include=["DIV.a"]) == "A text\n\nE" and picked(include=["div.A"]) == "", (
+        "tags in any case, classes as written"
+    )
+    for wrong in ("div > p", "a:hover", "", "#", "[x=]]"):
+        with pytest.raises(ValueError):
+            picked(include=[wrong])
+
+
 def test_markdown_text_is_collapsed_and_escaped():
     assert md("<p>  a \n\t b&nbsp;&nbsp;c  </p><p>\n</p><p>&lt;div&gt; &amp; x &amp;amp;</p>") == (
         "a b c\n\n\\<div> & x \\&amp;"

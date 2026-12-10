@@ -96,7 +96,7 @@ header, *rows = response.tables()[0]
 prices = {row[0]: float(row[1]) for row in rows}
 ```
 
-## markdown(main=True, max_chars=None, chunks=None, query=None, references=False)
+## markdown(main=True, max_chars=None, chunks=None, query=None, references=False, include=None, exclude=None)
 
 The page as Markdown: headings, paragraphs, bold and italic, links and images with absolute
 addresses, ordered and unordered lists (nested lists indented), block quotes, code (`<pre>`
@@ -112,10 +112,38 @@ With `main=True`, the default, only the main content is kept:
 1. If the page has a `<main>` (or an element with `role="main"`), only that.
 2. Otherwise, if it has `<article>` elements, those, except articles inside other articles,
    `<nav>`, `<aside>` or the page's header and footer.
-3. Otherwise the whole page without `<nav>`, `<aside>` and the page's own `<header>` and
-   `<footer>`. A header or footer inside a `<section>` belongs to that section and is kept.
+3. Otherwise the block that holds the text, found the way Readability finds it: every
+   paragraph of 25 characters or more gives points to the blocks around it (more for commas
+   and length), a block loses the share of its text that is link text, and class and id
+   words such as `article`, `content` or `story` add points. The best block is kept, with
+   those of its neighbours that score nearly as well or read as text.
+4. When no block stands out (a page of short lines, or one block that is the whole page), the
+   whole page.
 
+In 3 and 4, `<nav>`, `<aside>` and the page's own `<header>` and `<footer>` are left out (a
+header or footer inside a `<section>` belongs to that section and is kept), and so are blocks
+whose class, id or role name what stands around content: cookie, consent, share, social,
+related, comments, newsletter, sidebar, footer, nav, menu, breadcrumb, banner, promo, ad,
+sponsor, popup. A block that also names content (`article`, `content`, `main`, ...) or that
+holds more than half of the page's text is kept.
+
+`main="auto"` always scores the page (steps 3 and 4), also where it has a `<main>` or an
+`<article>`: for sites whose `<main>` holds the cookie banner and the related links too.
 `main=False` renders the whole page.
+
+```python
+response.markdown(main="auto")
+response.markdown(include=["article", ".post-body"])         # only these
+response.markdown(exclude=[".comments", "#newsletter", "figure"])  # all but these
+```
+
+`include` keeps only the elements that match, in the order of the page (an element inside
+another that matched comes once, with it); `main` is then not used. `exclude` leaves out the
+elements that match, wherever they are. Both take a selector or a list of them, and a string
+may list several separated by commas. The selectors are simple ones: a tag (`div`), `.class`,
+`#id`, `[attr]`, `[attr=value]` (the value may be quoted), and several of these together as in
+`div.note[data-kind=tip]`. Tags match in any case, classes and values as written. Anything
+else, such as `div > p` or `a:hover`, raises `ValueError`.
 
 Whitespace is collapsed as a browser collapses it, there is at most one blank line between
 blocks, and the same HTML always gives the same text. Characters that Markdown would read
@@ -139,8 +167,8 @@ response.markdown(references=True)             # [text][1] ... and the addresses
 | `query="..."` | Only what is relevant to the query: the text in pieces (1000 characters, or the `chunks` size), ranked by BM25 on their words (lower case, a plural "s" dropped, link addresses not counted). As many of the best as fit `max_chars` (4000 by default), in the order of the page, with a line `…` where pieces were left out; `""` when nothing matches. With `chunks` as well: the list of matching pieces, best first |
 | `references=True` | Links and images as numbered references, `[the shop][1]` and `![A pear][2]`, with `[1]: https://...` lines at the end; an address used twice has one number. Only the references the text still holds are listed, numbered from 1. With `chunks`, each piece has its own list. `max_chars` counts the list too |
 
-The options combine, and take the same `main=`. Without them nothing changes: `markdown()`
-returns the same text, as quickly. The functions in `leanpage.extract` take the same options:
+The options combine, and take the same `main=`, `include=` and `exclude=`. Without them
+nothing changes: `markdown()` returns the same text, as quickly. The functions in `leanpage.extract` take the same options:
 `markdown(html, url, max_chars=4000, query="pears")`.
 
 ## Specs: pick fields from a page
