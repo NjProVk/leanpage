@@ -189,3 +189,20 @@ def test_blocking_session_with_a_pool():
         with Session(proxy=pool, retry=2, timeout=15) as session:
             response = session.get(origin.url("/headers"))
             assert response.status_code == 200 and response.proxy.startswith("anna@")
+
+
+def test_picking_from_a_large_pool_does_not_walk_it_all():
+    pool = ProxyPool([f"http://10.0.{n // 250}.{n % 250}:8080" for n in range(5000)])
+    looked = 0
+    real = pool._states.__class__.__getitem__
+
+    class Counting(list):
+        def __getitem__(self, index):
+            nonlocal looked
+            looked += 1
+            return real(self, index)
+
+    pool._states = Counting(pool._states)
+    seen = [pool._pick() for _ in range(100)]
+    assert len(set(seen)) == 100, "round robin"
+    assert looked < 1000, f"{looked} proxies looked at for 100 picks"

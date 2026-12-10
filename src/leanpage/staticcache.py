@@ -34,7 +34,7 @@ _MAX_AGE = re.compile(r"max-age\s*=\s*(\d+)")
 class _Entry:
     headers: list[dict]  # As Fetch.fulfillRequest takes them.
     body: str  # Base64, as Fetch.fulfillRequest takes it.
-    size: int  # Bytes of the body.
+    size: int  # Bytes it holds: the base64 body.
     expires: float  # time.monotonic() at which it is dropped.
 
 
@@ -95,10 +95,13 @@ class StaticCache:
             for name, value in headers.items()
             if name not in _DROPPED
         ]
+        encoded = base64.b64encode(body).decode("ascii")
+        if len(encoded) > self.max_bytes:
+            return
         entry = _Entry(
             kept,
-            base64.b64encode(body).decode("ascii"),
-            len(body),
+            encoded,
+            len(encoded),  # What it holds in memory: base64 is a third larger than the file.
             time.monotonic() + min(seconds, self.max_age),
         )
         with self._lock:

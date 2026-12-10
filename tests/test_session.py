@@ -244,3 +244,22 @@ def test_closing_a_session_ends_its_requests():
             assert (await keeper.get(origin.url("/status/200"))).status_code == 200
 
     run(scenario)
+
+
+def test_past_many_addresses_only_seen_ones_are_asked_fresh(monkeypatch):
+    # Once the set of seen addresses was full, every request went out as a reload
+    # (Cache-Control: max-age=0), a first visit too: an odd thing for a crawl to send.
+    import leanpage.session as session_module
+
+    monkeypatch.setattr(session_module, "_SEEN_LIMIT", 3)
+
+    async def scenario(origin):
+        async with AsyncSession(mode="raw") as session:
+            for index in range(5):
+                await session.get(origin.url(f"/static-list?{index}"))
+            new = (await session.get(origin.url("/headers?new"))).json()["headers"]
+            assert "cache-control" not in new, "a first visit is sent as Chromium sends it"
+            again = (await session.get(origin.url("/headers?new"))).json()["headers"]
+            assert again["cache-control"] == "max-age=0"
+
+    run(scenario)

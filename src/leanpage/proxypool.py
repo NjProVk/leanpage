@@ -40,6 +40,9 @@ def hide_passwords(text: str, proxies: Iterable[Proxy] = ()) -> str:
     return _CREDENTIALS.sub(r"\1:***@", text)
 
 
+_GLANCE = 16  # Proxies a round-robin pick looks at before it weighs them all.
+
+
 @dataclass(frozen=True)
 class ProxyStats:
     """One proxy's record. `proxy` is `user@host:port`; the password is never included.
@@ -300,13 +303,22 @@ class ProxyPool:
             if not self._states:
                 raise ProxyError("The proxy pool is empty")
             count = len(self._states)
-            # Rotation order starting at the cursor, so a round robin stays fair.
-            order = [self._states[(self._cursor + step) % count] for step in range(count)]
-            fresh = [state for state in order if state.proxy not in tried] or order
             now = self._clock()
 
             def free_at(state: _State) -> float:
                 return max(state.resting_until, state.sites.get(site, (0, 0.0))[1])
+
+            if self.strategy != "random":
+                # Usually the next one in turn will do: a look at a few, not the whole pool.
+                for step in range(min(count, _GLANCE)):
+                    index = (self._cursor + step) % count
+                    state = self._states[index]
+                    if state.proxy not in tried and free_at(state) <= now:
+                        self._cursor = (index + 1) % count
+                        return state.proxy
+            # Rotation order starting at the cursor, so a round robin stays fair.
+            order = [self._states[(self._cursor + step) % count] for step in range(count)]
+            fresh = [state for state in order if state.proxy not in tried] or order
 
             ready = [state for state in fresh if free_at(state) <= now]
             if not ready:

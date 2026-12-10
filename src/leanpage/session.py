@@ -444,7 +444,8 @@ class AsyncSession:
         self._blocked = _blocked(block_resources)
         self._block_urls = _urls(block_urls)
         self._fresh = bool(fresh)
-        self._seen: set[int] = set()  # Hashes of addresses that may be in its cache.
+        # Hashes of addresses that may be in the browser's cache, oldest first.
+        self._seen: dict[int, None] = {}
         self._proxy, self._pool = _proxies(proxy, proxies)
         self._headers = fold(headers)
         self._timeout = _seconds(timeout)
@@ -733,7 +734,7 @@ class AsyncSession:
             and method == "GET"
             and mode != "http"  # No browser cache to get round.
             and "cache-control" not in sent
-            and (len(self._seen) > _SEEN_LIMIT or hash(urldefrag(url)[0]) in self._seen)
+            and hash(urldefrag(url)[0]) in self._seen
         ):
             # What a browser sends when a page is refreshed: ask the server, do not trust
             # the cached copy. A first visit is left exactly as Chromium makes it.
@@ -1043,9 +1044,11 @@ class AsyncSession:
             response.transferred = tab.transferred
             if plan.mode in EARLY:  # Ended at the response, before Chrome counted it.
                 response.transferred = max(tab.transferred, _estimated(plan.mode, headers, tab))
-            if plan.method == "GET" and len(self._seen) <= _SEEN_LIMIT:
-                visited = (urldefrag(plan.url)[0], urldefrag(response.url)[0])
-                self._seen.update(hash(address) for address in visited)
+            if plan.method == "GET":
+                for address in (urldefrag(plan.url)[0], urldefrag(response.url)[0]):
+                    self._seen[hash(address)] = None
+                while len(self._seen) > _SEEN_LIMIT:  # The oldest go first.
+                    del self._seen[next(iter(self._seen))]
             # A page that was still loading is in an unknown state: that tab is not kept.
             reusable = complete
             if self._debug_dir and (not complete or response.status_code >= 400):

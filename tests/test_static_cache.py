@@ -57,3 +57,12 @@ def test_static_cache_takes_true_or_a_cache():
         AsyncSession(static_cache="yes")
     with pytest.raises(ValueError):
         StaticCache(max_mb=0)
+
+
+def test_the_cache_holds_what_max_mb_says_in_memory():
+    # Bodies are kept as base64, a third larger than the files: that is what counts.
+    cache = StaticCache(max_mb=1)
+    for name in ("a", "b", "c"):
+        cache.put(("direct", "site", name), {}, b"x" * 400_000, 3600)
+    held = sum(len(entry.body) for entry in cache._entries.values())
+    assert held <= 1_000_000, held
