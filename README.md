@@ -1,5 +1,7 @@
 # leanpage
 
+<img src="https://raw.githubusercontent.com/NjProVk/leanpage/main/docs/assets/logo.png" alt="leanpage" width="96" height="96" align="right">
+
 [![Documentation](https://img.shields.io/badge/docs-njprovk.github.io%2Fleanpage-blue)](https://njprovk.github.io/leanpage/)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue)](https://pypi.org/project/leanpage/)
 [![License](https://img.shields.io/badge/license-MIT-green)](https://github.com/NjProVk/leanpage/blob/main/LICENSE)

@@ -11,6 +11,8 @@ copyright: MIT License
 
 theme:
   name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.png
   features:
     - content.code.copy
     - navigation.sections
