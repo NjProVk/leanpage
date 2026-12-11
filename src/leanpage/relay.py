@@ -13,6 +13,7 @@ TLS still runs between Chromium and the site, so the site sees the same browser.
 """
 
 import asyncio
+import base64
 import contextlib
 import ipaddress
 import logging
@@ -464,6 +465,8 @@ class Relay:
         try:
             if upstream.scheme.startswith("socks4"):
                 await self._socks4(reader, writer, host, port)
+            elif upstream.scheme == "http":
+                await self._http(reader, writer, host, port)
             else:
                 await self._socks5(reader, writer, host, port)
         except BaseException:
@@ -505,6 +508,26 @@ class Relay:
             await _read(reader, (await _read(reader, 1))[0] + 2)
         if reply != 0:
             raise RelayError(f"the proxy {upstream.label} could not connect (code {reply})", reply)
+
+    async def _http(self, reader, writer, host: str, port: int) -> None:
+        """A tunnel through an HTTP proxy (CONNECT), its login sent at once: the proxy never
+        has to ask for it, which would cost a round trip to it for every new context."""
+        upstream = self.upstream
+        target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+        head = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+        if upstream.username is not None:
+            login = f"{upstream.username}:{upstream.password or ''}".encode()
+            head += f"Proxy-Authorization: Basic {base64.b64encode(login).decode()}\r\n"
+        writer.write(head.encode("latin-1") + b"\r\n")
+        status = await reader.readline()
+        while (await reader.readline()) not in (b"\r\n", b"\n", b""):
+            pass  # The answer's headers: nothing in them matters here.
+        parts = status.split()
+        code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        if code == 407:
+            raise RelayError(f"the proxy {upstream.label} refused the login", _NOT_ALLOWED)
+        if code != 200:
+            raise RelayError(f"the proxy {upstream.label} could not connect ({code})", _REFUSED)
 
     async def _socks4(self, reader, writer, host: str, port: int) -> None:
         upstream = self.upstream

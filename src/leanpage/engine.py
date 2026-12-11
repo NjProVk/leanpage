@@ -195,6 +195,8 @@ class Options:
     )
     # Seconds a browser stays after its last session closed, for the next session to use.
     linger: float = field(default_factory=_default_linger)
+    # Contexts with a tab, made ahead through leanpage's relay, for sessions with a proxy.
+    spare_contexts: int = field(default_factory=lambda: _env_count("LEANPAGE_SPARE_CONTEXTS") or 0)
 
 
 _options: Options | None = None
@@ -240,6 +242,11 @@ def configure(**changes) -> None:
     linger      seconds a browser stays after its last session closed: a session opened
                 meanwhile uses it instead of starting another. Default 0: it stops at once.
                 Environment: LEANPAGE_LINGER.
+    spare_contexts  browser contexts kept ready, each with a tab, for sessions with a proxy
+                (http, socks4, socks5): a new session takes one instead of waiting for a
+                context, a window and a renderer to start. Each is used by one session only,
+                then disposed. Its traffic goes through leanpage's relay on this machine.
+                Default 0. Environment: LEANPAGE_SPARE_CONTEXTS.
     recycle_after   page loads after which a browser is replaced by a new one, at a moment
                 when none of its tabs is in use. Cookies are carried over. Default None: never.
                 Environment: LEANPAGE_RECYCLE_AFTER.
@@ -274,8 +281,8 @@ def configure(**changes) -> None:
         raise ValueError("max_pages must be positive and tab_ttl not negative")
     if updated.browsers < 1:
         raise ValueError("browsers must be positive")
-    if updated.linger < 0:
-        raise ValueError("linger must not be negative")
+    if updated.linger < 0 or updated.spare_contexts < 0:
+        raise ValueError("linger and spare_contexts must not be negative")
     if min(updated.recycle_after or 0, updated.max_memory_mb or 0, updated.recycle_wait) < 0:
         raise ValueError("recycle_after, max_memory_mb and recycle_wait must not be negative")
     # 0 means off, as it does in the environment.
@@ -416,6 +423,8 @@ class Engine:
         self._shrinking: asyncio.Task | None = None  # max_pages="auto" taking a slot away.
         self._adapting: asyncio.Task | None = None
         self._lingering: asyncio.TimerHandle | None = None  # When an idle browser stops.
+        self.spares: list[tuple] = []  # (relay, context, tab) made ahead: see take_spare().
+        self._sparing = 0  # Spares being made.
         # max_pages="auto": the CPU in use (0 to 1) and the browser process's cores, as last
         # seen; the looks in a row the CPU was full; whether a busy browser was mentioned.
         self.cpu_busy: float | None = None
@@ -564,7 +573,68 @@ class Engine:
             self.since_start = self.in_use
             if (self.options.adaptive or self.options.spread) and self._adapting is None:
                 self._adapting = asyncio.ensure_future(self._adapt())
+            self._refill()
             return cdp
+
+    def _refill(self) -> None:
+        """Make spare contexts in the background, up to `spare_contexts`."""
+        if self.options.browser_url:
+            return  # Its browser could not reach the relay on this machine.
+        while self.alive and len(self.spares) + self._sparing < self.options.spare_contexts:
+            self._sparing += 1
+            spawn(self._make_spare(self.cdp))
+
+    async def _make_spare(self, cdp) -> None:
+        from .relay import Relay
+        from .tab import Tab
+
+        relay, tab = Relay(None), None
+        try:
+            address = await relay.start()
+            made = await create(
+                cdp,
+                "Target.createBrowserContext",
+                {"disposeOnDetach": True, "proxyServer": address, "proxyBypassList": "<-loopback>"},
+                lambda result: (
+                    "Target.disposeBrowserContext",
+                    {"browserContextId": result["browserContextId"]},
+                ),
+            )
+            context = made["browserContextId"]
+            tab = Tab(cdp, context, None)
+            deny = {"behavior": "deny", "browserContextId": context}
+            await asyncio.gather(cdp.send("Browser.setDownloadBehavior", deny), tab.create())
+            # What every request's tab needs once: done now, its renderer started meanwhile.
+            await asyncio.gather(
+                tab._send("Page.enable"),
+                tab._send("Page.setLifecycleEventsEnabled", {"enabled": True}),
+                tab._without_service_workers(),
+            )
+            tab._applied = {"page": True}
+        except (LeanpageError, TimeoutError, OSError) as exc:
+            log.debug("A spare context could not be made: %r", exc)
+            await relay.close()
+            return
+        finally:
+            self._sparing -= 1
+        if cdp is not self.cdp or not self.alive:  # Its browser went meanwhile.
+            tab.closed = True
+            await relay.close()
+            return
+        self.spares.append((relay, context, tab))
+
+    def take_spare(self) -> tuple | None:
+        """A context made ahead, its relay not yet told where to go, and its tab; or None."""
+        if not self.spares:
+            return None
+        spare = self.spares.pop(0)
+        self._refill()
+        return spare
+
+    def adopt(self, tab) -> None:
+        """A spare's tab joins the tabs of the session that took it, parked for it."""
+        self.tabs += 1
+        self._park(tab)
 
     @staticmethod
     async def _identify(chromium: Chromium) -> dict | None:
@@ -628,6 +698,10 @@ class Engine:
                     handoff.set_result(None)
         self.emptying.clear()
         self.tabs = 0
+        spares, self.spares = self.spares, []
+        for relay, _context, tab in spares:
+            tab.closed = True
+            await relay.close()
         self._hidden.clear()
         anchor, self._anchor = self._anchor, None
         if anchor is not None and self.cdp is not None and not self.cdp._closed:

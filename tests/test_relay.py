@@ -7,9 +7,11 @@ import time
 
 import pytest
 
+import leanpage
 import leanpage.relay as relay_module
-from helpers import TEMP, run
+from helpers import TEMP, Served, run
 from leanpage import AsyncSession, NavigationError, ProxyError
+from leanpage import engine as engine_module
 from leanpage.proxy import Proxy
 from leanpage.relay import Relay, Resolver, needed
 from servers import DnsServer, SocksProxy
@@ -269,3 +271,39 @@ def test_dns_over_https_keeps_its_connection(monkeypatch):
     assert [service.ask(b"q") for _ in range(3)] == [b"answer:/dns-query?ct=1"] * 3
     assert opened == [("dns.test", 443)], "one TLS connection for three questions"
     service.close()
+
+
+def test_spare_contexts_take_their_proxy_through_the_relay():
+    # A context made ahead learns its proxy when a session takes it: the relay logs in at
+    # once, so the proxy never has to ask, and each session keeps to its own login.
+    saved = engine_module.options()
+    leanpage.configure(spare_contexts=1)
+
+    async def ready(engine) -> None:
+        for _ in range(100):
+            if engine.spares:
+                return
+            await asyncio.sleep(0.05)
+        raise AssertionError("no spare context was made")
+
+    async def scenario(origin, proxy) -> None:
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            engine = keeper._engine
+            for user in ("ann", "bob"):
+                await ready(engine)
+                async with AsyncSession(proxy=proxy.url(user)) as session:
+                    page = await session.get(origin.url("/headers"))
+                    assert page.status_code == 200
+                    assert session._ready_made, "the session took the spare context"
+                    async with await session.open(origin.url("/headers")) as live:
+                        assert "user-agent" in await live.text()
+
+    try:
+        with Served(users={"ann": "one", "bob": "two"}) as (origin, proxy):
+            asyncio.run(scenario(origin, proxy))
+            assert proxy.challenges == 0, "the relay logged in without being asked"
+            tunnels = [(user, method) for user, method, _ in proxy.served]
+            assert ("ann", "CONNECT") in tunnels and ("bob", "CONNECT") in tunnels
+    finally:
+        engine_module._options = saved
