@@ -656,6 +656,7 @@ class AsyncSession:
         self._moving = asyncio.Lock()  # Leaving a browser without images (_leave_imageless).
         self._active = 0  # Requests under way, each on the engine it began with.
         self._leaving: asyncio.Task | None = None  # Releasing the browser it moved from.
+        self._pinned = False  # leanpage's own probe (httpmode.py): it stays in its browser.
         self._idle = asyncio.Event()
         self._idle.set()
         self._closed = False
@@ -1232,6 +1233,11 @@ class AsyncSession:
     ) -> Response:
         """Load `plan` in a tab. `placing`, when given, is the plan with the proxy's place,
         still being looked up: awaited before the tab is set up, its wait not counted."""
+        if placing is not None and (engine.slots.locked() or engine.http_templates is None):
+            # No tab is free: one taken now would wait for the answer while others wait
+            # for a tab. Nor before this browser's headers are known: learning them takes a
+            # tab. The place first, then the tab, as without the lookup alongside.
+            plan, placing = await placing, None
         clock = time.perf_counter
         mark = clock()
         await engine.take_slot((id(self), proxy))
@@ -1433,7 +1439,7 @@ class AsyncSession:
             engine = self._engine
             if engine is None:
                 return self._attach(bool(wanted))
-            if engine.imageless and wanted is False:
+            if engine.imageless and wanted is False and not self._pinned:
                 return await self._leave_imageless(engine)
             return self._attach()
 

@@ -48,6 +48,20 @@ def test_a_session_that_needs_images_moves_to_an_ordinary_browser(configure):
     run(scenario)
 
 
+def test_learning_chromes_headers_needs_no_second_browser(configure):
+    # mode="http" learns the headers from a page of leanpage's own on the session's browser.
+    configure(imageless=True)
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            await session.get(origin.url("/"))
+            assert session._engine.imageless
+            assert (await session.get(origin.url("/headers"), mode="http")).status_code == 200
+            assert len(leanpage.stats()) == 1, "one browser, the one without images"
+
+    run(scenario)
+
+
 def test_a_live_page_first_gets_an_ordinary_browser(configure):
     configure(imageless=True)
 

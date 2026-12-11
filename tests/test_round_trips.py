@@ -65,11 +65,12 @@ def test_a_fresh_tab_blocks_addresses_through_fetch(commands):
 def test_bytes_are_counted_without_network_events():
     async def scenario(origin):
         url = origin.url("/styled")
+        done = {"wait_until": "load"}  # Its async script too, every time.
         async with AsyncSession(max_bytes=10**9) as exact:  # A budget keeps exact counts.
-            reference = await exact.get(url)
+            reference = await exact.get(url, **done)
         async with AsyncSession() as session:
-            counted = await session.get(url)  # A fresh context: the page's own count.
-            again = await session.get(url)  # Its tab again: Network events count.
+            counted = await session.get(url, **done)  # A fresh context: the page's own count.
+            again = await session.get(url, **done)  # Its tab again: Network events count.
         assert reference.transferred > len(reference.content)
         # The page counts each file's body and, as Chrome reports it, 300 bytes of headers.
         assert len(counted.content) < counted.transferred <= 3 * reference.transferred

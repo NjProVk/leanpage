@@ -132,6 +132,7 @@ class _Probe:
         self.other = f"http://localhost:{port}"
         self.session = AsyncSession(cookies={"leanpage_probe": "1"}, timeout=20)
         self.session._engine = self.engine
+        self.session._pinned = True  # Headers are the same in a browser without images.
         self.engine.sessions.add(self.session)
         return self
 

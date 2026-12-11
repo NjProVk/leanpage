@@ -650,10 +650,10 @@ class Engine:
             deny = {"behavior": "deny", "browserContextId": context}
             await asyncio.gather(cdp.send("Browser.setDownloadBehavior", deny), tab.create())
             # What every request's tab needs once: done now, its renderer started meanwhile.
+            # Not the Network domain: its first request is in a fresh context (Tab.fresh).
             await asyncio.gather(
                 tab._send("Page.enable"),
                 tab._send("Page.setLifecycleEventsEnabled", {"enabled": True}),
-                tab._without_service_workers(),
             )
             tab._applied = {"page": True}
         except (LeanpageError, TimeoutError, OSError) as exc:
