@@ -1261,9 +1261,9 @@ class Tab:
     async def refresh(self, url: str) -> bool:
         """Ready a tab that still holds its last page for a request to `url`, without the
         trip through about:blank: the page stops loading, what the next page could read of
-        it is cleared, and the navigation replaces the rest. A page at that very address is
-        emptied first: the request would otherwise be a reload, or a jump within the page.
-        False when the page does not answer: the tab is of no use then."""
+        it is cleared, and the navigation replaces the rest. The same address again is a new
+        load all the same; only one with a fragment would be a jump within the page, so that
+        page is emptied first. False when the page does not answer: the tab is of no use."""
         tell = {"expression": f"{_FORGET}; location.href", "returnByValue": True}
         outcomes = await asyncio.gather(
             self._send("Page.stopLoading", timeout=2),
@@ -1279,7 +1279,7 @@ class Tab:
                 raise outcome
         told = outcomes[1]
         here = told.get("result", {}).get("value") if isinstance(told, dict) else None
-        if isinstance(here, str) and "#" not in url and _address(here) != _address(url):
+        if isinstance(here, str) and not ("#" in url and _address(here) == _address(url)):
             return True
         try:
             await self.empty()
