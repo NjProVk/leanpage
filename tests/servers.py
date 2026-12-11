@@ -226,6 +226,12 @@ i.onerror = () => document.title = 'no image';</script></body></html>"""
             return _response(200, page, [html])
         if path == "/hiding.css":
             return _response(200, b".gone { display: none }", [("Content-Type", "text/css")])
+        if path == "/pick":  # A button that counts its clicks.
+            page = b"""<!doctype html><html><body><button class="pick">Pick</button>
+<p id="out">0</p><script>let clicks = 0;
+document.querySelector('.pick').addEventListener('click',
+  () => document.getElementById('out').textContent = ++clicks);</script></body></html>"""
+            return _response(200, page, [html])
         if path == "/to-hidden":
             page = b"""<!doctype html><html><body><a id="go" href="/hidden">go</a></body></html>"""
             return _response(200, page, [html])

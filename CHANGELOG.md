@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A click, hover or typing into an element that the page replaced right after it was found,
+  as a list of suggestions does while they arrive, failed with "Node is detached from
+  document". The selector is now asked again, a few times over a quarter of a second.
+
 ## 0.10.0
 
 ### Added

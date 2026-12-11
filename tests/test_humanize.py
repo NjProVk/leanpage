@@ -13,6 +13,7 @@ import pytest
 
 from helpers import TEMP, Served, run
 from leanpage import AsyncSession, Session, human
+from leanpage.errors import ProtocolError
 
 # The motion model, without a browser.
 
@@ -330,5 +331,32 @@ def test_the_first_humanized_click_travels_even_onto_a_huge_target():
             async with await session.open(origin.url("/cover")) as page:
                 await page.click("#cover")
                 assert await page.evaluate("moves") >= 5
+
+    run(scenario)
+
+
+def test_a_click_finds_the_element_a_page_put_in_its_place(monkeypatch):
+    # A list redrawn while it fills, as suggestions are: the element found first can be
+    # gone before the mouse goes to it. As Chromium then answers, the first look fails;
+    # the selector is asked again and the new element is clicked.
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/pick")) as page:
+                real = type(page)._point
+                looks = []
+
+                async def replaced_once(self, *args, **kwargs):
+                    looks.append(1)
+                    if len(looks) % 2:
+                        detached = {"code": -32000, "message": "Node is detached from document"}
+                        raise ProtocolError("DOM.scrollIntoViewIfNeeded", detached)
+                    return await real(self, *args, **kwargs)
+
+                monkeypatch.setattr(type(page), "_point", replaced_once)
+                await page.click(".pick")
+                page.humanize = True
+                await page.click(".pick")
+                assert await page.text("#out") == "2"
+                assert len(looks) >= 4, "each click looked again"
 
     run(scenario)

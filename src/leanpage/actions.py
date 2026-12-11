@@ -526,11 +526,7 @@ class Actions:
         # A person's hand follows an element that moved while it travelled: a scroll that
         # was still running, content that appeared above it. Looked at again on arrival.
         for _ in range(3 if like_a_person else 1):
-            group = f"leanpage-{next(_groups)}"
-            try:
-                x, y, quad = await self._point(selector, group, like_a_person, expression)
-            finally:
-                await self._release(group)
+            x, y, quad = await self._located(selector, like_a_person, expression)
             if not like_a_person:
                 await human.jump(self._input, state, x, y)
                 return
@@ -538,6 +534,22 @@ class Actions:
                 return
             width = max(quad[0::2]) - min(quad[0::2])
             await human.glide(self._input, state, x, y, width, await self._view())
+
+    async def _located(self, selector: str, like_a_person: bool, expression=None):
+        """`_point`, asked again when the page put a new element in the found one's place
+        meanwhile, as a list of suggestions does while they arrive."""
+        for attempt in range(5):
+            group = f"leanpage-{next(_groups)}"
+            try:
+                return await self._point(selector, group, like_a_person, expression)
+            except ProtocolError as error:
+                gone = ("detached", "could not compute")
+                if attempt == 4 or not any(word in str(error).lower() for word in gone):
+                    raise
+            finally:
+                await self._release(group)
+            await asyncio.sleep(0.05)
+        raise AssertionError("unreachable")
 
     async def _release(self, group: str) -> None:
         try:
