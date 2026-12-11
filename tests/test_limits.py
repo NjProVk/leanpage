@@ -166,3 +166,46 @@ def test_an_adaptive_limit_follows_the_memory_left():
         assert not engine_module.options().adaptive
     finally:
         engine_module._options = saved
+
+
+def test_an_adaptive_limit_follows_the_cpu():
+    import asyncio
+    from dataclasses import replace
+
+    from leanpage import engine as engine_module
+
+    async def scenario():
+        async def settle():
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+        engine = engine_module.Engine(asyncio.get_running_loop())
+        engine.options = replace(engine.options, max_pages=4, adaptive=True)
+        engine._capacity = 4
+        engine.slots = engine_module._Slots(4, engine._returned)
+        plenty = (8 << 30, 16 << 30)
+        engine.waiting = 3
+        engine._adjust(plenty, busy=0.9)
+        assert engine.max_pages == 4, "no tab added while the CPU is nearly full"
+        engine._adjust(plenty, busy=0.5, browser=0.95)
+        assert engine.max_pages == 4, "nor while the browser process is the busy one"
+        for _ in range(engine_module._BROWSER_CALM_LOOKS - 1):
+            engine._adjust(plenty, busy=0.5, browser=0.3)
+        assert engine.max_pages == 4, "nor for a few looks after it was"
+        engine._adjust(plenty, busy=0.5, browser=0.3)
+        assert engine.max_pages == 5
+        for _ in range(2):
+            engine._adjust(plenty, busy=0.99)
+        await settle()
+        assert engine.max_pages == 5, "a moment of full CPU is not enough"
+        engine._adjust(plenty, busy=0.99)
+        await settle()
+        assert engine.max_pages == 4, "three looks in a row are"
+        for _ in range(12):
+            engine._adjust(plenty, busy=1.0)
+            await settle()
+        assert engine.max_pages == 2, "down to half the start, not below"
+        engine._adjust(plenty, busy=0.2)
+        assert engine.max_pages == 3, "and up again once the CPU is free"
+
+    asyncio.run(scenario())

@@ -293,7 +293,15 @@ _MEASURABLE = sys.platform == "win32" or sys.platform.startswith("linux")
 # time, so that a page kept open for hours does not hold up requests again and again.
 _LONGEST_PAUSE = 3600.0
 
-_ADAPT_EVERY = 1.0  # Seconds between looks at the memory, with max_pages="auto".
+_ADAPT_EVERY = 1.0  # Seconds between looks at the memory and CPU, with max_pages="auto".
+# max_pages="auto" and the CPU: busy above _CPU_FULL for _CPU_HOT_LOOKS looks in a row, a tab
+# is taken away, down to half the start; a tab is added only while the CPU is below _CPU_ROOM
+# and the browser process, which does its work on one core, uses less than _BROWSER_FULL.
+_CPU_FULL = 0.95
+_CPU_HOT_LOOKS = 3
+_CPU_ROOM = 0.85
+_BROWSER_FULL = 0.85
+_BROWSER_CALM_LOOKS = 5  # A busy browser holds new tabs back for this many looks after it.
 
 
 class _Slots(asyncio.Semaphore):
@@ -357,6 +365,13 @@ class Engine:
         self._next_try = 0.0
         self._shrinking: asyncio.Task | None = None  # max_pages="auto" taking a slot away.
         self._adapting: asyncio.Task | None = None
+        # max_pages="auto": the CPU in use (0 to 1) and the browser process's cores, as last
+        # seen; the looks in a row the CPU was full; whether a busy browser was mentioned.
+        self.cpu_busy: float | None = None
+        self.browser_cpu: float | None = None
+        self._hot = 0
+        self._browser_hot = 0  # Looks left before a tab may be added after a busy browser.
+        self._told_busy = False
 
     @property
     def alive(self) -> bool:
@@ -388,30 +403,67 @@ class Engine:
         if not task.cancelled():
             task.exception()
 
-    def _adjust(self, left: tuple[int, int] | None) -> None:
-        """One look at the memory left, for max_pages="auto"."""
-        if left is None or not (self.in_use or self.waiting):
+    def _adjust(
+        self,
+        left: tuple[int, int] | None,
+        busy: float | None = None,
+        browser: float | None = None,
+    ) -> None:
+        """One look at the memory and the CPU, for max_pages="auto"."""
+        if not (self.in_use or self.waiting):
+            self._hot = 0
             return
-        available, total = left
+        self._hot = self._hot + 1 if busy is not None and busy >= _CPU_FULL else 0
         tab = TAB_MB << 20
-        if available < max(2 * tab, total // 10):
+        if left is not None and left[0] < max(2 * tab, left[1] // 10):
             if self._capacity > 1:
                 self._shrink()
-        elif (
+            return
+        if self._hot >= _CPU_HOT_LOOKS:
+            self._hot = 0
+            # The machine has no CPU to spare, whoever uses it: fewer pages at once each
+            # finish sooner, and fewer of them run into their timeout.
+            if self._capacity > max(2, self.options.max_pages // 2):
+                self._shrink()
+            return
+        if browser is not None and browser >= _BROWSER_FULL:
+            self._browser_hot = _BROWSER_CALM_LOOKS
+            if self.waiting and not self._told_busy:
+                self._told_busy = True
+                log.info(
+                    "The browser process is busy for most of a core: more tabs would wait "
+                    "inside it. A second browser helps: leanpage.configure(browsers=2)."
+                )
+        elif self._browser_hot:
+            self._browser_hot -= 1
+        if self._browser_hot:
+            return
+        if (
             self.waiting
-            and available > 4 * tab
+            and left is not None
+            and left[0] > 4 * tab
+            and (busy is None or busy < _CPU_ROOM)
             and self._capacity < 2 * self.options.max_pages
             and self._shrinking is None
         ):
             self._grow()
 
     async def _adapt(self) -> None:
-        from .limits import memory_left
+        from .limits import CpuMeter, memory_left
 
+        meter = None
         while True:
             await asyncio.sleep(_ADAPT_EVERY)
-            if self.alive:
-                self._adjust(await asyncio.to_thread(memory_left))
+            if not self.alive:
+                continue
+            chromium = self.chromium
+            pid = chromium.process.pid if chromium and chromium.process else None
+            if meter is None or meter.pid != pid:
+                meter = CpuMeter(pid)  # A new browser: its own counters, from now.
+                continue
+            left = await asyncio.to_thread(memory_left)
+            self.cpu_busy, self.browser_cpu = await asyncio.to_thread(meter.look)
+            self._adjust(left, self.cpu_busy, self.browser_cpu)
 
     @property
     def in_use(self) -> int:
@@ -853,6 +905,9 @@ class Engine:
             "tabs_created": self.tabs_created,
             "tabs_reused": self.tabs_reused,
             "memory_mb": None if self.memory is None else round(self.memory / 1048576),
+            # max_pages="auto" only: the CPU in use, 0 to 1, and the browser process's cores.
+            "cpu_busy": None if self.cpu_busy is None else round(self.cpu_busy, 2),
+            "browser_cpu": None if self.browser_cpu is None else round(self.browser_cpu, 2),
         }
 
 

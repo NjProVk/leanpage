@@ -139,12 +139,20 @@ limit; see [server.md](server.md#memory). Raise it while throughput grows and th
 has CPU and memory to spare.
 
 `max_pages="auto"` (or `LEANPAGE_MAX_PAGES=auto`) starts from that same figure and then
-follows the memory: once a second, while the browser is at work, it reads what is left (the
-container's limit and use on Linux, else the machine's) and takes a tab away when less than
-a tenth, or 500 MB, is free, and adds one, up to twice the start, while requests wait and
-memory allows. A tab taken away finishes its page first. `stats()` reports the limit as it
-is. Use it where the pages differ a lot in weight, so that heavy ones do not get the
-container killed and light ones do not leave the machine idle.
+follows the memory and the CPU: once a second, while the browser is at work, it reads what
+is left (the container's limit and use on Linux, else the machine's) and how busy the CPU
+was (the container's quota where one is set). It takes a tab away when less than a tenth of
+the memory, or 500 MB, is free, and when the CPU has been at 95% or more for three seconds,
+whoever uses it, down to half the start: on a machine without CPU to spare, fewer pages at
+once each finish sooner, and fewer run into their timeout. It adds one, up to twice the
+start, while requests wait, memory allows, the CPU is below 85% and the browser process is
+not the busy one: that process does its work on one core, and once it is busy for most of
+it, more tabs only wait inside it, and a second browser helps instead (a log line at INFO
+says so, once). A tab taken away finishes its page first. `stats()` reports the limit as it
+is, `cpu_busy` (0 to 1) and `browser_cpu` (the cores of the browser process; on Linux its
+main thread). Use it where the pages differ a lot in weight, or the machine is shared, so
+that heavy ones do not get the container killed and light ones do not leave it idle. The CPU
+is read on Linux and Windows.
 
 **browsers.** Start with 1. Consider a second browser when raising `max_pages` no longer
 raises throughput although the machine has CPU to spare, and the browser process (the `pid`

@@ -11,6 +11,7 @@ Linux without limits, the answer is the CPUs this process may run on.
 import math
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path("/sys/fs/cgroup")
@@ -179,3 +180,112 @@ def memory_left(root: Path | None = None, own: str | None = None) -> tuple[int, 
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
             return int(status.available), int(status.total)
     return None
+
+
+def _machine_cpu() -> tuple[float, float] | None:
+    """(busy CPU seconds, all CPU seconds) since boot, summed over CPUs; None if unknown."""
+    if sys.platform.startswith("linux"):
+        first = (_read(Path("/proc/stat")) or "").splitlines()[:1]
+        fields = first[0].split()[1:] if first and first[0].startswith("cpu ") else []
+        if len(fields) < 5:
+            return None
+        ticks = [int(value) for value in fields[:8] if value.isdigit()]
+        idle = ticks[3] + (ticks[4] if len(ticks) > 4 else 0)  # idle and iowait
+        hertz = os.sysconf("SC_CLK_TCK")
+        return (sum(ticks) - idle) / hertz, sum(ticks) / hertz
+    if sys.platform == "win32":
+        import ctypes
+
+        idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+        if not ctypes.windll.kernel32.GetSystemTimes(
+            ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+        ):
+            return None
+        every = (kernel.value + user.value) / 1e7  # Kernel time includes the idle time.
+        return every - idle.value / 1e7, every
+    return None
+
+
+def _cgroup_cpu() -> tuple[float, float] | None:
+    """(CPU seconds this cgroup used, CPUs its quota allows), on Linux with cgroup v2 and a
+    quota; None otherwise."""
+    if not sys.platform.startswith("linux"):
+        return None
+    own = _read(Path("/proc/self/cgroup")) or ""
+    path = next(
+        (line.split(":", 2)[2] for line in own.splitlines() if line.startswith("0::")), None
+    )
+    if path is None:
+        return None
+    quota, _memory = cgroup_limits()
+    if quota is None:
+        return None
+    stat = _read(ROOT / path.lstrip("/") / "cpu.stat") or ""
+    for line in stat.splitlines():
+        name, _, value = line.partition(" ")
+        if name == "usage_usec" and value.strip().isdigit():
+            return int(value) / 1e6, quota
+    return None
+
+
+def process_cpu(pid: int) -> float | None:
+    """CPU seconds a process has used, user and system; None where it cannot be read.
+
+    On Linux only its main thread counts: the browser process has more, and it is the main
+    one that runs out of a core first."""
+    if sys.platform.startswith("linux"):
+        text = _read(Path(f"/proc/{pid}/task/{pid}/stat")) or ""
+        fields = text.rsplit(")", 1)[-1].split()
+        if len(fields) < 13:
+            return None
+        return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    if sys.platform == "win32":
+        import ctypes
+
+        handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
+        if not handle:
+            return None
+        try:
+            times = [ctypes.c_ulonglong() for _ in range(4)]
+            if not ctypes.windll.kernel32.GetProcessTimes(
+                handle, *(ctypes.byref(value) for value in times)
+            ):
+                return None
+            return (times[2].value + times[3].value) / 1e7  # kernel + user, 100 ns units
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    return None
+
+
+class CpuMeter:
+    """How busy the CPU was since the last look: the machine's, or a container's against
+    its quota, and one process's (the browser's) in cores. None where the system does not
+    say."""
+
+    def __init__(self, pid: int | None = None):
+        self.pid = pid
+        self._clock = time.monotonic()
+        self._machine = _cgroup_cpu() or _machine_cpu()
+        self._process = process_cpu(pid) if pid else None
+
+    def look(self) -> tuple[float | None, float | None]:
+        """(share of the CPU in use, 0 to 1; cores the process used) since the last look."""
+        now = time.monotonic()
+        wall, self._clock = now - self._clock, now
+        machine = None
+        container = _cgroup_cpu()
+        current = container or _machine_cpu()
+        if current and self._machine and wall > 0:
+            if container:  # Seconds used against the seconds the quota allows.
+                machine = (current[0] - self._machine[0]) / (wall * current[1])
+            elif current[1] > self._machine[1]:
+                machine = (current[0] - self._machine[0]) / (current[1] - self._machine[1])
+        self._machine = current
+        process = None
+        if self.pid:
+            used = process_cpu(self.pid)
+            if used is not None and self._process is not None and wall > 0:
+                process = (used - self._process) / wall
+            self._process = used
+        clamp = None if machine is None else min(max(machine, 0.0), 1.0)
+        return clamp, process

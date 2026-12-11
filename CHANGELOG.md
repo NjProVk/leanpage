@@ -19,6 +19,10 @@
   30 sessions through 30 proxies went from 4.2 to 10.4 a second.
 - With `detect_blocks=True` a 429 is read at its response instead of being rendered and
   waited for.
+- `max_pages="auto"` follows the CPU as well as the memory: with the CPU full for three
+  seconds it takes tabs away, down to half the start, and it adds none while the CPU is
+  nearly full or the browser process is the busy one, which more tabs cannot help and a
+  second browser can. `stats()` reports `cpu_busy` and `browser_cpu`. Linux and Windows.
 - A new session's context is set up (downloads, cookies, permissions) while its first tab
   opens, its commands sent together, instead of one after another before it.
 - docs/scaling.md says how to set up a proxy checker: a session per proxy is bound by the
