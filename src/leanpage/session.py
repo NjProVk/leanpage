@@ -1207,7 +1207,16 @@ class AsyncSession:
             try:
                 async with compat.timeout(plan.timeout) as budget:
                     mark = clock()
-                    tab = await engine.checkout(context, lambda: Tab(cdp, context, proxy, self))
+                    # Status and raw requests stop at the response: nothing is drawn, and
+                    # a new tab for them needs no window.
+                    drawn = plan.mode not in EARLY
+                    make = lambda: Tab(cdp, context, proxy, self, hidden=not drawn)  # noqa: E731
+                    tab = await engine.checkout(context, make, drawn)
+                    # A tab that still holds its last page goes straight on from there.
+                    while tab.dirty and not await tab.refresh(plan.url):
+                        engine.discard(tab)  # That page does not answer: another tab.
+                        tab = None
+                        tab = await engine.checkout(context, make, drawn)
                     self._tabs.add(tab)
                     timings["reused_tab"] = tab.loads > 0
                     # Reading the browser's own User-Agent is part of its start, which no

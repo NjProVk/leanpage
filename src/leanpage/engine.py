@@ -12,7 +12,7 @@ from dataclasses import dataclass, field, replace
 
 from . import compat
 from .chromium import Chromium
-from .errors import BrowserClosedError, LeanpageError
+from .errors import BrowserClosedError, LeanpageError, ProtocolError
 from .limits import TAB_MB
 
 log = logging.getLogger("leanpage")
@@ -293,6 +293,11 @@ _MEASURABLE = sys.platform == "win32" or sys.platform.startswith("linux")
 # time, so that a page kept open for hours does not hold up requests again and again.
 _LONGEST_PAUSE = 3600.0
 
+# A tab given back keeps its page this long (seconds): a request of its context that comes
+# sooner navigates it straight on, without the trip through about:blank. One nobody came for
+# is emptied then, in the background.
+_EMPTY_AFTER = 0.1
+
 _ADAPT_EVERY = 1.0  # Seconds between looks at the memory and CPU, with max_pages="auto".
 # max_pages="auto" and the CPU: busy above _CPU_FULL for _CPU_HOT_LOOKS looks in a row, a tab
 # is taken away, down to half the start; a tab is added only while the CPU is below _CPU_ROOM
@@ -342,6 +347,9 @@ class Engine:
         self.emptying: dict[str, list[asyncio.Future]] = {}
         self._reaper: asyncio.TimerHandle | None = None
         self._identity: asyncio.Task | None = None
+        # A blank tab that lets Chrome make tabs outside any window (see _create_hidden).
+        self._anchor: str | None = None
+        self._anchoring = asyncio.Lock()
         # mode="http": the headers this Chrome sends, learnt when first needed (httpmode.py).
         self.http_templates: dict | None = None
         self.http_scripts: dict = {}  # fetch() by its shape: (request, preflight or None)
@@ -564,6 +572,7 @@ class Engine:
             self._adapting = None
         for tabs in self.parked.values():
             for tab in tabs:
+                tab.cancel_emptying()
                 tab.closed = True  # Gone with its Chromium; nothing to send.
         self.parked.clear()
         for futures in self.emptying.values():
@@ -572,6 +581,7 @@ class Engine:
                     handoff.set_result(None)
         self.emptying.clear()
         self.tabs = 0
+        self._anchor = None  # Goes with its Chromium.
         self.memory = None
         identity, self._identity = self._identity, None
         if identity is not None and not identity.done():
@@ -705,13 +715,22 @@ class Engine:
         if tab.cdp is self.cdp:  # A tab of an earlier Chromium was never counted here.
             self.tabs -= 1
 
-    async def checkout(self, context: str, make):
-        """A tab for this context: one that is parked for it, or a new one from `make()`."""
+    async def checkout(self, context: str, make, drawn: bool = True):
+        """A tab for this context: one that is parked for it, or a new one from `make()`.
+        A request that renders (`drawn`) never gets a hidden tab."""
         waiting = self.parked.get(context)
         while waiting:
-            tab = waiting.pop()  # The most recently used: the others may age out.
+            # The most recently used: the others may age out.
+            index = next(
+                (i for i in range(len(waiting) - 1, -1, -1) if not (drawn and waiting[i].hidden)),
+                None,
+            )
+            if index is None:
+                break
+            tab = waiting.pop(index)
             if not waiting:
                 self.parked.pop(context, None)
+            tab.cancel_emptying()  # Its page, if it still has one, is replaced by the next.
             if tab.reusable:
                 self.tabs_reused += 1
                 return tab
@@ -727,7 +746,9 @@ class Engine:
             except asyncio.CancelledError:
                 handoff.add_done_callback(self._unclaimed)  # Nobody is waiting for it now.
                 raise
-            if tab is not None and tab.reusable:
+            if tab is not None and tab.reusable and drawn and tab.hidden:
+                self._park(tab)  # Of no use to this request; maybe to the next.
+            elif tab is not None and tab.reusable:
                 self.tabs_reused += 1
                 return tab
         if self.tabs >= self._capacity:
@@ -736,18 +757,70 @@ class Engine:
         self.tabs += 1
         self.tabs_created += 1
         try:
-            await tab.create()
+            if tab.hidden:
+                await self._create_hidden(tab)
+            else:
+                await tab.create()
         except BaseException:
             self._gone(tab)
             spawn(tab.close())
             raise
         return tab
 
+    async def _create_hidden(self, tab) -> None:
+        """A tab outside any window. Chrome makes one only while some window is open: when
+        none is, a blank tab of the browser's own profile is opened, and kept while the
+        browser runs. A Chrome that makes none at all gets an ordinary tab."""
+        with contextlib.suppress(ProtocolError):
+            await tab.create()
+            return
+        if self._anchor is None and tab.cdp is self.cdp:
+            async with self._anchoring:
+                if self._anchor is None:
+                    made = await create(
+                        tab.cdp,
+                        "Target.createTarget",
+                        {"url": "about:blank", "background": True},
+                        lambda result: ("Target.closeTarget", {"targetId": result["targetId"]}),
+                    )
+                    self._anchor = made["targetId"]
+            with contextlib.suppress(ProtocolError):
+                await tab.create()
+                return
+        tab.hidden = False
+        await tab.create()
+
     def _park(self, tab) -> None:
         tab.idle_since = self.loop.time()
         self.parked.setdefault(tab.context, []).append(tab)
-        if self._reaper is None:
-            self._reaper = self.loop.call_later(self.options.tab_ttl, self._reap)
+        if tab.dirty:
+            tab.emptying = self.loop.call_later(_EMPTY_AFTER, self._empty_parked, tab)
+        due = tab.idle_since + self.options.tab_ttl
+        if self._reaper is None or self._reaper.when() > due:
+            if self._reaper is not None:
+                self._reaper.cancel()
+            self._reaper = self.loop.call_at(due, self._reap)
+
+    def _empty_parked(self, tab) -> None:
+        """Nobody came for this tab soon: its page goes, in the background, holding no slot.
+        A request of its context meanwhile waits for it, as for one being emptied."""
+        tab.emptying = None
+        tabs = self.parked.get(tab.context)
+        if not tabs or tab not in tabs:
+            return
+        tabs.remove(tab)
+        if not tabs:
+            del self.parked[tab.context]
+        handoff = self.loop.create_future()
+        self.emptying.setdefault(tab.context, []).append(handoff)
+        task = asyncio.ensure_future(self._settle(tab, handoff))
+        self.closing.add(task)
+        task.add_done_callback(self._emptied)
+
+    def discard(self, tab) -> None:
+        """Close a tab a request took but cannot use; the request keeps its slot."""
+        self._gone(tab)
+        spawn(tab.close())
 
     def _unclaimed(self, handoff: asyncio.Future) -> None:
         tab = None if handoff.cancelled() else handoff.result()
@@ -776,17 +849,19 @@ class Engine:
         spawn(oldest.close())
 
     def give_back(self, tab, reusable: bool) -> None:
-        """A request is over. Its slot is free once the tab is emptied or closed."""
-        handoff = None
+        """A request is over. A tab worth keeping is parked with its page, and its slot is
+        free at once; any other is closed, and its slot is free once it is."""
         # When other sessions are queued and this one is not, its tab would be pushed out
         # by the next request anyway: closing it now saves emptying it first.
         crowded = self.waiting and tab.key not in self.wanted
         if reusable and not crowded and self._keeps(tab):
-            # Announced before this function returns: the caller's very next request must
-            # already see that a tab is on its way back.
-            handoff = self.loop.create_future()
-            self.emptying.setdefault(tab.context, []).append(handoff)
-        task = asyncio.ensure_future(self._settle(tab, handoff))
+            # Parked before this function returns: the caller's very next request must
+            # already find it.
+            tab.rest()
+            self._park(tab)
+            self.slots.release()
+            return
+        task = asyncio.ensure_future(self._settle(tab, None))
         self.closing.add(task)
         task.add_done_callback(self._dismissed)
 
@@ -857,6 +932,11 @@ class Engine:
     def _dismissed(self, task: asyncio.Task) -> None:
         self.closing.discard(task)
         self.slots.release()
+        if not task.cancelled():
+            task.exception()
+
+    def _emptied(self, task: asyncio.Task) -> None:
+        self.closing.discard(task)  # A parked tab held no slot while it was emptied.
         if not task.cancelled():
             task.exception()
 
