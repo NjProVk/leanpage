@@ -1,5 +1,45 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `configure(imageless=True)` (or `LEANPAGE_IMAGELESS=1`): a session whose first request is
+  in fast mode, which blocks images and web fonts anyway, gets a browser where pages never
+  request them, instead of stopping each one in Fetch with a pause and a round trip, about
+  1 ms of CPU each. On a page with 30 images a check took 21% less CPU. What a page sees
+  differs: such an image stays incomplete, with no load or error event. A session that
+  needs images later (full mode, a screenshot, a PDF, `visible`, `scroll`, `open()`) moves
+  once to an ordinary browser, its cookies carried over: a second browser. Off by default.
+- `LEANPAGE_EXPERIMENTAL_SPREAD=1` (or `configure(experimental_spread=True)`):
+  `browsers="auto"`, `linger=5` and `imageless` become the defaults, for a proxy checker that
+  opens a session per proxy. Experimental, off by default. On the checker of
+  docs/scaling.md, 30 checks at once: 10.6 checks a second with the defaults, 26.3 with it.
+
+### Changed
+
+- Fewer DevTools commands per page. The first page of a context where nothing has loaded yet
+  runs without the Network domain: no service worker can answer there, and the page's events
+  for every request are not sent; addresses to block stop in Fetch, only when the page asks
+  for one. Its `transferred` is then the page's own count (each file's body plus 300 bytes of
+  headers, 0 for a file of another site that does not allow timing); a session with
+  `max_bytes` still counts exactly. No empty list of blocked addresses is sent, disposing a
+  context closes its tabs without a command each, and `wait_for` reads the page in the same
+  call. On the proxy checker of docs/scaling.md a check took 6.5% less CPU (139 to 130 ms).
+- `timezone`, `locale` and `geo` set to `"auto"`: the location service is asked while the
+  context and the tab are made, when free tabs outnumber the requests about to want one;
+  otherwise first, as before. It is asked without the session's browser context, so the
+  session's cookies are neither sent there nor set by it. With a service 300 ms away and 4
+  checks at once, the median check went from 813 to 652 ms.
+- `browsers="auto"` and `max_pages="auto"` measure the CPU on the cores this process may use
+  (its affinity, as `taskset` or a container's cpuset sets it), not the whole machine;
+  `browsers="auto"` also counts a cgroup's CPU quota.
+
+### Fixed
+
+- spare_contexts made their tab with the Network domain on, which a fresh context does not
+  need.
+
 ## 0.11.0
 
 ### Added

@@ -352,7 +352,12 @@ session.stats()
 ```
 
 In fast and full mode it is the document with the scripts, styles and data the page loaded,
-counted from Chrome's own network events; cross-site frames and workers are not in it. In raw
+counted from Chrome's own network events; cross-site frames and workers are not in it. The
+first page of a session's context, one where nothing has loaded yet, runs without those
+events: it saves a stream of them for every request of the page. Its count is the page's own
+(Resource Timing): each file's compressed body plus 300 bytes for its headers, as Chrome
+reports it, and 0 for a file of another site that does not allow timing
+(`Timing-Allow-Origin`). A session with `max_bytes` always counts exactly. In raw
 and status mode it is the headers and the body's declared length; in http mode what curl
 received. Every attempt that got an answer counts, retries included.
 

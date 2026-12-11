@@ -20,6 +20,8 @@ leanpage.configure(
 | `browsers` | `LEANPAGE_BROWSERS` | 1 | Chromium processes per event loop; `"auto"` adds them as needed, up to half the cores and at most 4. |
 | `linger` | `LEANPAGE_LINGER` | 0 | Seconds a browser stays after its last session closed, for the next session to use. |
 | `spare_contexts` | `LEANPAGE_SPARE_CONTEXTS` | 0 | Browser contexts made ahead, each with a tab, for sessions with a proxy. |
+| `imageless` | `LEANPAGE_IMAGELESS` | off | Fast-mode sessions get a browser whose pages never request images or web fonts. |
+| `experimental_spread` | `LEANPAGE_EXPERIMENTAL_SPREAD` | off | Experimental: `browsers="auto"`, `linger=5` and `imageless`, unless given. |
 | `recycle_after` | `LEANPAGE_RECYCLE_AFTER` | off | Page loads after which a browser is replaced. |
 | `max_memory_mb` | `LEANPAGE_MAX_MEMORY_MB` | off | Memory of a browser's processes, in MB, above which it is replaced. Linux and Windows. |
 | `recycle_wait` | `LEANPAGE_RECYCLE_WAIT` | 60 | Seconds a replacement waits for busy tabs before it is put off. |
@@ -216,6 +218,18 @@ leanpage.configure(browsers="auto", linger=5)  # or browsers=4, max_pages=10
 `browsers="auto"` starts at one browser and adds more under load, so a short burst is faster
 with a fixed number. `linger` keeps a browser between waves of checks, which otherwise start
 Chromium anew each time the last session of a wave closes.
+
+`imageless=True` gives sessions whose first request is in fast mode a browser where pages
+never request images or web fonts. Fast mode blocks them anyway, but each one otherwise stops
+in Fetch with a pause and a round trip, about 1 ms of CPU over all processes. On the checker
+above, whose page has four images, a check took 127 ms of CPU instead of 130; on a page with
+30 images, 21% less. A page can tell: such an image stays incomplete, with no load or error
+event, where a blocked one fails. A session that later needs images (full mode, a screenshot,
+a PDF, `visible`, `scroll`, `open()`) moves once to an ordinary browser, its cookies carried
+over; with such sessions there are two browsers.
+
+`LEANPAGE_EXPERIMENTAL_SPREAD=1` turns on `browsers="auto"`, `linger=5` and `imageless`
+together, to try on a server; whatever is set explicitly wins.
 
 `spare_contexts=N` makes N contexts with a tab ahead of time, each used by one session only.
 Their traffic goes through leanpage's relay on this machine, which logs in to the proxy
