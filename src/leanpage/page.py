@@ -1155,6 +1155,12 @@ async def _frame_by_selector(page, scope, selector: str) -> AsyncFrame | None:
     frame_id = node.get("frameId")
     if not frame_id:
         return None  # Not attached yet.
+    if frame_id not in page._frames:
+        # Its name and address come with its first document, which may be still to come:
+        # until then the frame tree tells them.
+        await _frame_parents(page)
+        if frame_id not in page._frames:
+            return None  # Not in the tree yet.
     session = await page._remote_session(frame_id)
     if session is None:
         session = scope._session if isinstance(scope, AsyncFrame) else page.session_id

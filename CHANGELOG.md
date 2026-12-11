@@ -64,6 +64,8 @@
 - A click, hover or typing into an element that the page replaced right after it was found,
   as a list of suggestions does while they arrive, failed with "Node is detached from
   document". The selector is now asked again, a few times over a quarter of a second.
+- `page.frame(selector)` could return a frame whose document had not come yet with an empty
+  `name` and `url`; they are read from the frame tree now.
 
 ## 0.10.0
 

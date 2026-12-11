@@ -507,6 +507,10 @@ addEventListener('pointermove', e => {
 <iframe id="box" src="/tall" style="position:absolute;left:400px;top:100px;border:0"
   width="400" height="300"></iframe><div style="height:1200px"></div></body></html>"""
             return _response(200, page, [html])
+        if path == "/slow-frame":  # A frame whose document comes long after the page's.
+            page = b"""<!doctype html><html><body>
+<iframe name="slow" src="/delay/1500/inner"></iframe></body></html>"""
+            return _response(200, page, [html])
         if path == "/inner":
             page = b"""<!doctype html><html><head><title>Inner</title></head>
 <body style="margin:0"><input id="field"><button id="press"

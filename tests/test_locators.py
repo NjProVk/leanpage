@@ -172,6 +172,18 @@ def test_frames_are_found_by_any_selector():
     run(scenario)
 
 
+def test_a_frame_found_before_its_document_has_come_knows_its_name():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/slow-frame")) as page:
+                frame = await page.frame("iframe")
+                assert frame.name == "slow"
+                await frame.wait_for("#said")
+                assert frame.url.endswith("/delay/1500/inner")
+
+    run(scenario)
+
+
 def test_text_in_scripts_and_styles_is_not_page_text():
     async def scenario(origin):
         async with AsyncSession() as session:
