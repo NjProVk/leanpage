@@ -198,6 +198,11 @@ self.addEventListener('fetch', event => event.respondWith(
         if path == "/data.json":
             items = b'{"items": ["first", "second", "third"]}'
             return _response(200, items, [("Content-Type", "application/json")])
+        if path == "/polling":  # Asks for /data.json again and again for as long as it runs.
+            page = b"""<!doctype html><html><body><p>polling</p><script>let n = 0;
+(async () => { for (;;) { try { await fetch('/data.json?' + n++) } catch (error) {} } })();
+</script></body></html>"""
+            return _response(200, page, [html])
         if path == "/pixel.png":
             return _response(200, PIXEL, [("Content-Type", "image/png")])
         if path == "/picture":

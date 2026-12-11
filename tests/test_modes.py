@@ -1,6 +1,7 @@
 """The four modes: fast and full pages, raw bytes, and the status code alone."""
 
 import asyncio
+import json
 import re
 import time
 from dataclasses import replace
@@ -326,6 +327,62 @@ def test_a_tab_is_reused_and_carries_nothing_over():
             # Dialogs are answered instead of freezing the tab.
             talkative = await session.get(origin.url("/alert"), timeout=10)
             assert talkative.complete and "after the dialogs" in talkative.text
+
+    run(scenario)
+
+
+def test_a_tab_that_goes_straight_on_takes_nothing_from_the_page_before(tmp_path):
+    """A reused tab goes from its last page straight to the next address. That page runs
+    until the next one replaces it: what it asks for meanwhile is no later request's."""
+
+    async def scenario(origin):
+        async with AsyncSession(mode="full") as session:
+            alone = await session.get(origin.url("/delay/400/tall"))
+            for round in range(3):
+                await session.get(origin.url("/polling"))
+                har = tmp_path / f"after-{round}.har"
+                after = await session.get(
+                    origin.url("/delay/400/tall"), capture="*/data.json*", har=har
+                )
+                assert after.timings["reused_tab"]
+                assert after.captured == [], "the page before was captured"
+                assert after.transferred < alone.transferred + 1500, "and counted"
+                entries = json.loads(har.read_text())["log"]["entries"]
+                assert not [e for e in entries if "data.json" in e["request"]["url"]]
+
+    run(scenario)
+
+
+def test_an_anchor_lets_a_chrome_make_tabs_outside_a_window_and_goes_with_them(monkeypatch):
+    """Status and raw tabs need no window. A Chrome that makes one only while some window
+    is open gets a blank tab for that, which goes once no tab outside a window is left."""
+    made = Tab.create
+
+    async def create(self):
+        if self.hidden and self.owner._engine._anchor is None:
+            raise ProtocolError("Target.createTarget", {"message": "No window to open it in"})
+        await made(self)
+
+    monkeypatch.setattr(Tab, "create", create)
+
+    async def scenario(origin):
+        async with AsyncSession(mode="status") as session:
+            assert (await session.get(origin.url("/status/200"))).status_code == 200
+            engine = session._engine
+            anchor = engine._anchor
+            assert anchor is not None
+            assert [tab.hidden for tabs in engine.parked.values() for tab in tabs] == [True]
+            async with AsyncSession(mode="status") as other:
+                assert (await other.get(origin.url("/status/200"))).status_code == 200
+            await settle(engine)
+            assert engine._anchor == anchor, "kept while a tab outside a window is"
+            engine.options = replace(engine.options, tab_ttl=0.2)
+            await session.get(origin.url("/status/200"))
+            await asyncio.sleep(0.6)  # The last tab outside a window ages out.
+            await settle(engine)
+            assert engine.tabs == 0 and engine._anchor is None
+            targets = (await engine.cdp.send("Target.getTargets"))["targetInfos"]
+            assert anchor not in {target["targetId"] for target in targets}
 
     run(scenario)
 

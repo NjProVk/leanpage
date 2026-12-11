@@ -186,6 +186,9 @@ _NOT_REPLAYED = frozenset({"set-cookie", "content-encoding", "content-length", "
 # What the next page of a reused tab could read of the one before it. The tab's navigations
 # keep its browsing context group, so window.name would last across sites.
 _FORGET = "try { sessionStorage.clear() } catch (error) {} window.name = ''"
+# That page runs until the next one replaces it. Its timeouts and intervals (numbered
+# together, from 1) are cleared, so that it asks for less meanwhile.
+_QUIET = "try { for (let id = setTimeout(() => {}); id > 0; id--) clearTimeout(id) } catch (e) {}"
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
@@ -311,6 +314,7 @@ class Tab:
         self.frame = ""
         self.closed = False
         self.dirty = False  # Left about:blank; must be emptied before it is reused.
+        self.leftover = False  # Still runs the page of an earlier request (see `current`).
         self.idle_since = 0.0
         self.emptying: asyncio.TimerHandle | None = None  # Parked with its page: when it goes.
         self.changed = asyncio.Event()
@@ -364,6 +368,18 @@ class Tab:
     @property
     def reusable(self) -> bool:
         return not (self.closed or self.failure or self.cdp._closed)
+
+    @property
+    def current(self) -> bool:
+        """Whether what the tab's page asks for is this request's. Not while a page before
+        it, which the tab went straight on from (`refresh`), runs on: until this request's
+        document is shown, nothing that page asks for is captured, kept, counted or recorded."""
+        return not self.leftover or (self.ours is not None and self.ours in self.commits)
+
+    def _this_request(self, event: dict) -> bool:
+        """A request of this request's: any once its document is shown, and before that the
+        navigation itself, whose id is its document's."""
+        return self.current or event["requestId"] == event.get("loaderId")
 
     def rest(self) -> None:
         """The request is over; its page stays until the tab is emptied or used again."""
@@ -430,6 +446,8 @@ class Tab:
         request = event.get("requestId", "")
         if request in self._served:
             return  # Answered from memory: nothing came over the network.
+        if not self.current:
+            return  # The page before: a document's own bytes come once it is shown.
         counted = self._bytes.get(request, 0)
         if "response" in event:  # responseReceived: the headers so far.
             self._bytes[request] = max(counted, event["response"].get("encodedDataLength", 0))
@@ -499,7 +517,9 @@ class Tab:
         self.loads += 1
         if self.har is not None:
             self.har.close()
-        self.har = HarRecorder(self.cdp, self.session) if plan.har else None
+        self.har = (
+            HarRecorder(self.cdp, self.session, keep=self._this_request) if plan.har else None
+        )
         self.changed.clear()
         auth = self.proxy is not None and self.proxy.http_login
         override = dict(identity or {})
@@ -699,7 +719,7 @@ class Tab:
                         self.final_url = event["request"]["url"]
                         self.answered = True
                         self.changed.set()
-                elif not top and status:
+                elif not top and status and self.current:
                     if plan.capture:
                         await self._capture(event, status)
                     if plan.static_cache is not None and kind in CACHED:
@@ -1261,10 +1281,11 @@ class Tab:
     async def refresh(self, url: str) -> bool:
         """Ready a tab that still holds its last page for a request to `url`, without the
         trip through about:blank: the page stops loading, what the next page could read of
-        it is cleared, and the navigation replaces the rest. The same address again is a new
-        load all the same; only one with a fragment would be a jump within the page, so that
-        page is emptied first. False when the page does not answer: the tab is of no use."""
-        tell = {"expression": f"{_FORGET}; location.href", "returnByValue": True}
+        it is cleared, its timers too, and the navigation replaces the rest. The same address
+        again is a new load all the same; only one with a fragment would be a jump within the
+        page, so that page is emptied first. False when the page does not answer: the tab is
+        of no use."""
+        tell = {"expression": f"{_FORGET}; {_QUIET}; location.href", "returnByValue": True}
         outcomes = await asyncio.gather(
             self._send("Page.stopLoading", timeout=2),
             self._send("Runtime.evaluate", tell, timeout=2),
@@ -1280,6 +1301,7 @@ class Tab:
         told = outcomes[1]
         here = told.get("result", {}).get("value") if isinstance(told, dict) else None
         if isinstance(here, str) and not ("#" in url and _address(here) == _address(url)):
+            self.leftover = True
             return True
         try:
             await self.empty()
@@ -1311,7 +1333,7 @@ class Tab:
                         if "load" in self.reached.get(loader, ()):
                             break
                         await self.changed.wait()
-            self.dirty = False
+            self.dirty = self.leftover = False
 
     async def close(self) -> None:
         self.closed = True

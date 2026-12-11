@@ -350,6 +350,7 @@ class Engine:
         # A blank tab that lets Chrome make tabs outside any window (see _create_hidden).
         self._anchor: str | None = None
         self._anchoring = asyncio.Lock()
+        self._hidden: set = set()  # Tabs outside a window, made or being made.
         # mode="http": the headers this Chrome sends, learnt when first needed (httpmode.py).
         self.http_templates: dict | None = None
         self.http_scripts: dict = {}  # fetch() by its shape: (request, preflight or None)
@@ -581,7 +582,12 @@ class Engine:
                     handoff.set_result(None)
         self.emptying.clear()
         self.tabs = 0
-        self._anchor = None  # Goes with its Chromium.
+        self._hidden.clear()
+        anchor, self._anchor = self._anchor, None
+        if anchor is not None and self.cdp is not None and not self.cdp._closed:
+            # A browser that runs elsewhere keeps its tabs when we go: this one is ours.
+            with contextlib.suppress(LeanpageError, TimeoutError):
+                await self.cdp.send("Target.closeTarget", {"targetId": anchor}, timeout=2)
         self.memory = None
         identity, self._identity = self._identity, None
         if identity is not None and not identity.done():
@@ -714,6 +720,17 @@ class Engine:
     def _gone(self, tab) -> None:
         if tab.cdp is self.cdp:  # A tab of an earlier Chromium was never counted here.
             self.tabs -= 1
+        if tab in self._hidden:
+            self._hidden.discard(tab)
+            self._drop_anchor()
+
+    def _drop_anchor(self) -> None:
+        """The anchor goes with the last tab outside a window: until the next, it would only
+        hold a renderer's memory."""
+        if self._hidden or self._anchor is None or self.cdp is None or self.cdp._closed:
+            return
+        anchor, self._anchor = self._anchor, None
+        spawn(self.cdp.send("Target.closeTarget", {"targetId": anchor}, timeout=5))
 
     async def checkout(self, context: str, make, drawn: bool = True):
         """A tab for this context: one that is parked for it, or a new one from `make()`.
@@ -769,8 +786,9 @@ class Engine:
 
     async def _create_hidden(self, tab) -> None:
         """A tab outside any window. Chrome makes one only while some window is open: when
-        none is, a blank tab of the browser's own profile is opened, and kept while the
-        browser runs. A Chrome that makes none at all gets an ordinary tab."""
+        none is, a blank tab of the browser's own profile is opened, and kept while any tab
+        outside a window is. A Chrome that makes none at all gets an ordinary tab."""
+        self._hidden.add(tab)  # From now on: the anchor stays while this tab is made.
         with contextlib.suppress(ProtocolError):
             await tab.create()
             return
@@ -788,6 +806,8 @@ class Engine:
                 await tab.create()
                 return
         tab.hidden = False
+        self._hidden.discard(tab)
+        self._drop_anchor()
         await tab.create()
 
     def _park(self, tab) -> None:
