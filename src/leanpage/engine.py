@@ -430,6 +430,7 @@ class Engine:
         self.generation = 0  # Counts Chromium starts; contexts of an older one are gone.
         self.pages = 0  # Page loads started, for stats().
         self.waiting = 0  # Requests queued for a tab.
+        self.placing = 0  # Requests looking their proxy's place up (see Session._load).
         # The same queue by session and proxy: whose tab is worth keeping, whose is not.
         self.wanted: Counter = Counter()
         self.tabs = 0  # Tabs that exist in this Chromium: loading and parked.

@@ -1154,7 +1154,11 @@ class AsyncSession:
                     # only the tab's settings need the answer.
                     placing = asyncio.ensure_future(self._located(engine, plan, proxy))
                     placing.add_done_callback(_retrieved)
-                    response = await self._load(engine, plan, proxy, placing)
+                    engine.placing += 1
+                    try:
+                        response = await self._load(engine, plan, proxy, placing)
+                    finally:
+                        engine.placing -= 1
                 else:
                     located = await self._located(engine, plan, proxy)
                     response = await self._load(engine, located, proxy)
@@ -1233,10 +1237,14 @@ class AsyncSession:
     ) -> Response:
         """Load `plan` in a tab. `placing`, when given, is the plan with the proxy's place,
         still being looked up: awaited before the tab is set up, its wait not counted."""
-        if placing is not None and (engine.slots.locked() or engine.http_templates is None):
-            # No tab is free: one taken now would wait for the answer while others wait
-            # for a tab. Nor before this browser's headers are known: learning them takes a
-            # tab. The place first, then the tab, as without the lookup alongside.
+        free = engine.slots._value
+        if placing is not None and (
+            free <= engine.waiting + engine.placing - 1 or engine.http_templates is None
+        ):
+            # Not more free tabs than requests about to want one (queued, or looking their
+            # place up as this one does): a tab taken now would wait for the answer while
+            # others wait for a tab. Nor before this browser's headers are known: learning
+            # them takes a tab. The place first, then the tab, as without the lookup.
             plan, placing = await placing, None
         clock = time.perf_counter
         mark = clock()
