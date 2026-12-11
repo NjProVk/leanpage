@@ -588,7 +588,7 @@ class Engine:
         from .relay import Relay
         from .tab import Tab
 
-        relay, tab = Relay(None), None
+        relay, tab, context = Relay(None), None, None
         try:
             address = await relay.start()
             made = await create(
@@ -613,6 +613,9 @@ class Engine:
             tab._applied = {"page": True}
         except (LeanpageError, TimeoutError, OSError) as exc:
             log.debug("A spare context could not be made: %r", exc)
+            if context is not None and not cdp._closed:  # Its tab goes with it.
+                dispose = {"browserContextId": context}
+                spawn(cdp.send("Target.disposeBrowserContext", dispose, timeout=5))
             await relay.close()
             return
         finally:
