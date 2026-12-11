@@ -174,8 +174,10 @@ class ProcessTree:
             self._dying = [*self._dying, *self._open_members()]
             self._kernel.TerminateJobObject(self._job, 1)
         elif sys.platform != "win32" and self.pid is not None:
-            # Popen uses start_new_session, so this group belongs only to us.
-            with contextlib.suppress(ProcessLookupError):
+            # Popen uses start_new_session, so this group belongs only to us. macOS answers
+            # EPERM for a group whose processes have all exited but are not reaped yet:
+            # nothing is left to kill then, and `reap` collects them.
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(self.pid, signal.SIGKILL)
         self.pid = None
 
