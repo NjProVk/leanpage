@@ -36,6 +36,7 @@ from .auto import needs_rendering
 from .blocking import CONSENT, FAST_RESOURCES, TRACKERS, consent_cookies
 from .blocks import detect
 from .engine import Engine, create, engine_for_running_loop, spawn
+from .engine import options as engine_options
 from .errors import (
     BrowserClosedError,
     LeanpageError,
@@ -650,10 +651,13 @@ class AsyncSession:
         self._tabs: set[Tab] = set()
         self._http = HttpClients()  # mode="http": curl_cffi clients, made when first used.
         self._pages: set = set()  # Pages from open(), each holding a tab slot until closed.
-        self._ready_made: set[str] = set()
-        self._used: set[str] = (
-            set()
-        )  # Contexts a tab has navigated in (see Tab.fresh).  # Contexts from the engine's spares, behind the relay.
+        self._ready_made: set[str] = set()  # Contexts from the engine's spares, behind the relay.
+        self._used: set[str] = set()  # Contexts a tab has navigated in (see Tab.fresh).
+        self._moving = asyncio.Lock()  # Leaving a browser without images (_leave_imageless).
+        self._active = 0  # Requests under way, each on the engine it began with.
+        self._leaving: asyncio.Task | None = None  # Releasing the browser it moved from.
+        self._idle = asyncio.Event()
+        self._idle.set()
         self._closed = False
         self._closing: asyncio.Task | None = None
 
@@ -661,11 +665,12 @@ class AsyncSession:
         """The seed of the next page's or tab's mouse and keys, from the session's `seed`."""
         return None if self._seed is None else f"{self._seed}:{next(self._seeds)}"
 
-    def _attach(self) -> Engine:
+    def _attach(self, imageless: bool = False) -> Engine:
+        """The session's engine; the first call chooses it, `imageless` its kind."""
         if self._closed:
             raise BrowserClosedError("Session is closed; create a new one")
         if self._engine is None:
-            self._engine = engine_for_running_loop()
+            self._engine = engine_for_running_loop(imageless and engine_options().imageless)
             self._engine.sessions.add(self)
         elif self._engine.loop is not asyncio.get_running_loop():
             raise RuntimeError("Use an AsyncSession from one event loop only")
@@ -1110,11 +1115,21 @@ class AsyncSession:
         if (options.get("mode") or self._mode) == "auto":
             return await self._auto(method, url, retry=retry, retries=retries, **options)
         plan = self._plan(method.upper(), url, options)
+        engine = await self._engine_for(plan)
+        self._active += 1  # On this engine until it ends: a move waits for it.
+        self._idle.clear()
+        try:
+            return await self._attempts(engine, plan, retry, retries)
+        finally:
+            self._active -= 1
+            if not self._active:
+                self._idle.set()
+
+    async def _attempts(self, engine: Engine, plan: Plan, retry, retries) -> Response:
         chosen = _one_of("retry", retry, "retries", retries)
         policy = self._retry if chosen is None else Retry.of(chosen)
         repeatable = plan.method in policy.methods
         host = urlsplit(plan.url).hostname or ""
-        engine = self._attach()
         tried: list[Proxy] = []
         attempt = 0
         revived = False
@@ -1393,6 +1408,52 @@ class AsyncSession:
             else:
                 self._tabs.discard(tab)
                 engine.give_back(tab, reusable)
+
+    @staticmethod
+    def _imageless(plan: Plan | None) -> bool | None:
+        """True for a request that never needs images or web fonts: fast mode, both blocked,
+        nothing that looks at the page as a visitor sees it. False for one that needs an
+        ordinary browser (and for a live page, plan None); None where nothing is rendered."""
+        if plan is None:
+            return False
+        if plan.mode not in ("fast", "full"):
+            return None
+        return (
+            plan.mode == "fast"
+            and {"Image", "Font"} <= plan.blocked
+            and not (plan.screenshot or plan.pdf or plan.visible or plan.scroll or plan.collect)
+        )
+
+    async def _engine_for(self, plan: Plan | None) -> Engine:
+        """The engine for this request. A session's first request chooses its kind; a
+        session in a browser without images moves once to an ordinary one when a request
+        needs them."""
+        wanted = self._imageless(plan)
+        async with self._moving:  # A move under way ends first.
+            engine = self._engine
+            if engine is None:
+                return self._attach(bool(wanted))
+            if engine.imageless and wanted is False:
+                return await self._leave_imageless(engine)
+            return self._attach()
+
+    async def _leave_imageless(self, engine: Engine) -> Engine:
+        """Move to an ordinary browser: the session's requests there end first, cookies are
+        carried over as when a browser is replaced, and the contexts there are disposed."""
+        await self._idle.wait()
+        await self._snapshot()
+        cdp = engine.cdp
+        if cdp is not None and not cdp._closed and self._bound == engine.generation:
+            for context in tuple(self._contexts.values()):
+                self._dispose(engine, cdp, context)
+        self._contexts.clear()
+        relays, self._relays = tuple(self._relays.values()), {}
+        await asyncio.gather(*(relay.close() for relay in relays), return_exceptions=True)
+        self._engine = None
+        # In the background: a request cancelled now must not leave the engine behind;
+        # close() waits for it.
+        self._leaving = spawn(engine.release(self))
+        return self._attach(False)
 
     def _looks_up_alone(self) -> bool:
         """Whether a lookup of the proxy's place needs no tab: curl_cffi asks for it. One
@@ -1827,7 +1888,7 @@ class AsyncSession:
             raise ValueError("block_resources: Image, Media, Font, Stylesheet, Script, Other")
         if url is not None:
             url = self._address(url)
-        engine = self._attach()
+        engine = await self._engine_for(None)
         proxy = self._pool._pick() if self._pool else self._proxy
         persona = self._persona
         placed = None  # geolocation="auto": the proxy's coordinates.
@@ -2064,7 +2125,11 @@ class AsyncSession:
         Call it while your service starts, and the first request is as fast as the rest.
         With a proxy pool the context of the first proxy in turn is prepared.
         """
-        engine = self._attach()
+        try:
+            default = self._plan("GET", "http://127.0.0.1/", {})
+        except (ValueError, LeanpageError):
+            default = None
+        engine = self._attach(bool(self._imageless(default)))
         cdp = await engine.connect()
         proxy = self._pool._pick() if self._pool else self._proxy
         context = await self._context(engine, cdp, proxy)
@@ -2161,6 +2226,8 @@ class AsyncSession:
                 await self.save_state()
             except (LeanpageError, TimeoutError, OSError) as exc:
                 log.warning("Could not save the session state to %s: %r", self._state, exc)
+        if self._leaving is not None:  # The browser it moved from goes first.
+            await asyncio.gather(self._leaving, return_exceptions=True)
         engine = self._engine
         if engine is None:
             return

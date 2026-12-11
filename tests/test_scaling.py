@@ -55,7 +55,7 @@ def test_the_experimental_spread_switch(monkeypatch, configure):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("LEANPAGE_EXPERIMENTAL_SPREAD", "1")
     chosen = engine_module.Options()
-    assert chosen.spread and chosen.linger == 5.0
+    assert chosen.spread and chosen.linger == 5.0 and chosen.imageless
     assert chosen.browsers == engine_module._auto_browsers()
     monkeypatch.setenv("LEANPAGE_BROWSERS", "2")
     monkeypatch.setenv("LEANPAGE_LINGER", "1")
@@ -67,7 +67,12 @@ def test_the_experimental_spread_switch(monkeypatch, configure):
     assert chosen.spread and chosen.linger == 2.0
     configure(experimental_spread=False)
     chosen = engine_module.options()
-    assert (chosen.browsers, chosen.spread, chosen.linger) == (1, False, 0.0)
+    assert (chosen.browsers, chosen.spread, chosen.linger, chosen.imageless) == (
+        1,
+        False,
+        0.0,
+        False,
+    )
 
 
 def test_invalid_options_are_refused(configure):

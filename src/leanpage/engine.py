@@ -138,8 +138,8 @@ def _default_pages() -> int:
     return _env_count("LEANPAGE_MAX_PAGES") or default_pages()
 
 
-# LEANPAGE_EXPERIMENTAL_SPREAD=1 (or configure(experimental_spread=True)): browsers="auto"
-# and this linger become the defaults, for a proxy checker's session per proxy to try.
+# LEANPAGE_EXPERIMENTAL_SPREAD=1 (or configure(experimental_spread=True)): browsers="auto",
+# this linger and imageless become the defaults, for a proxy checker's session per proxy.
 _SPREAD_LINGER = 5.0
 
 
@@ -164,6 +164,11 @@ def _auto_browsers() -> int:
     if quota is not None:
         cpus = min(cpus, int(quota))
     return max(1, min(4, cpus // 2))
+
+
+def _default_imageless() -> bool:
+    chosen = _env_flag("LEANPAGE_IMAGELESS")
+    return _experimental_spread() if chosen is None else chosen
 
 
 def _spread_by_default() -> bool:
@@ -213,6 +218,9 @@ class Options:
     linger: float = field(default_factory=_default_linger)
     # Contexts with a tab, made ahead through leanpage's relay, for sessions with a proxy.
     spare_contexts: int = field(default_factory=lambda: _env_count("LEANPAGE_SPARE_CONTEXTS") or 0)
+    # Fast-mode sessions get a browser that never requests images or web fonts (see
+    # IMAGELESS_ARGS); a session that needs them later moves to an ordinary one.
+    imageless: bool = field(default_factory=lambda: _default_imageless())
 
 
 _options: Options | None = None
@@ -255,11 +263,18 @@ def configure(**changes) -> None:
                 browser process is busy for most of a core and the machine has CPU left.
                 A browser does its own work on one core: with a session per page, as a
                 proxy checker opens, that core is what limits a single browser.
+    imageless   True: a session whose first request is in fast mode, blocking images and
+                web fonts, gets a browser where pages never request them (no pause, no round
+                trip each). Such an image stays incomplete, with no load or error event. A
+                session that needs them later (full mode, screenshot, pdf, visible, scroll,
+                open()) moves once to an ordinary browser, its cookies carried over, as when
+                a browser is replaced: a second browser for such a session. Default False.
+                Environment: LEANPAGE_IMAGELESS=1.
     linger      seconds a browser stays after its last session closed: a session opened
                 meanwhile uses it instead of starting another. Default 0: it stops at once.
                 Environment: LEANPAGE_LINGER.
-    experimental_spread   True: browsers="auto" and linger=5 unless given. For a session
-                per proxy, as a proxy checker opens; experimental, off by default.
+    experimental_spread   True: browsers="auto", linger=5 and imageless unless given. For
+                a session per proxy, as a proxy checker opens; experimental, off by default.
                 Environment: LEANPAGE_EXPERIMENTAL_SPREAD=1.
     spare_contexts  browser contexts kept ready, each with a tab, for sessions with a proxy
                 (http, socks4, socks5): a new session takes one instead of waiting for a
@@ -284,6 +299,7 @@ def configure(**changes) -> None:
         on = changes.pop("experimental_spread")
         changes.setdefault("browsers", "auto" if on else 1)
         changes.setdefault("linger", _SPREAD_LINGER if on else 0.0)
+        changes.setdefault("imageless", on)
     unknown = changes.keys() - Options.__dataclass_fields__.keys()
     if unknown:
         raise TypeError(f"Unknown engine option(s): {', '.join(sorted(unknown))}")
@@ -369,6 +385,11 @@ _LONGEST_PAUSE = 3600.0
 # is emptied then, in the background.
 _EMPTY_AFTER = 0.1
 
+# A browser for fast-mode sessions, which block images and web fonts anyway: the page never
+# asks for them, where blocking costs a pause and a round trip each (about 1 ms of CPU).
+# What a page sees differs: such an image stays incomplete, with no load or error event.
+IMAGELESS_ARGS = ("--blink-settings=imagesEnabled=false", "--disable-remote-fonts")
+
 _ADAPT_EVERY = 1.0  # Seconds between looks at the memory and CPU, with max_pages="auto".
 # max_pages="auto" and the CPU: busy above _CPU_FULL for _CPU_HOT_LOOKS looks in a row, a tab
 # is taken away, down to half the start; a tab is added only while the CPU is below _CPU_ROOM
@@ -395,7 +416,8 @@ class _Slots(asyncio.Semaphore):
 class Engine:
     """One Chromium of an event loop, shared by the sessions attached to it."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop):
+    def __init__(self, loop: asyncio.AbstractEventLoop, imageless: bool = False):
+        self.imageless = imageless  # Its pages never request images or web fonts.
         self.loop = loop
         self.options = options()
         self._capacity = self.options.max_pages
@@ -575,7 +597,7 @@ class Engine:
                     temp_dir=chosen.temp_dir,
                     window_size=(1366, 768),
                     sandbox=chosen.sandbox,
-                    args=(*LEAN_ARGS, *chosen.args),
+                    args=(*LEAN_ARGS, *(IMAGELESS_ARGS if self.imageless else ()), *chosen.args),
                 )
             self.chromium = chromium
             try:
@@ -1159,6 +1181,7 @@ class Engine:
         chromium = self.chromium
         return {
             "running": self.alive,
+            "imageless": self.imageless,
             "pid": chromium.process.pid if self.alive and chromium.process else None,
             "profile": str(chromium.profile_path) if self.alive else None,
             "sessions": len(self.sessions),
@@ -1183,21 +1206,23 @@ class Engine:
 _engines: dict[asyncio.AbstractEventLoop, list[Engine]] = {}
 
 
-def engine_for_running_loop() -> Engine:
-    """The engine a new session of this loop attaches to: the one with the fewest sessions,
-    or a new one while that one is in use and the loop has fewer than `browsers`."""
+def engine_for_running_loop(imageless: bool = False) -> Engine:
+    """The engine a new session of this loop attaches to: of the kind asked for (see
+    IMAGELESS_ARGS), the one with the fewest sessions, or a new one while that one is in use
+    and the loop has fewer than `browsers` of that kind."""
     loop = asyncio.get_running_loop()
     for stale in [known for known in _engines if known.is_closed()]:
         for engine in _engines.pop(stale):
             engine.abandon()  # Sessions left open when their loop ended.
     engines = _engines.setdefault(loop, [])
+    kind = [engine for engine in engines if engine.imageless == imageless]
     # An engine without sessions is one being released: taking it keeps its browser.
-    chosen = min(engines, key=lambda engine: len(engine.sessions), default=None)
+    chosen = min(kind, key=lambda engine: len(engine.sessions), default=None)
     chosen_options = options()
     if chosen is None or (
-        chosen.sessions and len(engines) < chosen_options.browsers and _another(engines)
+        chosen.sessions and len(kind) < chosen_options.browsers and _another(kind)
     ):
-        chosen = Engine(loop)
+        chosen = Engine(loop, imageless)
         engines.append(chosen)
     return chosen
 
