@@ -479,7 +479,8 @@ def test_a_body_larger_than_one_protocol_message_comes_whole(monkeypatch):
 
 
 def test_blocked_addresses_never_stop_on_their_way(monkeypatch):
-    # Chromium drops them itself, so no blocked request costs a pause and a round trip.
+    # Chromium drops them itself, so no blocked request costs a pause and a round trip; that
+    # needs the Network domain, which a tab has once its context has loaded a page.
     paused = []
     original = Tab._paused
 
@@ -491,6 +492,7 @@ def test_blocked_addresses_never_stop_on_their_way(monkeypatch):
 
     async def scenario(origin):
         async with AsyncSession() as session:
+            await session.get(origin.url("/status/200"))
             page = await session.get(origin.url("/styled"), block_urls=["*/tracker.js"])
             assert 'id="scripted"' in page.text
             page = await session.get(origin.url("/styled"), block_urls=(), wait_until="load")
@@ -514,6 +516,7 @@ def test_without_native_blocking_fetch_blocks_the_addresses(monkeypatch):
 
     async def scenario(origin):
         async with AsyncSession() as session:
+            await session.get(origin.url("/status/200"))  # From now its tab uses Network.
             page = await session.get(origin.url("/styled"), block_urls=["*/tracker.js"])
             assert 'id="scripted"' in page.text
             await asyncio.sleep(0.3)

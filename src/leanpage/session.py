@@ -650,7 +650,10 @@ class AsyncSession:
         self._tabs: set[Tab] = set()
         self._http = HttpClients()  # mode="http": curl_cffi clients, made when first used.
         self._pages: set = set()  # Pages from open(), each holding a tab slot until closed.
-        self._ready_made: set[str] = set()  # Contexts from the engine's spares, behind the relay.
+        self._ready_made: set[str] = set()
+        self._used: set[str] = (
+            set()
+        )  # Contexts a tab has navigated in (see Tab.fresh).  # Contexts from the engine's spares, behind the relay.
         self._closed = False
         self._closing: asyncio.Task | None = None
 
@@ -821,6 +824,7 @@ class AsyncSession:
 
     def _dispose(self, engine: Engine, cdp, context: str) -> None:
         self._seeded = {seeded for seeded in self._seeded if seeded[0] != context}
+        self._used.discard(context)
         self._ready_made.discard(context)
         self._http.forget(context)
         engine.forget((context,))
@@ -1129,6 +1133,12 @@ class AsyncSession:
                 if plan.mode == "http":  # Its Accept-Language, with locale="auto".
                     located = await self._located(engine, plan, proxy)
                     response = await self._load_http(engine, located, proxy)
+                elif self._auto_zone and self._looks_up_alone():
+                    # Where the proxy is, asked while the context and the tab are made:
+                    # only the tab's settings need the answer.
+                    placing = asyncio.ensure_future(self._located(engine, plan, proxy))
+                    placing.add_done_callback(_retrieved)
+                    response = await self._load(engine, plan, proxy, placing)
                 else:
                     located = await self._located(engine, plan, proxy)
                     response = await self._load(engine, located, proxy)
@@ -1202,7 +1212,11 @@ class AsyncSession:
             tried.append(proxy)
             await asyncio.sleep(policy.pause(attempt, response.headers.get("retry-after")))
 
-    async def _load(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Response:
+    async def _load(
+        self, engine: Engine, plan: Plan, proxy: Proxy | None, placing=None
+    ) -> Response:
+        """Load `plan` in a tab. `placing`, when given, is the plan with the proxy's place,
+        still being looked up: awaited before the tab is set up, its wait not counted."""
         clock = time.perf_counter
         mark = clock()
         await engine.take_slot((id(self), proxy))
@@ -1240,12 +1254,18 @@ class AsyncSession:
                         tab = await engine.checkout(context, make, drawn)
                     self._tabs.add(tab)
                     timings["reused_tab"] = tab.loads > 0
+                    # Nothing has loaded in this context yet. Exact byte counts, which need
+                    # the Network domain, are kept for a session with a budget.
+                    tab.fresh = context not in self._used and self._max_bytes is None
+                    self._used.add(context)
                     # Reading the browser's own User-Agent is part of its start, which no
                     # timeout counts. It runs while the first tab opens; waiting for the
                     # rest of it does not use up this request's budget.
                     loop_clock = asyncio.get_running_loop().time
                     before = loop_clock()
                     identity = await engine.identity()
+                    if placing is not None:  # As before, the lookup uses no request time.
+                        plan = await placing
                     budget.reschedule(budget.when() + (loop_clock() - before))
                     await tab.prepare(plan, identity)
                     if self._profile is not None and not tab.workers_dressed:
@@ -1338,6 +1358,8 @@ class AsyncSession:
             timings["read"] = max(clock() - mark, 0.0) if "wait" in timings else 0.0
             response.timings = timings
             response.transferred = tab.transferred
+            if tab.bodyless and not tab.counting:  # No page to count its own bytes.
+                response.transferred = _estimated("raw", headers, tab)
             if plan.mode in EARLY or tab.unexpected:  # Ended at the response, uncounted.
                 read = "raw" if tab.unexpected else plan.mode
                 response.transferred = max(tab.transferred, _estimated(read, headers, tab))
@@ -1371,6 +1393,11 @@ class AsyncSession:
             else:
                 self._tabs.discard(tab)
                 engine.give_back(tab, reusable)
+
+    def _looks_up_alone(self) -> bool:
+        """Whether a lookup of the proxy's place needs no tab: curl_cffi asks for it. One
+        through a tab would wait for a tab slot that the waiting request holds."""
+        return _has_curl() and not self._mobile
 
     def _tab(self, cdp, context: str, proxy: Proxy | None, hidden: bool) -> Tab:
         tab = Tab(cdp, context, proxy, self, hidden=hidden)
@@ -1424,8 +1451,10 @@ class AsyncSession:
         async def ask(service: str) -> dict:
             plan = self._plan("GET", service, {"mode": mode, "timeout": _PLACE_TIMEOUT})
             plan = replace(plan, persona=None)
-            load = self._load_http if mode == "http" else self._load
-            answer = await load(engine, plan, proxy)
+            if mode == "http":  # No browser context: the session's cookies stay out of it.
+                answer = await self._load_http(engine, plan, proxy, jar=False)
+            else:
+                answer = await self._load(engine, plan, proxy)
             place = place_from(answer.text) if answer.ok else {}
             if not place.get("timezone"):
                 raise LookupError(f"{service} answered {answer.status_code} without a place")
@@ -1725,15 +1754,22 @@ class AsyncSession:
             "static_cache": self._static.stats() if self._static is not None else None,
         }
 
-    async def _load_http(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Response:
-        """mode="http": the request Chrome would send, without a tab; see httpmode.py."""
+    async def _load_http(
+        self, engine: Engine, plan: Plan, proxy: Proxy | None, jar: bool = True
+    ) -> Response:
+        """mode="http": the request Chrome would send, without a tab; see httpmode.py.
+        `jar=False`: without the session's cookies, and without a browser context."""
         cdp = await engine.connect()
-        context = await self._context(engine, cdp, proxy)
-        await self._context_ready(engine, cdp, proxy, context)  # Its cookies are sent too.
-        cookies = self._cookies_for(plan, context)
-        if cookies:
-            await cdp.send("Storage.setCookies", {"cookies": cookies, "browserContextId": context})
-            self._http.forget(context)
+        context = None
+        if jar:
+            context = await self._context(engine, cdp, proxy)
+            await self._context_ready(engine, cdp, proxy, context)  # Its cookies are sent too.
+            cookies = self._cookies_for(plan, context)
+            if cookies:
+                await cdp.send(
+                    "Storage.setCookies", {"cookies": cookies, "browserContextId": context}
+                )
+                self._http.forget(context)
         route = await self._curl_route(proxy)
         self._busy[proxy] += 1
         try:
