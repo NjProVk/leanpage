@@ -46,6 +46,7 @@ def test_a_session_per_page_sends_nothing_it_does_not_need(commands):
         assert seen["Target.closeTarget"] == 0, "disposing the context closes its tab"
         assert seen["Runtime.evaluate"] == 1, "wait_for reads the page in the same call"
         assert seen["Target.disposeBrowserContext"] == 1
+        assert seen["Fetch.continueRequest"] == 1, "the document stops once, at its response"
 
     run(scenario)
 

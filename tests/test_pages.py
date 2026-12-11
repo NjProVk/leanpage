@@ -6,6 +6,7 @@ import pytest
 
 from helpers import TEMP, Served, run
 from leanpage import AsyncSession, LeanpageError, Session
+from servers import AuthProxy
 
 
 async def exercise(page, files) -> None:
@@ -116,6 +117,44 @@ def test_browser_pages_reach_frames_in_other_processes(files):
         async with AsyncBrowser(temp_dir=TEMP) as browser:
             async with await browser.open(origin.url("/form")) as page:
                 await exercise(page, files)
+
+    run(scenario)
+
+
+def test_session_pages_show_what_a_site_that_asks_for_a_login_sent():
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/login")) as page:
+                shown = await page.snapshot()
+                assert shown.status_code == 401 and "Sign in first" in shown.text
+                assert origin.paths().count("/login") == 2, "asked again, as Chrome does"
+                await page.goto(origin.url("/"))
+                await page.goto(origin.url("/login"))  # Chrome would give up on it again.
+                shown = await page.snapshot()
+                assert shown.status_code == 401 and "Sign in first" in shown.text
+                assert origin.paths().count("/login") == 3, "now shown the first time"
+        proxy = await AuthProxy({"anna": "pw"}).start()
+        try:  # The proxy's request for a login gets its credentials, the site's does not.
+            async with AsyncSession(proxy=proxy.url("anna")) as session:
+                async with await session.open(origin.url("/login")) as page:
+                    shown = await page.snapshot()
+                    assert shown.status_code == 401 and "Sign in first" in shown.text
+            assert proxy.challenges and proxy.served
+        finally:
+            await proxy.close()
+
+    run(scenario)
+
+
+def test_browser_pages_show_what_a_site_that_asks_for_a_login_sent():
+    pytest.importorskip("curl_cffi", reason='needs pip install "leanpage[full]"')
+    from leanpage import AsyncBrowser
+
+    async def scenario(origin):
+        async with AsyncBrowser(temp_dir=TEMP) as browser:
+            async with await browser.open(origin.url("/login")) as page:
+                shown = await page.snapshot()
+                assert shown.status_code == 401 and "Sign in first" in shown.text
 
     run(scenario)
 

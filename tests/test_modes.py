@@ -15,7 +15,7 @@ from leanpage import TRACKERS, AsyncSession, RequestTimeout, Session
 from leanpage.errors import ProtocolError
 from leanpage.response import decode
 from leanpage.tab import Tab, _url_matcher
-from servers import PIXEL, AuthProxy
+from servers import PIXEL, AuthProxy, SocksProxy
 
 
 def asked(origin) -> list[str]:
@@ -130,6 +130,43 @@ def test_status_mode_stops_at_the_headers():
             # The tab is still good for a rendered page afterwards.
             rendered = await session.get(origin.url("/"), mode="full", wait_for="#js")
             assert 'id="js"' in rendered.text
+
+    run(scenario)
+
+
+def test_a_page_that_asks_for_a_login_comes_back_as_the_site_sent_it():
+    # Chrome would answer the site's request for a login itself and, having nobody to ask,
+    # fail the navigation with ERR_INVALID_AUTH_CREDENTIALS.
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            for mode in ("fast", "full", "raw", "status"):  # Raw and status reuse the tab.
+                page = await session.get(origin.url("/login"), mode=mode)
+                assert page.status_code == 401 and page.url == origin.url("/login"), mode
+                assert page.headers["www-authenticate"] == 'Basic realm="leanpage"', mode
+                assert ("Sign in first" in page.text) == (mode != "status"), mode
+            # A POST stops before it is sent too, as do pages given headers of their own.
+            posted = await session.post(origin.url("/login"), data={"name": "x"})
+            assert posted.status_code == 401 and "Sign in first" in posted.text
+            cookies = {cookie["name"]: cookie["value"] for cookie in await session.get_cookies()}
+            assert cookies["asked"] == "yes", "the page's cookie is kept, as a browser keeps it"
+            assert 'id="js"' in (await session.get(origin.url("/"), wait_for="#js")).text
+
+    run(scenario)
+
+
+def test_behind_a_proxy_a_page_that_asks_for_a_login_comes_back_too():
+    async def scenario(origin):
+        http = await AuthProxy({"anna": "pw"}).start()  # Chrome hands its login to the tab.
+        socks = await SocksProxy({"user": "secret"}).start()  # leanpage's relay logs in.
+        try:
+            for proxy in (http.url("anna"), socks.url("socks5", "user")):
+                async with AsyncSession(proxy=proxy) as session:
+                    page = await session.get(origin.url("/login"))
+                    assert page.status_code == 401 and "Sign in first" in page.text, proxy
+            assert http.served and socks.served, "the page came through each proxy"
+        finally:
+            await http.close()
+            await socks.close()
 
     run(scenario)
 

@@ -364,6 +364,10 @@ const grow = setInterval(() => {
         if path == "/cookie":
             cookie = ("Set-Cookie", f"sid={uuid.uuid4().hex}; Path=/")
             return _response(200, b"<html><body>cookie</body></html>", [html, cookie])
+        if path == "/login":  # Asks for a login, as a site behind HTTP authentication does.
+            page = b"<html><body><h1>Sign in first</h1></body></html>"
+            asks = [("WWW-Authenticate", 'Basic realm="leanpage"'), ("Set-Cookie", "asked=yes")]
+            return _response(401, page, [html, *asks])
         if path == "/late":
             page = b"""<html><body><script>setTimeout(() => {
 document.body.insertAdjacentHTML('beforeend', '<div id="late">late</div>'); }, 400);

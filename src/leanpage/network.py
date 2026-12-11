@@ -16,8 +16,17 @@ from collections.abc import Callable
 from pathlib import Path
 
 from . import __version__ as _version
+from . import cdp as protocol
 from . import compat
+from .engine import spawn
 from .errors import BrowserClosedError, LeanpageError, ProtocolError
+
+# An uncompressed body of at most this size is read in one message rather than in parts.
+# A compressed one never is: its size once decoded is not told, and could pass the limit.
+_ONE_MESSAGE = 8 * 1024 * 1024
+# Headers of a response that are not sent to Chromium again with it: its cookies are in the
+# browser already, and the body is handed over decoded.
+NOT_REPLAYED = frozenset({"set-cookie", "content-encoding", "content-length", "transfer-encoding"})
 
 _REASONS = {
     "failed": "Failed",
@@ -184,6 +193,68 @@ async def run_handler(handler, route: Route) -> None:
     answer = handler(route)
     if inspect.isawaitable(answer):
         await answer
+
+
+def asks_for_login(event: dict) -> bool:
+    """A response stopped in Fetch whose site asks for a login: 401 with WWW-Authenticate.
+
+    Chrome answers such a request itself and, having nobody to ask, ends the page with
+    ERR_INVALID_AUTH_CREDENTIALS (a frame that asks waits for ever). Fetch would hand the
+    request over only if the document had stopped before it was sent as well: one more
+    stop for every page. And once Chrome has asked in a tab, it ends a later page that
+    asks even when the login is refused from here. Given back as Chrome's own (`as_sent`),
+    the response is shown as the site sent it."""
+    return event.get("responseStatusCode") == 401 and any(
+        header["name"].lower() == "www-authenticate" for header in event.get("responseHeaders", ())
+    )
+
+
+async def as_sent(send, event: dict, headers: dict) -> None:
+    """Answer a response stopped in Fetch with itself. `send(method, params, timeout=...)`
+    sends a command in the page's session; `headers` are the response's, by lower-case
+    name."""
+    body = await paused_body(send, event["requestId"], headers)
+    answer = {
+        "requestId": event["requestId"],
+        "responseCode": event["responseStatusCode"],
+        "responseHeaders": [
+            header
+            for header in event.get("responseHeaders", ())
+            if header["name"].lower() not in NOT_REPLAYED
+        ],
+        "body": base64.b64encode(body).decode("ascii"),
+    }
+    if event.get("responseStatusText"):
+        answer["responsePhrase"] = event["responseStatusText"]
+    await send("Fetch.fulfillRequest", answer)
+
+
+async def paused_body(send, request_id: str, headers: dict) -> bytes:
+    """The body of a response stopped in Fetch. One that says it is small and is not
+    compressed comes in one message; any other is read in parts: in one message, as
+    getResponseBody hands it over, a large one would pass the connection's limit and close
+    it. `send` is as for `as_sent`."""
+    length = headers.get("content-length", "")
+    plain = headers.get("content-encoding", "identity").strip().lower() in ("", "identity")
+    # Base64 and JSON escapes make the message larger than the body: well within limits.
+    small = min(_ONE_MESSAGE, protocol.MAX_MESSAGE // 8)
+    if plain and length.isdigit() and int(length) <= small:
+        reply = await send("Fetch.getResponseBody", {"requestId": request_id})
+        data = reply.get("body", "")
+        return base64.b64decode(data) if reply.get("base64Encoded") else data.encode("utf-8")
+    reply = await send("Fetch.takeResponseBodyAsStream", {"requestId": request_id})
+    handle, parts = reply["stream"], []
+    try:
+        while True:
+            chunk = await send("IO.read", {"handle": handle, "size": protocol.MAX_MESSAGE // 4})
+            data = chunk.get("data", "")
+            encoded = chunk.get("base64Encoded")
+            parts.append(base64.b64decode(data) if encoded else data.encode("utf-8"))
+            if chunk.get("eof"):
+                return b"".join(parts)
+    finally:
+        # Not waited for: nothing after it depends on the stream being closed.
+        spawn(send("IO.close", {"handle": handle}, timeout=2))
 
 
 def _json_dumps(value) -> str:
