@@ -1,7 +1,9 @@
 """SOCKS logins, SOCKS4 and SOCKS4a, and DNS servers of one's own: the relay on 127.0.0.1."""
 
 import asyncio
+import errno
 import os
+import socket
 import sys
 import time
 
@@ -18,6 +20,7 @@ from servers import DnsServer, SocksProxy
 from test_httpmode import needs_curl
 
 ECHO = "() => JSON.parse(document.body.innerText)"
+LINUX = sys.platform.startswith("linux")
 
 
 def test_only_what_chromium_cannot_do_goes_through_the_relay():
@@ -209,20 +212,108 @@ def test_the_resolver_keeps_a_bounded_number_of_names(monkeypatch):
     run(scenario)
 
 
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc/net/tcp")
-def test_the_relay_knows_whose_connection_it_is():
-    async def scenario(origin):
-        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
-        port = server.sockets[0].getsockname()[1]
+@pytest.mark.skipif(not LINUX, reason="Linux says whose a socket is")
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_the_relay_knows_whose_connection_it_is(host):
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    try:
+        server = socket.create_server((host, 0), family=family)
+    except OSError:
+        pytest.skip(f"no {host} here")
+    with server, socket.create_connection(server.getsockname()[:2]) as client:
+        ours = server.getsockname()
+        with server.accept()[0]:
+            peer = client.getsockname()
+            assert relay_module._diag_uid(peer, ours) == os.getuid()  # Asked of the kernel.
+            assert asyncio.run(relay_module._owner_uid(peer, ours)) == os.getuid()
+            if family == socket.AF_INET:  # The table lists IPv4 only, where the relay listens.
+                assert relay_module._proc_uid(peer, ours) == os.getuid()
+        # No such connection; nor is a listener on the local port asked about its socket.
+        assert relay_module._diag_uid((host, 1), ours) is None
+        assert relay_module._diag_uid(ours, (host, 9)) is None
+    assert relay_module._diag_works
+
+
+@pytest.mark.skipif(not LINUX, reason="Linux says whose a socket is")
+def test_a_socket_the_kernel_does_not_find_is_looked_up_in_the_table():
+    # Bound to a device, a socket escapes the kernel's lookup by addresses, and any user may
+    # bind one: another user's connection must not pass for nobody's.
+    with socket.create_server(("127.0.0.1", 0)) as server, socket.socket() as client:
+        try:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"lo")
+        except OSError:
+            pytest.skip("SO_BINDTODEVICE is not allowed here")
+        client.connect(server.getsockname())
+        with server.accept()[0]:
+            peer, ours = client.getsockname(), server.getsockname()
+            assert relay_module._diag_uid(peer, ours) is None
+            assert asyncio.run(relay_module._owner_uid(peer, ours)) == os.getuid()
+
+
+def test_the_table_is_read_only_when_the_kernel_says_nothing(monkeypatch):
+    read = []
+
+    def table(local, remote):
+        read.append(local)
+        return 2000
+
+    monkeypatch.setattr(relay_module, "_proc_uid", table)
+    where = (("127.0.0.1", 5), ("127.0.0.1", 6))
+    monkeypatch.setattr(relay_module, "_diag_uid", lambda local, remote: 1000)
+    assert asyncio.run(relay_module._owner_uid(*where)) == 1000
+    assert not read, "the kernel answered: the table is not read"
+    monkeypatch.setattr(relay_module, "_diag_uid", lambda local, remote: None)
+    assert asyncio.run(relay_module._owner_uid(*where)) == 2000
+    assert read == [where[0]]
+
+
+def test_where_netlink_is_not_allowed_the_table_answers_from_then_on(monkeypatch):
+    class Sockets:  # The socket module, where a netlink socket cannot be opened.
+        AF_NETLINK = 16
+        failure = OSError()
+
+        def __getattr__(self, name):
+            return getattr(socket, name)
+
+        def socket(self, *args):
+            raise self.failure
+
+    sockets = Sockets()
+    monkeypatch.setattr(relay_module, "socket", sockets)
+    monkeypatch.setattr(relay_module, "_diag_works", True)
+    where = (("127.0.0.1", 5), ("127.0.0.1", 6))
+    sockets.failure = OSError(errno.EMFILE, "Too many open files")
+    assert relay_module._diag_uid(*where) is None
+    assert relay_module._diag_works, "too many open files passes"
+    sockets.failure = PermissionError(errno.EACCES, "Permission denied")
+    assert relay_module._diag_uid(*where) is None
+    assert not relay_module._diag_works, "a sandbox that refuses netlink does not"
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="no user ids")
+def test_a_connection_of_another_user_is_turned_away(monkeypatch):
+    async def greeted(port: int) -> bytes:
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
         try:
-            local = writer.get_extra_info("sockname")
-            assert relay_module._owner_uid(local, ("127.0.0.1", port)) == os.getuid()
+            writer.write(b"\x05\x01\x00")  # SOCKS5, one method: no login.
+            return await asyncio.wait_for(reader.read(2), 5)
+        except ConnectionResetError:
+            return b""  # Closed with the greeting unread.
         finally:
             writer.close()
-            server.close()
 
-    run(scenario)
+    async def scenario():
+        relay = Relay(None)
+        port = int((await relay.start()).rsplit(":", 1)[1])
+        try:
+            monkeypatch.setattr(relay_module, "_diag_uid", lambda local, remote: os.getuid() + 1)
+            assert await greeted(port) == b"", "closed without a word"
+            monkeypatch.setattr(relay_module, "_diag_uid", lambda local, remote: os.getuid())
+            assert await greeted(port) == b"\x05\x00"
+        finally:
+            await relay.close()
+
+    asyncio.run(scenario())
 
 
 def test_one_lookup_answers_names_asked_at_once(monkeypatch):
