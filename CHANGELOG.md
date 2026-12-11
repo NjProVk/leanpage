@@ -27,6 +27,19 @@
   opens, its commands sent together, instead of one after another before it.
 - docs/scaling.md says how to set up a proxy checker: a session per proxy is bound by the
   browser process, and more browsers help.
+- A tab given back keeps its page and frees its place at once. The session's next request
+  goes straight on from that page, without a trip through about:blank; a tab nobody comes
+  for within 0.1 s is emptied in the background. Going on to another site no longer starts
+  a new renderer process. On a local server, 10 sessions went from 47 to 100 pages a
+  second, and one session's requests one after another from 14.6 to 11.9 ms.
+- Status and raw requests, which never draw the page, get tabs without a window: a new
+  session's status request takes 26 ms instead of 40, and 8 sessions read 420 status
+  answers a second instead of 200.
+- An uncompressed body of up to 8 MB is read in one message: a raw request takes 3.7 ms
+  instead of 5.6.
+- `type()` and `click()` without humanize send their input events together: typing 8
+  characters takes 14 ms instead of 22, a click 9 instead of 15. A live page's setup
+  commands go together too.
 
 - The README is a third as long, with examples of everyday tasks and two recorded demos: a
   terminal reading 20 pages through one Chrome, and Wikipedia searched like a person.
