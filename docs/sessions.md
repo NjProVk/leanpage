@@ -125,6 +125,7 @@ Session(
 | `humanize` | `True`: pages from `open()` get a person's mouse paths and typing (see [pages.md](pages.md#like-a-person-humanize)), and every page `get()` renders is looked around with the mouse and the wheel before it is read. See [Looking around first](#looking-around-first). |
 | `shadow_dom` | `True`: every rendered page is read with its open shadow roots. See [Shadow DOM, scrolling, phones](#shadow-dom-scrolling-phones). |
 | `visible` | `True`: every request also reads only what a visitor sees. See [What a visitor sees](#what-a-visitor-sees). |
+| `expect_status` | A status code, or several, for every request: an answer with another one is read at once, unrendered. See [Waiting](#waiting). |
 | `mobile` | `True`: Chrome on an Android phone: its screen, touch, User-Agent and client hints. Not with `mode="http"`. |
 | `geolocation` | `(latitude, longitude)` that `navigator.geolocation` answers with, the permission given. `"auto"`: where the proxy sends from. |
 | `auto_first` | How `mode="auto"` reads a page first: `"http"` (without a tab, the default where curl_cffi is installed) or `"raw"` (through a tab). See [speed.md](speed.md#auto-mode). |
@@ -150,6 +151,7 @@ response = session.request("GET", url, ...)
 | `json` | `post` only. Sent as JSON with the matching `Content-Type`. |
 | `wait_for` | A CSS selector that must appear after `wait_until` was reached. |
 | `stop_when` | A CSS selector: the page is read as soon as it matches, before `wait_until` if it comes first, and the rest of its loading is stopped. See [Waiting](#waiting). |
+| `expect_status` | `200`, or several such as `(200, 304)`: an answer with another status is read at its response, as raw mode reads it, and not rendered or waited for. See [Waiting](#waiting). |
 | `fetch_from` | `mode="http"` only: the address of the page whose script sends this request with `fetch()`. See [http-mode.md](http-mode.md). |
 | `cookies` | `{"name": "value"}` set for this address before it is loaded. They stay in the session afterwards, as a browser keeps them. |
 | `allow_redirects` | `False`: a redirect is returned as it is (status 3xx, `location` header) and its target is never requested. Also accepted as `follow_redirects`. |
@@ -374,7 +376,9 @@ With `detect_blocks=True` every answer is checked for the page a bot protection 
 answers with instead of the site: Cloudflare, Akamai, DataDome, PerimeterX, Imperva, AWS WAF,
 Kasada, Vercel, Sucuri, Google's "unusual traffic" page, a page that is mostly a captcha, and
 429. Such an answer is retried like a failed one (`Retry.blocks`, on by default), and a pool's
-proxy rests for that site only, longer each time, while it stays in use for others.
+proxy rests for that site only, longer each time, while it stays in use for others. A 429 is
+read at its response, as `expect_status` reads an answer it did not ask for: it never turns
+into the page by itself, so it is neither rendered nor waited for.
 
 Only marks a protection puts on its own answers count, or marks together with a refusing
 status: sites behind DataDome or Imperva carry their scripts on every page, and a login form
@@ -571,6 +575,19 @@ results = session.get("https://search.example/?q=chrome", stop_when=".result")
 
 Raw mode waits for nothing but the response body, status mode for nothing but the headers.
 
+`expect_status` says which answers are worth rendering. One with another status is read at
+its response, as raw mode reads it: its body as the server sent it, nothing rendered, and
+neither `wait_until` nor `wait_for` waited for. A selector only the real page has would never
+appear on an error page, and the request would wait out its timeout:
+
+```python
+# Google's "unusual traffic" page answers 429: it comes back at once.
+page = session.get(url, wait_for="#search", expect_status=200)
+```
+
+In `mode="auto"` an answer with another status is returned from the first read, without
+rendering. `Session(expect_status=200)` sets it for every request.
+
 ## Looking around first
 
 ```python
@@ -724,11 +741,19 @@ Session(geo="auto", proxy=pool)                         # its timezone, language
 Session(fingerprint=Fingerprint(locale="fr-FR", timezone="Europe/Paris"))
 ```
 
-`timezone="auto"` asks, once per proxy and through that proxy, a service that tells an
-address where it is: ipinfo.io, then get.geojs.io, then ip-api.com, until one answers.
-`LEANPAGE_GEO_URL` puts a service of your own first; it must answer JSON with a `timezone`
-field, and may add a `country` (two letters) and `loc` (`"52.52,13.40"`) or `latitude` and
-`longitude`. If none answers, pages keep the browser's own and a warning is logged.
+`timezone="auto"` asks, once per proxy and through that proxy, services that tell an
+address where it is: ipinfo.io, get.geojs.io and ip-api.com, all at once, 5 seconds at most,
+the first answer winning. Where curl_cffi is installed they are asked without a tab, as http
+mode asks. `LEANPAGE_GEO_URL` puts a service of your own first, asked alone; it must answer
+JSON with a `timezone` field, and may add a `country` (two letters) and `loc`
+(`"52.52,13.40"`) or `latitude` and `longitude`.
+
+The answer is kept for the whole process: a session opened later for the same proxy does not
+ask again. Still, a program that opens a new session for every proxy, as a proxy checker
+does, pays for one question per proxy before its first page. When every service failed
+because of the proxy itself (it refused, or could not be reached), the request raises
+`ProxyError` at once. If none answers otherwise, pages keep the browser's own values and a
+warning is logged.
 
 The same answer gives `locale="auto"`, the language most people of that country use, for
 the page and for `Accept-Language` (in http mode too), and `geolocation="auto"`, the place

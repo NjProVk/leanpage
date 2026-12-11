@@ -153,6 +153,25 @@ cores. Each browser adds its own base memory, about 275 MB on Linux, and a brows
 used by the sessions attached to it, so `browsers` above the number of sessions that work at
 the same time adds nothing.
 
+**A session for every proxy.** A proxy checker, or anything that opens a session, loads a
+page or two and closes it, makes the browser create and drop a context and a tab for each.
+That work falls on the browser process, which does it on one core. Measured on Linux with 16
+cores, pages a second away, 40 in flight and `max_pages=20`, a new session per page:
+
+| `browsers` | Pages per second |
+| --- | --- |
+| 1 | 8.2 |
+| 2 | 13.3 |
+| 3 | 15.5 |
+
+One browser's process was busy for 92% of a core: about 120 ms of its time per page, half
+of it the context and the tab. With the default `max_pages` (8 there) the same load gave
+5.5 pages a second, most of the time spent waiting for a free tab. For such work raise
+`max_pages` to the number of pages you keep in flight, even above the number of cores, as
+the pages mostly wait for the network, and add browsers while the browser process is the
+busy one. Avoid what costs a request per session: `timezone`, `locale` and `geo` set to
+`"auto"` ask a service once for each new proxy.
+
 **recycle_after.** The time between replacements is about `recycle_after` divided by the
 pages loaded per second by that browser. Every replacement costs a Chromium start and cold
 caches, so aim for minutes or hours, not seconds: at 10 pages per second, 10000 replaces the

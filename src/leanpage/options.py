@@ -47,6 +47,7 @@ class RequestOptions(TypedDict, total=False):
     humanize: bool
     shadow_dom: bool
     visible: bool
+    expect_status: int | Sequence[int]
     scroll: int | Literal["end"]
     collect: str
     wait_for_response: str | Sequence[str]
@@ -102,6 +103,7 @@ class SessionOptions(TypedDict, total=False):
     humanize: bool
     shadow_dom: bool
     visible: bool
+    expect_status: int | Sequence[int]
     mobile: bool
     geolocation: tuple[float, float]
     auto_first: Literal["http", "raw"] | None

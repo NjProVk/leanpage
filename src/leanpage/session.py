@@ -89,6 +89,11 @@ _CARRIED_FIELDS = (
     "partitionKey",
 )
 _AUTO_HOSTS = 4096  # Site sections whose need for rendering a session remembers.
+# Where each proxy sends from, for the "auto" settings: shared by every session of the
+# process, and asked with this timeout for all the services together.
+_PLACES: dict = {}
+_PLACES_KEPT = 4096
+_PLACE_TIMEOUT = 5.0
 _FULL_RESOURCES = frozenset({"Image", "Media", "Font"})
 # Contexts kept per session when it rotates through a large proxy pool. Each holds the
 # cookies of one proxy; beyond this the least recently used idle one is dropped.
@@ -295,6 +300,25 @@ def _persona(privacy, fingerprint, seed, timezone, locale):
     return persona, (profile.width, profile.height), profile
 
 
+def _retrieved(future: asyncio.Future) -> None:
+    """Take a background future's error: it is raised to whoever awaits it, if anyone."""
+    if not future.cancelled():
+        future.exception()
+
+
+def _statuses(value) -> frozenset[int] | None:
+    """expect_status, checked: a status code or several, as a set; None for any."""
+    if value is None:
+        return None
+    codes = (value,) if isinstance(value, int) else tuple(value)
+    if not codes or not all(
+        isinstance(code, int) and not isinstance(code, bool) and 100 <= code <= 599
+        for code in codes
+    ):
+        raise ValueError("expect_status takes a status code such as 200, or several")
+    return frozenset(codes)
+
+
 def _estimated(mode: str, headers: dict, tab: Tab) -> int:
     """Bytes of a raw or status load: the headers as written and, in raw mode, the body's
     declared length, or the length of what was read."""
@@ -462,6 +486,8 @@ class AsyncSession:
                      with `TrafficLimitExceeded`. `stats()` shows what was spent.
     visible          True: every request reads only what a visitor sees as well (see the
                      request option `visible`).
+    expect_status    the status codes worth rendering, for every request (see the request
+                     option `expect_status`).
     impersonate      accepted for curl_cffi compatibility and ignored: this is a real Chromium.
     """
 
@@ -503,6 +529,7 @@ class AsyncSession:
         humanize: bool = False,
         shadow_dom: bool = False,
         visible: bool = False,
+        expect_status=None,
         mobile: bool = False,
         geolocation=None,
         auto_first: str | None = None,
@@ -519,6 +546,7 @@ class AsyncSession:
         self._seed = seed
         self._shadow_dom = bool(shadow_dom)  # Pages read with their open shadow roots.
         self._visible = bool(visible)  # Pages read as a visitor sees them, as well.
+        self._expect_status = _statuses(expect_status)  # Others are read raw, at once.
         self._mobile = bool(mobile)  # Chrome on an Android phone instead of a desktop.
         self._auto_first = _auto_first(auto_first, self._mobile)
         if geo not in (None, "auto"):
@@ -606,10 +634,11 @@ class AsyncSession:
         self._auto_zone = any(self._auto_place.values())  # Something is asked per proxy.
         # mode="auto": (host, first path segment) -> whether its pages needed rendering.
         self._rendered_hosts: dict[tuple[str, str], bool] = {}
-        self._zones: dict[Proxy | None, dict] = {}  # "auto": where each proxy sends from.
         self._zone_lock = asyncio.Lock()
         self._engine: Engine | None = None
         self._contexts: OrderedDict[Proxy | None, str] = OrderedDict()
+        # A new context's setup (downloads, cookies, permissions), until it is done.
+        self._ready: dict[str, asyncio.Future] = {}
         self._busy: Counter = Counter()
         self._bound = 0
         self._lock = asyncio.Lock()
@@ -700,37 +729,35 @@ class AsyncSession:
                 ),
             )
             context = created["browserContextId"]
-            try:
-                await cdp.send(
+            # Independent of each other: sent together, as a busy browser answers each one
+            # only after its queue, and one after another they would wait in it in turn.
+            setup = [
+                cdp.send(
                     "Browser.setDownloadBehavior",
                     {"behavior": "deny", "browserContextId": context},
                 )
-                if self._cookie_records:
-                    await cdp.send(
-                        "Storage.setCookies",
-                        {"cookies": list(self._cookie_records), "browserContextId": context},
+            ]
+            cookies = list(self._cookie_records)
+            if self._consent:  # Google's consent page never comes: the answer is there.
+                cookies += consent_cookies(self._consent, time.time())
+            cookies += self._carried.pop(proxy, None) or []
+            if cookies:
+                setup.append(
+                    cdp.send(
+                        "Storage.setCookies", {"cookies": cookies, "browserContextId": context}
                     )
-                if self._consent:  # Google's consent page never comes: the answer is there.
-                    await cdp.send(
-                        "Storage.setCookies",
-                        {
-                            "cookies": consent_cookies(self._consent, time.time()),
-                            "browserContextId": context,
-                        },
-                    )
-                if self._geolocation is not None or self._auto_place["geolocation"]:  # A yes.
-                    await cdp.send(
+                )
+            if self._geolocation is not None or self._auto_place["geolocation"]:  # A yes.
+                setup.append(
+                    cdp.send(
                         "Browser.grantPermissions",
                         {"permissions": ["geolocation"], "browserContextId": context},
                     )
-                carried = self._carried.pop(proxy, None)
-                if carried:
-                    await cdp.send(
-                        "Storage.setCookies", {"cookies": carried, "browserContextId": context}
-                    )
-            except BaseException:
-                self._dispose(engine, cdp, context)
-                raise
+                )
+            # Under way while the first tab opens; awaited before that tab navigates.
+            ready = asyncio.ensure_future(asyncio.gather(*setup))
+            ready.add_done_callback(_retrieved)
+            self._ready[context] = ready
             self._contexts[proxy] = context
             for old in tuple(self._contexts):
                 if len(self._contexts) <= _MAX_CONTEXTS:
@@ -738,6 +765,28 @@ class AsyncSession:
                 if old != proxy and not self._busy[old]:
                     self._dispose(engine, cdp, self._contexts.pop(old))
             return context
+
+    async def _context_ready(self, engine: Engine, cdp, proxy: Proxy | None, context: str) -> None:
+        """Wait for a new context's setup; one that failed goes, its error raised here."""
+        ready = self._ready.get(context)
+        if ready is None:
+            return
+        try:
+            await asyncio.shield(ready)
+        except Exception:
+            if self._contexts.get(proxy) == context:
+                del self._contexts[proxy]
+                self._dispose(engine, cdp, context)
+            self._ready.pop(context, None)
+            raise
+        self._ready.pop(context, None)
+
+    async def _setup_done(self, context: str) -> None:
+        """Before a context's cookies are read: its setup, which sets some, is over."""
+        ready = self._ready.get(context)
+        if ready is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(ready)
 
     def _forget_retired(self, engine: Engine) -> None:
         """Drop the browser contexts, cookies with them, of identities a sticky pool has
@@ -811,6 +860,8 @@ class AsyncSession:
         shadow_dom = options.pop("shadow_dom", None)
         visible = options.pop("visible", None)
         visible = bool(self._visible if visible is None else visible)
+        expect_status = options.pop("expect_status", None)
+        expect_status = self._expect_status if expect_status is None else _statuses(expect_status)
         scroll = options.pop("scroll", None)
         collect = options.pop("collect", None)
         document = options.pop("_document", None)  # From mode="auto": see _auto.
@@ -953,6 +1004,8 @@ class AsyncSession:
             # Raw, status and http modes have no page to move over: there it does nothing.
             shadow_dom=bool(self._shadow_dom if shadow_dom is None else shadow_dom),
             visible=visible,
+            expect_status=expect_status,
+            cut_rate_limited=bool(self._detect_blocks),
             scroll=scroll,
             collect=collect,
             mobile=self._mobile,
@@ -996,6 +1049,10 @@ class AsyncSession:
                     `response.visible_html`, the HTML without what its styles hide; then
                     `markdown()` reads that. In raw and http mode `markdown()` leaves out
                     what the HTML itself hides. `Session(visible=True)` for every request.
+        expect_status  200, or several: an answer with another status is read at its
+                    response, as raw mode reads it, and neither rendered nor waited for;
+                    so a `wait_for` that only the real page satisfies does not wait out the
+                    timeout on an error page. `Session(expect_status=...)` for every request.
         capture     URL patterns (`*` wildcards) of the page's own requests whose responses
                     to keep: `response.captured` lists them with url, method, status,
                     headers and the body as `json` (when it parses) or `text`. Use it to
@@ -1164,6 +1221,7 @@ class AsyncSession:
                     if self._profile is not None and not tab.workers_dressed:
                         await self._dress_workers(engine, tab.session, tab.target, plan.persona)
                         tab.workers_dressed = True
+                    await self._context_ready(engine, cdp, proxy, context)
                     timings["tab"], mark = clock() - mark, clock()
                     await tab.navigate()
                     timings["navigate"], mark = clock() - mark, clock()
@@ -1194,7 +1252,7 @@ class AsyncSession:
             status, headers = tab.status, tab.response_headers
             final = tab.final_url or plan.url
             reason = tab.reason
-            if plan.mode in EARLY:
+            if plan.mode in EARLY or tab.unexpected:
                 body = tab.body or b""
                 text = decode(body, headers.get("content-type", "")) if body else ""
                 response = Response(
@@ -1250,8 +1308,9 @@ class AsyncSession:
             timings["read"] = max(clock() - mark, 0.0) if "wait" in timings else 0.0
             response.timings = timings
             response.transferred = tab.transferred
-            if plan.mode in EARLY:  # Ended at the response, before Chrome counted it.
-                response.transferred = max(tab.transferred, _estimated(plan.mode, headers, tab))
+            if plan.mode in EARLY or tab.unexpected:  # Ended at the response, uncounted.
+                read = "raw" if tab.unexpected else plan.mode
+                response.transferred = max(tab.transferred, _estimated(read, headers, tab))
             if tab.har is not None:
                 tab.har.answer(response.url, tab.status, tab.reason, tab.response_headers)
                 await tab.har.save(plan.har, title=response.title or "", url=response.url)
@@ -1308,28 +1367,58 @@ class AsyncSession:
         return (await self._place_for(engine, proxy)).get("timezone")
 
     async def _place_for(self, engine: Engine, proxy: Proxy | None) -> dict:
+        """Where `proxy` sends from, for timezone, locale and geo "auto". Known to the whole
+        process once asked: a proxy checker opens a session for every proxy."""
+        key = (proxy, geo_services())
         async with self._zone_lock:
-            if proxy in self._zones:
-                return self._zones[proxy]
-            place: dict = {}
-            for service in geo_services():
-                plan = self._plan("GET", service, {"mode": "raw", "timeout": 10})
-                plan = replace(plan, persona=None)
-                try:
-                    answer = await self._load(engine, plan, proxy)
-                except (LeanpageError, TimeoutError) as exc:
-                    log.info("No location from %s: %s", service, exc)
-                    continue
-                place = place_from(answer.text) if answer.ok else {}
-                if place.get("timezone"):
-                    break
-            if not place:
-                label = proxy.label if proxy else "the direct connection"
-                log.warning("No location found for %s; pages keep the browser's own", label)
-            if len(self._zones) >= _AUTO_HOSTS:  # A sticky pool's identities come and go.
-                self._zones.pop(next(iter(self._zones)))
-            self._zones[proxy] = place
+            if key in _PLACES:
+                return _PLACES[key]
+            place = await self._look_up_place(engine, proxy)
+            if len(_PLACES) >= _PLACES_KEPT:
+                _PLACES.pop(next(iter(_PLACES)))
+            _PLACES[key] = place
             return place
+
+    async def _look_up_place(self, engine: Engine, proxy: Proxy | None) -> dict:
+        """Ask the geolocation services through the proxy: without a tab where curl_cffi is
+        installed, all at once, the first answer that names a timezone winning. A service
+        of your own (LEANPAGE_GEO_URL) is asked first, alone. When every service failed
+        because of the proxy itself, that error is raised now: the page would fail too."""
+        mode = "http" if _has_curl() and not self._mobile else "raw"
+
+        async def ask(service: str) -> dict:
+            plan = self._plan("GET", service, {"mode": mode, "timeout": _PLACE_TIMEOUT})
+            plan = replace(plan, persona=None)
+            load = self._load_http if mode == "http" else self._load
+            answer = await load(engine, plan, proxy)
+            place = place_from(answer.text) if answer.ok else {}
+            if not place.get("timezone"):
+                raise LookupError(f"{service} answered {answer.status_code} without a place")
+            return place
+
+        services = geo_services()
+        own = os.environ.get("LEANPAGE_GEO_URL", "").strip()
+        rounds = [[services[0]], list(services[1:])] if own else [list(services)]
+        failures: list[BaseException] = []
+        for chosen in rounds:
+            tasks = [asyncio.ensure_future(ask(service)) for service in chosen]
+            try:
+                for finished in asyncio.as_completed(tasks):
+                    try:
+                        return await finished
+                    except (LeanpageError, TimeoutError, LookupError) as exc:
+                        log.info("No location: %s", exc)
+                        failures.append(exc)
+            finally:
+                for task in tasks:  # The slower ones are not waited for: they end by themselves.
+                    if not task.done():
+                        task.cancel()
+                        task.add_done_callback(_retrieved)
+        if failures and all(isinstance(exc, ProxyError) for exc in failures):
+            raise failures[0]
+        label = proxy.label if proxy else "the direct connection"
+        log.warning("No location found for %s; pages keep the browser's own", label)
+        return {}
 
     async def _auto(self, method: str, url: str, **options) -> Response:
         """mode="auto": read first without rendering, in http mode where curl_cffi is
@@ -1351,6 +1440,11 @@ class AsyncSession:
             return await self._fetch(method, url, mode="fast", **options)
         first = "raw" if options.get("har") else self._auto_first  # A HAR is a tab's.
         raw = await self._fetch(method, url, mode=first, **options)
+        asked = options.get("expect_status")
+        expected = self._expect_status if asked is None else _statuses(asked)
+        unwanted = expected is not None and raw.status_code not in expected
+        if unwanted or (self._detect_blocks and raw.status_code == 429):
+            return raw  # Not the answer asked for: rendering it would only take time.
         rendered = needs_rendering(raw.status_code, raw.content_type, raw.text)
         if len(self._rendered_hosts) >= _AUTO_HOSTS:
             self._rendered_hosts.pop(next(iter(self._rendered_hosts)))
@@ -1600,6 +1694,7 @@ class AsyncSession:
         """mode="http": the request Chrome would send, without a tab; see httpmode.py."""
         cdp = await engine.connect()
         context = await self._context(engine, cdp, proxy)
+        await self._context_ready(engine, cdp, proxy, context)  # Its cookies are sent too.
         cookies = self._cookies_for(plan, context)
         if cookies:
             await cdp.send("Storage.setCookies", {"cookies": cookies, "browserContextId": context})
@@ -1688,6 +1783,7 @@ class AsyncSession:
         try:
             cdp = await engine.connect()
             context = await self._context(engine, cdp, proxy)
+            await self._context_ready(engine, cdp, proxy, context)
             self._http.hold(context)
             held.append(context)
             identity = await engine.identity()
@@ -1887,7 +1983,8 @@ class AsyncSession:
         engine = self._attach()
         cdp = await engine.connect()
         proxy = self._pool._pick() if self._pool else self._proxy
-        await self._context(engine, cdp, proxy)
+        context = await self._context(engine, cdp, proxy)
+        await self._context_ready(engine, cdp, proxy, context)
         await engine.identity()
 
     async def _snapshot(self) -> None:
@@ -1900,6 +1997,7 @@ class AsyncSession:
         if not (engine and engine.alive and self._bound == engine.generation):
             return
         for proxy, context in tuple(self._contexts.items()):
+            await self._setup_done(context)
             with contextlib.suppress(LeanpageError, TimeoutError):
                 result = await engine.cdp.send(
                     "Storage.getCookies", {"browserContextId": context}, timeout=5
@@ -1947,6 +2045,7 @@ class AsyncSession:
         if not (engine and engine.alive and self._bound == engine.generation):
             return cookies
         for context in tuple(self._contexts.values()):
+            await self._setup_done(context)
             result = await engine.cdp.send("Storage.getCookies", {"browserContextId": context})
             cookies.extend(result["cookies"])
         return cookies

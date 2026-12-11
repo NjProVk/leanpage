@@ -2,7 +2,27 @@
 
 ## Unreleased
 
+### Added
+
+- `expect_status=200` (or several codes), per request or for a session: an answer with
+  another status is read at its response, as raw mode reads it, and neither rendered nor
+  waited for. A `wait_for` that only the real page satisfies no longer waits out the
+  timeout on Google's 429 page or a proxy's error page.
+
 ### Changed
+
+- `timezone`, `locale` and `geo` set to `"auto"` ask the location services all at once,
+  5 seconds at most, the first answer winning, and without a tab where curl_cffi is
+  installed; before, one after another, 10 seconds each, each taking a tab from
+  `max_pages`. The answer is kept for the whole process, not one session. A proxy that
+  refuses or cannot be reached fails the request at once. With two slow services of three,
+  30 sessions through 30 proxies went from 4.2 to 10.4 a second.
+- With `detect_blocks=True` a 429 is read at its response instead of being rendered and
+  waited for.
+- A new session's context is set up (downloads, cookies, permissions) while its first tab
+  opens, its commands sent together, instead of one after another before it.
+- docs/scaling.md says how to set up a proxy checker: a session per proxy is bound by the
+  browser process, and more browsers help.
 
 - The README is a third as long, with examples of everyday tasks and two recorded demos: a
   terminal reading 20 pages through one Chrome, and Wikipedia searched like a person.

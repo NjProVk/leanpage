@@ -259,6 +259,11 @@ class Plan:
     save_to: Any = None  # A Path: raw mode writes the body there instead of keeping it.
     init_scripts: tuple[str, ...] = ()  # Run in every document before the page's own.
     visible: bool = False  # Also read the HTML of what a visitor sees (visible.py).
+    # A document answering with another status is read at its response, as raw mode reads
+    # it: nothing rendered, nothing waited for. None: every status is rendered.
+    expect_status: frozenset[int] | None = None
+    # detect_blocks: a 429 is read the same way. It never turns into the page by itself.
+    cut_rate_limited: bool = False
 
 
 class Tab:
@@ -316,6 +321,7 @@ class Tab:
         # Redirects followed on the way to the document: (url, status, reason, headers).
         self.hops: list[tuple[str, int, str, dict[str, str]]] = []
         self.stopped = False  # We ended the navigation ourselves, at the response we wanted.
+        self.unexpected = False  # Stopped there for its status (expect_status, a 429).
         self.body: bytes | None = None
         self.first = True  # The request we were asked to send has not left yet.
         self.answered = False  # Its final, non-redirect response has arrived.
@@ -642,6 +648,15 @@ class Tab:
                             await self._stop_at(
                                 event, status, headers, read_body=plan.mode == "raw"
                             )
+                            return
+                        unwanted = plan.expect_status is not None and (
+                            status not in plan.expect_status
+                        )
+                        if unwanted or (plan.cut_rate_limited and status == 429):
+                            # Not the answer that was asked for: read as raw mode reads it,
+                            # before anything is rendered or waited for.
+                            self.unexpected = True
+                            await self._stop_at(event, status, headers, read_body=True)
                             return
                         self.status, self.response_headers = status, headers
                         self.final_url = event["request"]["url"]

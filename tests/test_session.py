@@ -392,3 +392,29 @@ def test_consent_reject_answers_google_before_it_asks():
             AsyncSession(consent="accept")
 
     run(scenario)
+
+
+def test_an_answer_with_another_status_is_read_at_once():
+    # A proxy checker waits for a selector only the results page has. Google's "unusual
+    # traffic" page (429) never gets it: without these it would wait out the timeout.
+    async def scenario(origin):
+        async with AsyncSession(timeout=8, mode="fast") as session:
+            started = time.monotonic()
+            refused = await session.get(
+                origin.url("/slow-down/expected"), wait_for="#never", expect_status=200
+            )
+            assert refused.status_code == 429 and "slow down" in refused.text
+            assert time.monotonic() - started < 4, "read at its response, not waited out"
+            page = await session.get(origin.url("/"), wait_for="#js", expect_status=(200, 304))
+            assert 'data-app="loaded"' in page.text, "the status asked for is rendered"
+            first = await session.get(origin.url("/slow-down/auto"), mode="auto", expect_status=200)
+            assert first.status_code == 429 and first.mode in ("http", "raw"), "not rendered"
+            for wrong in ("200", 99, [], True):
+                with pytest.raises(ValueError):
+                    await session.get(origin.url("/"), expect_status=wrong)
+        async with AsyncSession(timeout=8, mode="fast", detect_blocks=True) as session:
+            started = time.monotonic()
+            limited = await session.get(origin.url("/slow-down/blocks"), wait_for="#never")
+            assert limited.blocked == "rate-limit" and time.monotonic() - started < 4
+
+    run(scenario)

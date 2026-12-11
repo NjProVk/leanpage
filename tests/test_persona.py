@@ -203,3 +203,34 @@ def test_workers_report_the_same_profile_as_their_page():
                 assert seen["worker"] == seen["page"], seen
 
     run(scenario)
+
+
+def test_a_place_is_asked_once_for_every_session_of_the_process(monkeypatch):
+    # A proxy checker opens a session per proxy: what one session learnt, the next one knows.
+    async def scenario(origin):
+        monkeypatch.setenv("LEANPAGE_GEO_URL", origin.url("/geo"))
+        for _ in range(2):
+            async with AsyncSession(geo="auto") as session:
+                seen = (await session.get(origin.url("/"), mode="fast", evaluate=PROBE)).result
+                assert seen["timezone"] == "Asia/Tokyo"
+        assert origin.paths().count("/geo") == 1
+
+    run(scenario)
+
+
+def test_a_dead_proxy_fails_at_once_with_geo_auto(monkeypatch):
+    import time
+
+    from helpers import closed_port
+    from leanpage import ProxyError
+
+    async def scenario(origin):
+        monkeypatch.setenv("LEANPAGE_GEO_URL", origin.url("/geo"))
+        proxy = f"http://127.0.0.1:{closed_port()}"
+        async with AsyncSession(geo="auto", proxy=proxy, timeout=20) as session:
+            started = time.monotonic()
+            with pytest.raises(ProxyError):
+                await session.get(origin.url("/"), mode="fast")
+            assert time.monotonic() - started < 8, "not after a lookup per service"
+
+    run(scenario)
