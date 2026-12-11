@@ -351,9 +351,10 @@ class HarRecorder:
     """Writes what a page sends and gets as HAR 1.2. Bodies only with `content=True`:
     they are kept in memory until the file is written."""
 
-    def __init__(self, cdp, session: str, *, content: bool = False):
+    def __init__(self, cdp, session: str, *, content: bool = False, keep=None):
         self._watch = _Watch(cdp, session)
         self._content = content
+        self._keep = keep  # Given a request as it is sent: whether it is recorded.
         self._entries: dict[str, dict] = {}
         self._order: list[str] = []
         self._bodies: list[asyncio.Task] = []
@@ -369,6 +370,8 @@ class HarRecorder:
 
     def _sent(self, event: dict) -> None:
         key = event["requestId"]
+        if self._keep is not None and key not in self._entries and not self._keep(event):
+            return
         redirect = event.get("redirectResponse")
         if redirect is None and key in self._entries:
             return  # Chromium tells some requests twice; DevTools keeps the first too.

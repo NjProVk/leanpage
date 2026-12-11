@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 
 from . import cdp as protocol
 from . import compat, human
-from .engine import create
+from .engine import create, spawn
 from .errors import (
     BrowserClosedError,
     JavaScriptError,
@@ -88,6 +88,9 @@ _NATIVE = {
 }
 _LAST = len(_NATIVE)
 CAPTURE_LIMIT = 20 * 1024 * 1024  # A recorded response larger than this keeps no body.
+# An uncompressed body of at most this size is read in one message rather than in parts.
+# A compressed one never is: its size once decoded is not told, and could pass the limit.
+_ONE_MESSAGE = 8 * 1024 * 1024
 # Bodies `capture` leaves unread: streams that never end, whose body would never come, and
 # binary kinds whose size is not told. A body comes in one message, and one past the
 # connection's limit would close it.
@@ -180,6 +183,24 @@ _MATCHES = "selector => [...document.querySelectorAll(selector)].map(e => e.oute
 # Headers of a document read before that are not sent to Chromium again with it: its
 # cookies are in the browser already, and the body is handed over decoded.
 _NOT_REPLAYED = frozenset({"set-cookie", "content-encoding", "content-length", "transfer-encoding"})
+# What the next page of a reused tab could read of the one before it. The tab's navigations
+# keep its browsing context group, so window.name would last across sites.
+_FORGET = "try { sessionStorage.clear() } catch (error) {} window.name = ''"
+# That page runs until the next one replaces it. Its timeouts and intervals (numbered
+# together, from 1) are cleared, so that it asks for less meanwhile.
+_QUIET = "try { for (let id = setTimeout(() => {}); id > 0; id--) clearTimeout(id) } catch (e) {}"
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _address(url: str) -> tuple:
+    """A URL as Chrome compares two for being the same document, fragment aside."""
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    try:
+        port = parts.port or _DEFAULT_PORTS.get(scheme)
+    except ValueError:
+        port = None
+    return scheme, (parts.hostname or "").lower(), port, parts.path or "/", parts.query
 
 
 def fold(*sources) -> dict[str, tuple[str, str]]:
@@ -278,10 +299,14 @@ class Tab:
     # Whether Chromium blocks URL patterns itself (Network.setBlockedURLs).
     native_blocking = True
 
-    def __init__(self, cdp, context: str, proxy: Proxy | None, owner=None):
+    def __init__(self, cdp, context: str, proxy: Proxy | None, owner=None, hidden=False):
         self.cdp = cdp
         self.context = context
         self.proxy = proxy
+        # Outside any window, for requests that stop at the response. A window is most of
+        # what a new tab costs the browser process; but a page outside one is never drawn:
+        # it reports itself hidden, gets no animation frames, and its outer size is 0.
+        self.hidden = hidden
         self.owner = owner  # The session; a tab is not kept for a session that has closed.
         self.key = (id(owner), proxy)  # Whose requests this tab can serve.
         self.target = ""
@@ -289,7 +314,9 @@ class Tab:
         self.frame = ""
         self.closed = False
         self.dirty = False  # Left about:blank; must be emptied before it is reused.
+        self.leftover = False  # Still runs the page of an earlier request (see `current`).
         self.idle_since = 0.0
+        self.emptying: asyncio.TimerHandle | None = None  # Parked with its page: when it goes.
         self.changed = asyncio.Event()
         self._applied: dict = {}  # Settings in force on this target.
         self._script: str | None = None  # The id of the persona's script on this target.
@@ -342,6 +369,27 @@ class Tab:
     def reusable(self) -> bool:
         return not (self.closed or self.failure or self.cdp._closed)
 
+    @property
+    def current(self) -> bool:
+        """Whether what the tab's page asks for is this request's. Not while a page before
+        it, which the tab went straight on from (`refresh`), runs on: until this request's
+        document is shown, nothing that page asks for is captured, kept, counted or recorded."""
+        return not self.leftover or (self.ours is not None and self.ours in self.commits)
+
+    def _this_request(self, event: dict) -> bool:
+        """A request of this request's: any once its document is shown, and before that the
+        navigation itself, whose id is its document's."""
+        return self.current or event["requestId"] == event.get("loaderId")
+
+    def rest(self) -> None:
+        """The request is over; its page stays until the tab is emptied or used again."""
+        self._begin(None)
+
+    def cancel_emptying(self) -> None:
+        if self.emptying is not None:
+            self.emptying.cancel()
+            self.emptying = None
+
     async def _send(self, method: str, params: dict | None = None, timeout=None) -> dict:
         return await self.cdp.send(method, params, self.session, timeout=timeout or self.timeout)
 
@@ -361,10 +409,13 @@ class Tab:
 
     async def create(self) -> None:
         cdp = self.cdp
+        params = {"url": "about:blank", "browserContextId": self.context}
+        if self.hidden:
+            params |= {"hidden": True, "background": True}
         created = await create(
             cdp,
             "Target.createTarget",
-            {"url": "about:blank", "browserContextId": self.context},
+            params,
             lambda result: ("Target.closeTarget", {"targetId": result["targetId"]}),
         )
         self.target = self.frame = created["targetId"]  # A page's main frame shares its id.
@@ -395,6 +446,8 @@ class Tab:
         request = event.get("requestId", "")
         if request in self._served:
             return  # Answered from memory: nothing came over the network.
+        if not self.current:
+            return  # The page before: a document's own bytes come once it is shown.
         counted = self._bytes.get(request, 0)
         if "response" in event:  # responseReceived: the headers so far.
             self._bytes[request] = max(counted, event["response"].get("encodedDataLength", 0))
@@ -451,10 +504,12 @@ class Tab:
         headers, sometimes a navigation that never ends, and content that is the site's
         offline copy rather than the server's answer. Chromium honours the bypass only
         while the Network domain is enabled; its events are left unsubscribed, and nothing
-        is buffered for them.
+        is buffered for them. The two calls work in either order, so they go together.
         """
-        await self._send("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0})
-        await self._send("Network.setBypassServiceWorker", {"bypass": True})
+        await asyncio.gather(
+            self._send("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0}),
+            self._send("Network.setBypassServiceWorker", {"bypass": True}),
+        )
 
     async def prepare(self, plan: Plan, identity: dict | None) -> None:
         """Make this tab ready for `plan`, sending only what differs from its current state."""
@@ -462,7 +517,9 @@ class Tab:
         self.loads += 1
         if self.har is not None:
             self.har.close()
-        self.har = HarRecorder(self.cdp, self.session) if plan.har else None
+        self.har = (
+            HarRecorder(self.cdp, self.session, keep=self._this_request) if plan.har else None
+        )
         self.changed.clear()
         auth = self.proxy is not None and self.proxy.http_login
         override = dict(identity or {})
@@ -662,7 +719,7 @@ class Tab:
                         self.final_url = event["request"]["url"]
                         self.answered = True
                         self.changed.set()
-                elif not top and status:
+                elif not top and status and self.current:
                     if plan.capture:
                         await self._capture(event, status)
                     if plan.static_cache is not None and kind in CACHED:
@@ -854,9 +911,18 @@ class Tab:
         matcher = _url_matcher(plan.block_urls)
         return bool(matcher and matcher.fullmatch(url))
 
-    async def _body_of(self, request_id: str) -> bytes:
-        """The body of a paused response, read in parts. In one message, as getResponseBody
+    async def _body_of(self, request_id: str, headers: dict) -> bytes:
+        """The body of a paused response. One that says it is small and is not compressed
+        comes in one message; any other is read in parts: in one message, as getResponseBody
         hands it over, a large one would pass the connection's limit and close it."""
+        length = headers.get("content-length", "")
+        plain = headers.get("content-encoding", "identity").strip().lower() in ("", "identity")
+        # Base64 and JSON escapes make the message larger than the body: well within limits.
+        small = min(_ONE_MESSAGE, protocol.MAX_MESSAGE // 8)
+        if plain and length.isdigit() and int(length) <= small:
+            reply = await self._send("Fetch.getResponseBody", {"requestId": request_id})
+            data = reply.get("body", "")
+            return base64.b64decode(data) if reply.get("base64Encoded") else data.encode("utf-8")
         reply = await self._send("Fetch.takeResponseBodyAsStream", {"requestId": request_id})
         handle, parts = reply["stream"], []
         try:
@@ -870,8 +936,8 @@ class Tab:
                 if chunk.get("eof"):
                     return b"".join(parts)
         finally:
-            with contextlib.suppress(LeanpageError, TimeoutError):
-                await self._send("IO.close", {"handle": handle}, timeout=2)
+            # Not waited for: nothing after it depends on the stream being closed.
+            spawn(self._send("IO.close", {"handle": handle}, timeout=2))
 
     async def _save_body(self, request_id: str, target) -> None:
         """The body of a paused response written to `target` as it is read, a megabyte at
@@ -907,7 +973,7 @@ class Tab:
         if read_body and self.plan.save_to is not None and status < 400:
             await self._save_body(event["requestId"], self.plan.save_to)
         elif read_body:
-            self.body = await self._body_of(event["requestId"])
+            self.body = await self._body_of(event["requestId"], headers)
         self.status, self.response_headers = status, headers
         self.final_url = event["request"]["url"]
         self.answered = True
@@ -941,11 +1007,13 @@ class Tab:
 
     async def navigate(self) -> None:
         plan = self.plan
-        params = {"url": plan.url}
+        # Not "typed", the default: for a typed address of another site Chrome starts a new
+        # renderer process, and a reused tab would gain nothing. The request is the same.
+        params = {"url": plan.url, "transitionType": "auto_toplevel"}
         if plan.referer:
             params["referrer"] = plan.referer
-        # A stopped request never replaces the page, so the tab needs no emptying afterwards.
-        self.dirty = plan.mode not in EARLY
+        # A stopped request never replaces the page: the tab keeps what it had.
+        self.dirty = self.dirty or plan.mode not in EARLY
         result = await self._send("Page.navigate", params)
         self._alive()
         error = result.get("errorText")
@@ -1210,13 +1278,45 @@ class Tab:
     async def pdf(self) -> bytes:
         return await print_pdf(self._sent, self.plan.pdf)
 
+    async def refresh(self, url: str) -> bool:
+        """Ready a tab that still holds its last page for a request to `url`, without the
+        trip through about:blank: the page stops loading, what the next page could read of
+        it is cleared, its timers too, and the navigation replaces the rest. The same address
+        again is a new load all the same; only one with a fragment would be a jump within the
+        page, so that page is emptied first. False when the page does not answer: the tab is
+        of no use."""
+        tell = {"expression": f"{_FORGET}; {_QUIET}; location.href", "returnByValue": True}
+        outcomes = await asyncio.gather(
+            self._send("Page.stopLoading", timeout=2),
+            self._send("Runtime.evaluate", tell, timeout=2),
+            return_exceptions=True,
+        )
+        for outcome in outcomes:
+            if isinstance(outcome, ProtocolError):
+                continue  # The document is being replaced: emptied below.
+            if isinstance(outcome, (LeanpageError, TimeoutError)):
+                return False
+            if isinstance(outcome, BaseException):
+                raise outcome
+        told = outcomes[1]
+        here = told.get("result", {}).get("value") if isinstance(told, dict) else None
+        if isinstance(here, str) and not ("#" in url and _address(here) == _address(url)):
+            self.leftover = True
+            return True
+        try:
+            await self.empty()
+        except (LeanpageError, TimeoutError):
+            return False
+        return True
+
     async def empty(self) -> None:
         """Drop the page it holds: its memory, timers and connections. Then it can wait."""
         self._begin(None)
         if self.dirty:
             # sessionStorage belongs to the tab and would be seen by the next page of the
-            # same site. It has to be gone before the page is, hence one call after the other.
-            forget = {"expression": "try { sessionStorage.clear() } catch (error) {}"}
+            # same site; window.name by any next page. It has to be gone before the page
+            # is, hence one call after the other.
+            forget = {"expression": _FORGET}
             with contextlib.suppress(ProtocolError):
                 await self._send("Runtime.evaluate", forget, timeout=2)
             reply = await self._send("Page.navigate", {"url": "about:blank"}, timeout=3)
@@ -1233,10 +1333,11 @@ class Tab:
                         if "load" in self.reached.get(loader, ()):
                             break
                         await self.changed.wait()
-            self.dirty = False
+            self.dirty = self.leftover = False
 
     async def close(self) -> None:
         self.closed = True
+        self.cancel_emptying()
         for remove in self._removers:
             remove()
         self._removers.clear()

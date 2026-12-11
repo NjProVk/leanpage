@@ -112,6 +112,50 @@ class CDP:
             if not future.done():
                 future.cancel()
 
+    async def send_all(
+        self,
+        calls: list[tuple[str, dict | None]],
+        session: str | None = None,
+        timeout: float | None = None,
+    ) -> list[dict]:
+        """Several commands of one session, written one after another without waiting for
+        a reply in between: Chromium runs a session's commands in the order they come. The
+        replies, in the same order; the first error is raised once all have come."""
+        if self._closed:
+            raise BrowserClosedError("Chromium connection is closed")
+        loop = asyncio.get_running_loop()
+        sent: list[tuple[int, str, asyncio.Future]] = []
+        try:
+            async with compat.timeout(self.timeout if timeout is None else timeout):
+                for method, params in calls:
+                    message_id = next(self._ids)
+                    message: dict[str, Any] = {
+                        "id": message_id,
+                        "method": method,
+                        "params": params or {},
+                    }
+                    if session:
+                        message["sessionId"] = session
+                    future = loop.create_future()
+                    self._pending[message_id] = future
+                    sent.append((message_id, method, future))
+                    await self.websocket.send(json.dumps(message))
+                replies = [await future for _, _, future in sent]
+            for (_, method, _), reply in zip(sent, replies, strict=True):
+                if "error" in reply:
+                    raise ProtocolError(method, reply["error"])
+            return [reply.get("result", {}) for reply in replies]
+        except Exception as exc:
+            if not _closed(exc):
+                raise
+            self._closed = True
+            raise BrowserClosedError("Chromium connection is closed") from exc
+        finally:
+            for message_id, _, future in sent:
+                self._pending.pop(message_id, None)
+                if not future.done():
+                    future.cancel()
+
     def _task_done(self, task: asyncio.Task) -> None:
         self._tasks.discard(task)
         if not task.cancelled() and task.exception():

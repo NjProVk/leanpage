@@ -16,12 +16,25 @@ from pathlib import Path
 from typing import Any
 
 from . import compat, human
+from .engine import spawn
 from .errors import JavaScriptError, LeanpageError, ProtocolError
 from .human import InputState
 from .locators import OUTLINE, is_ref, query
 from .visible import SCRIPT as VISIBLE
 
 _groups = itertools.count(1)
+
+
+class _Batch:
+    """Input commands kept to be sent together (see `Actions._inputs`)."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+
+    async def add(self, method: str, params: dict) -> dict:
+        self.calls.append((method, params))
+        return {}
+
 
 # Named keys for press() and type(): key, code, Windows virtual key code, text it types.
 _NAMED_KEYS = {
@@ -205,6 +218,11 @@ class Actions:
 
     async def _input(self, method: str, params: dict) -> dict:
         raise NotImplementedError
+
+    async def _inputs(self, calls: list[tuple[str, dict]]) -> None:
+        """Input commands in order; a page sends them without waiting for each to be taken."""
+        for method, params in calls:
+            await self._input(method, params)
 
     async def _offset(self) -> tuple[float, float]:
         return 0.0, 0.0
@@ -518,17 +536,17 @@ class Actions:
             await self._still(found, quad)
         await self._send("DOM.scrollIntoViewIfNeeded", {"objectId": found})
 
-    async def _reach(self, selector: str, like_a_person: bool, expression=None) -> None:
+    async def _reach(self, selector: str, like_a_person: bool, expression=None, send=None) -> None:
         """Bring the mouse onto the first matching element: straight to its middle, or
         along a hand's path to some point of it. A person's mouse that is on the element
-        already stays where it is."""
+        already stays where it is. `send` takes the straight move instead of the page."""
         state = self._state
         # A person's hand follows an element that moved while it travelled: a scroll that
         # was still running, content that appeared above it. Looked at again on arrival.
         for _ in range(3 if like_a_person else 1):
             x, y, quad = await self._located(selector, like_a_person, expression)
             if not like_a_person:
-                await human.jump(self._input, state, x, y)
+                await human.jump(send or self._input, state, x, y)
                 return
             if state.position is not None and _inside(state.position, quad):
                 return
@@ -547,7 +565,8 @@ class Actions:
                 if attempt == 4 or not any(word in str(error).lower() for word in gone):
                     raise
             finally:
-                await self._release(group)
+                # Not waited for: nothing that follows uses the group's objects.
+                spawn(self._release(group))
             await asyncio.sleep(0.05)
         raise AssertionError("unreachable")
 
@@ -575,20 +594,28 @@ class Actions:
         if button not in human.BUTTONS:
             raise ValueError('button must be "left", "right" or "middle"')
         await self.wait_for(selector, visible=True, timeout=timeout)
-        like_a_person = self._human(humanize)
-        await self._reach(selector, like_a_person)
-        await self._clicks(button, count, like_a_person)
+        if self._human(humanize):
+            await self._reach(selector, True)
+            await self._clicks(button, count, True)
+            return
+        # The move and the clicks go out together, none waiting for the one before to be
+        # taken; the page gets them in this order all the same.
+        batch = _Batch()
+        await self._reach(selector, False, send=batch.add)
+        await self._clicks(button, count, False, send=batch.add)
+        await self._inputs(batch.calls)
 
-    async def _clicks(self, button: str, count: int, like_a_person: bool) -> None:
+    async def _clicks(self, button: str, count: int, like_a_person: bool, send=None) -> None:
         """Press and release a button where the mouse is, `count` times."""
+        send = send or self._input
         state = self._state
         for click in range(1, count + 1):
             if like_a_person:
                 await asyncio.sleep(state.random.uniform(0.05, 0.16))
-            await human.press(self._input, state, button, click)
+            await human.press(send, state, button, click)
             if like_a_person:
                 await asyncio.sleep(state.random.uniform(0.05, 0.13))
-            await human.release(self._input, state, button, click)
+            await human.release(send, state, button, click)
 
     async def hover(
         self, selector: str, *, timeout: float | None = None, humanize: bool | None = None
@@ -705,7 +732,7 @@ class Actions:
         )
 
     async def _key_event(
-        self, kind: str, key: tuple, modifiers: int, text: bool, repeat: bool = False
+        self, kind: str, key: tuple, modifiers: int, text: bool, repeat: bool = False, send=None
     ) -> None:
         name, code, key_code, typed = key
         params = {
@@ -725,7 +752,7 @@ class Actions:
                 params["commands"] = [command]
         if repeat:
             params["autoRepeat"] = True
-        await self._input("Input.dispatchKeyEvent", params)
+        await (send or self._input)("Input.dispatchKeyEvent", params)
 
     async def press(
         self,
@@ -834,6 +861,10 @@ class Actions:
         rng = state.random
         shift = _NAMED_KEYS["Shift"]
         shifted = False  # Shift is down for this text (and not held with key_down()).
+        # Without pauses the keys go out together, none waiting for the one before to be
+        # taken; the page gets them in this order all the same.
+        batch = None if like_a_person or delay else _Batch()
+        send = batch.add if batch is not None else self._input
         for index, char in enumerate(text):
             if index and like_a_person:
                 await asyncio.sleep(human.key_gap(rng, delay or None, text[index - 1]))
@@ -841,24 +872,26 @@ class Actions:
                 await asyncio.sleep(delay)
             key = _key("Enter" if char == "\n" else char)
             if key is None:
-                await self._input("Input.insertText", {"text": char})
+                await send("Input.insertText", {"text": char})
                 continue
             if _needs_shift(char) and not shifted and not state.modifiers & 8:
-                await self._key_event("rawKeyDown", shift, state.modifiers | 8, False)
+                await self._key_event("rawKeyDown", shift, state.modifiers | 8, False, send=send)
                 shifted = True
                 if like_a_person:
                     await asyncio.sleep(rng.uniform(0.03, 0.09))
             modifiers = state.modifiers | (8 if _needs_shift(char) else 0)
-            await self._key_event("keyDown", key, modifiers, True)
+            await self._key_event("keyDown", key, modifiers, True, send=send)
             if like_a_person:
                 await asyncio.sleep(human.key_hold(rng))
-            await self._key_event("keyUp", key, modifiers, False)
+            await self._key_event("keyUp", key, modifiers, False, send=send)
             following = text[index + 1] if index + 1 < len(text) else ""
             if shifted and not _needs_shift(following):
                 if like_a_person:
                     await asyncio.sleep(rng.uniform(0.02, 0.06))
-                await self._key_event("keyUp", shift, state.modifiers, False)
+                await self._key_event("keyUp", shift, state.modifiers, False, send=send)
                 shifted = False
+        if batch is not None and batch.calls:
+            await self._inputs(batch.calls)
 
     async def select(
         self,
