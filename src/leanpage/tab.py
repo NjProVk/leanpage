@@ -307,6 +307,8 @@ class Tab:
         # what a new tab costs the browser process; but a page outside one is never drawn:
         # it reports itself hidden, gets no animation frames, and its outer size is 0.
         self.hidden = hidden
+        # Its context goes through leanpage's relay, which logs in to the proxy itself.
+        self.relayed = False
         self.owner = owner  # The session; a tab is not kept for a session that has closed.
         self.key = (id(owner), proxy)  # Whose requests this tab can serve.
         self.target = ""
@@ -468,7 +470,7 @@ class Tab:
         plan = self.plan
         document = {"urlPattern": "*", "resourceType": "Document"}
         patterns = [document | {"requestStage": "Response"}]
-        auth = self.proxy is not None and self.proxy.http_login
+        auth = self.proxy is not None and self.proxy.http_login and not self.relayed
         unframed = plan.frames is not True and plan.mode not in EARLY
         if auth or self.headers or plan.method != "GET" or plan.document is not None or unframed:
             patterns.append(document | {"requestStage": "Request"})
@@ -521,7 +523,7 @@ class Tab:
             HarRecorder(self.cdp, self.session, keep=self._this_request) if plan.har else None
         )
         self.changed.clear()
-        auth = self.proxy is not None and self.proxy.http_login
+        auth = self.proxy is not None and self.proxy.http_login and not self.relayed
         override = dict(identity or {})
         if self.agent:
             override["userAgent"] = self.agent[1]

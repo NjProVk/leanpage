@@ -306,6 +306,11 @@ def _retrieved(future: asyncio.Future) -> None:
         future.exception()
 
 
+def _relayable(proxy: Proxy | None) -> bool:
+    """Whether a spare context, behind leanpage's relay, can stand for this proxy."""
+    return proxy is not None and proxy.scheme in ("http", "socks4", "socks4a", "socks5", "socks5h")
+
+
 def _statuses(value) -> frozenset[int] | None:
     """expect_status, checked: a status code or several, as a set; None for any."""
     if value is None:
@@ -645,6 +650,7 @@ class AsyncSession:
         self._tabs: set[Tab] = set()
         self._http = HttpClients()  # mode="http": curl_cffi clients, made when first used.
         self._pages: set = set()  # Pages from open(), each holding a tab slot until closed.
+        self._ready_made: set[str] = set()  # Contexts from the engine's spares, behind the relay.
         self._closed = False
         self._closing: asyncio.Task | None = None
 
@@ -705,7 +711,9 @@ class AsyncSession:
             return (await self._relay(proxy)).address.replace("socks5://", "socks5h://", 1)
         return proxy.curl if proxy else None
 
-    async def _context(self, engine: Engine, cdp, proxy: Proxy | None) -> str:
+    async def _context(self, engine: Engine, cdp, proxy: Proxy | None, spare=False) -> str:
+        """The browser context of `proxy`; a new one is taken from the engine's spares when
+        `spare` allows (a rendered page: a status or raw read is cheaper without a window)."""
         if self._bound != engine.generation:
             self._contexts.clear()  # They died with the Chromium that held them.
             self._bound = engine.generation
@@ -715,28 +723,40 @@ class AsyncSession:
         async with self._lock:
             if proxy in self._contexts:
                 return self._contexts[proxy]
-            params: dict = {"disposeOnDetach": True, "proxyServer": "direct://"}
-            server = await self._server_for(proxy)
-            if server:
-                params |= {"proxyServer": server, "proxyBypassList": "<-loopback>"}
-            created = await create(
-                cdp,
-                "Target.createBrowserContext",
-                params,
-                lambda result: (
-                    "Target.disposeBrowserContext",
-                    {"browserContextId": result["browserContextId"]},
-                ),
-            )
-            context = created["browserContextId"]
             # Independent of each other: sent together, as a busy browser answers each one
             # only after its queue, and one after another they would wait in it in turn.
-            setup = [
-                cdp.send(
-                    "Browser.setDownloadBehavior",
-                    {"behavior": "deny", "browserContextId": context},
+            setup = []
+            ready_made = None
+            if spare and _relayable(proxy) and proxy not in self._relays and engine.cdp is cdp:
+                ready_made = engine.take_spare()
+            if ready_made is not None:  # With its tab: the relay is told where to go.
+                relay, context, tab = ready_made
+                relay.upstream, relay.resolver = proxy, self._resolver
+                self._relays[proxy] = relay
+                self._ready_made.add(context)
+                tab.owner, tab.proxy, tab.key, tab.relayed = self, proxy, (id(self), proxy), True
+                engine.adopt(tab)
+            else:
+                params: dict = {"disposeOnDetach": True, "proxyServer": "direct://"}
+                server = await self._server_for(proxy)
+                if server:
+                    params |= {"proxyServer": server, "proxyBypassList": "<-loopback>"}
+                created = await create(
+                    cdp,
+                    "Target.createBrowserContext",
+                    params,
+                    lambda result: (
+                        "Target.disposeBrowserContext",
+                        {"browserContextId": result["browserContextId"]},
+                    ),
                 )
-            ]
+                context = created["browserContextId"]
+                setup.append(
+                    cdp.send(
+                        "Browser.setDownloadBehavior",
+                        {"behavior": "deny", "browserContextId": context},
+                    )
+                )
             cookies = list(self._cookie_records)
             if self._consent:  # Google's consent page never comes: the answer is there.
                 cookies += consent_cookies(self._consent, time.time())
@@ -801,6 +821,7 @@ class AsyncSession:
 
     def _dispose(self, engine: Engine, cdp, context: str) -> None:
         self._seeded = {seeded for seeded in self._seeded if seeded[0] != context}
+        self._ready_made.discard(context)
         self._http.forget(context)
         engine.forget((context,))
         if engine.chromium is not None and engine.chromium.workers is not None:
@@ -1193,7 +1214,7 @@ class AsyncSession:
         self._busy[proxy] += 1
         try:
             cdp = await engine.connect()
-            context = await self._context(engine, cdp, proxy)
+            context = await self._context(engine, cdp, proxy, spare=plan.mode not in EARLY)
             self._http.hold(context)
             held = context
             cookies = self._cookies_for(plan, context)
@@ -1210,7 +1231,7 @@ class AsyncSession:
                     # Status and raw requests stop at the response: nothing is drawn, and
                     # a new tab for them needs no window.
                     drawn = plan.mode not in EARLY
-                    make = lambda: Tab(cdp, context, proxy, self, hidden=not drawn)  # noqa: E731
+                    make = lambda: self._tab(cdp, context, proxy, hidden=not drawn)  # noqa: E731
                     tab = await engine.checkout(context, make, drawn)
                     # A tab that still holds its last page goes straight on from there.
                     while tab.dirty and not await tab.refresh(plan.url):
@@ -1350,6 +1371,11 @@ class AsyncSession:
             else:
                 self._tabs.discard(tab)
                 engine.give_back(tab, reusable)
+
+    def _tab(self, cdp, context: str, proxy: Proxy | None, hidden: bool) -> Tab:
+        tab = Tab(cdp, context, proxy, self, hidden=hidden)
+        tab.relayed = context in self._ready_made
+        return tab
 
     async def _located(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Plan:
         """`plan` with the timezone, language and location of where `proxy` sends from,
