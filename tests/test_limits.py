@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 import leanpage.limits as limits
 from leanpage.engine import Options
 
@@ -209,3 +211,14 @@ def test_an_adaptive_limit_follows_the_cpu():
         assert engine.max_pages == 3, "and up again once the CPU is free"
 
     asyncio.run(scenario())
+
+
+def test_the_cpu_in_use_counts_only_the_cores_this_process_may_use():
+    # taskset or a container's cpuset: the other cores may be idle while these are full.
+    stat = (
+        "cpu  400 0 400 200 0 0 0 0\ncpu0 300 0 300 0 0 0 0 0\ncpu1 100 0 100 200 0 0 0 0\nintr 1\n"
+    )
+    busy, every = limits._machine_cpu(stat, allowed={0})
+    assert busy == every, "its one core is busy all the time"
+    busy, every = limits._machine_cpu(stat, allowed={0, 1})
+    assert busy / every == pytest.approx(0.8)

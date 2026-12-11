@@ -132,6 +132,7 @@ class _Probe:
         self.other = f"http://localhost:{port}"
         self.session = AsyncSession(cookies={"leanpage_probe": "1"}, timeout=20)
         self.session._engine = self.engine
+        self.session._pinned = True  # Headers are the same in a browser without images.
         self.engine.sessions.add(self.session)
         return self
 
@@ -541,7 +542,9 @@ class HttpClients:
         else:
             self._jars.pop(context, None)
 
-    async def _jar(self, cdp, context: str) -> list:
+    async def _jar(self, cdp, context: str | None) -> list:
+        if context is None:  # A request made without the session's cookies.
+            return []
         jar = self._jars.get(context)
         if jar is None:
             changes = self._changes
@@ -811,7 +814,9 @@ class HttpClients:
             self._learnt(self._preflights, key, now + seconds)
         return _size(answer)
 
-    async def _keep_cookies(self, cdp, context: str, answer, url: str) -> None:
+    async def _keep_cookies(self, cdp, context: str | None, answer, url: str) -> None:
+        if context is None:
+            return  # Made without the session's cookies: what it was given is not kept.
         cookies = [
             cookie
             for header in answer.headers.get_list("set-cookie")

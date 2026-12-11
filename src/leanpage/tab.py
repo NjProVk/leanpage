@@ -144,7 +144,11 @@ _SNAPSHOT = """(() => {
   else text = (d.doctype ? new XMLSerializer().serializeToString(d.doctype) + '\\n' : '')
     + (d.documentElement ? (SHADOW ? flat(d) : d.documentElement.outerHTML) : '');
   const entry = performance.getEntriesByType('navigation')[0];
-  return {url: location.href, text, protocol: (entry && entry.nextHopProtocol) || ''};
+  // What came over the network, as the page counts it: the document and every file. A file
+  // of another site that does not allow timing (Timing-Allow-Origin) counts 0.
+  let bytes = entry ? entry.transferSize : 0;
+  for (const file of performance.getEntriesByType('resource')) bytes += file.transferSize;
+  return {url: location.href, text, protocol: (entry && entry.nextHopProtocol) || '', bytes};
 })()"""
 
 
@@ -190,6 +194,8 @@ _FORGET = "try { sessionStorage.clear() } catch (error) {} window.name = ''"
 # together, from 1) are cleared, so that it asks for less meanwhile.
 _QUIET = "try { for (let id = setTimeout(() => {}); id > 0; id--) clearTimeout(id) } catch (e) {}"
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+# What a new tab has before `prepare` sends anything: a setting at this value needs no call.
+_INITIAL = {"insecure": False, "bare": False, "network": False, "blocked": ()}
 
 
 def _address(url: str) -> tuple:
@@ -327,6 +333,10 @@ class Tab:
         self.loads = 0  # Requests this tab has served: more than one, it was reused.
         self.workers_dressed = False  # Its workers get the session's profile.
         self.har: HarRecorder | None = None  # Recording this request, with plan.har.
+        # Its first request, in a context nothing has loaded in yet: no service worker can
+        # answer, so the Network domain stays off (see `prepare`). The session sets it.
+        self.fresh = False
+        self._native = Tab.native_blocking  # Blocked addresses are dropped by Chromium.
         # Where the mouse is on this tab: it stays there from one request to the next.
         seed = owner._next_seed() if hasattr(owner, "_next_seed") else None
         self.input_state = human.InputState(random.Random(seed) if seed is not None else None)
@@ -356,6 +366,8 @@ class Tab:
         self.answered = False  # Its final, non-redirect response has arrived.
         self.protocol = ""  # What Chrome spoke to the site, once the page is read.
         self.early = False  # `stop_when` matched before the page was done.
+        self.read_ahead: dict | None = None  # The page, read with `wait_for` (see `_present`).
+        self.page_bytes = 0  # What the page counts it received, when Network events are off.
         self._bytes: dict[str, int] = {}  # Network bytes per request of this page load.
         self._served: set[str] = set()  # Requests answered from the static cache.
         self.committed = False
@@ -459,7 +471,14 @@ class Tab:
             self._bytes[request] = event.get("encodedDataLength", 0) or counted
 
     @property
+    def counting(self) -> bool:
+        """Network events count this request's bytes."""
+        return bool(self._applied.get("network"))
+
+    @property
     def transferred(self) -> int:
+        if not self.counting:
+            return int(self.page_bytes)  # No Network events: as the page counted it.
         return int(sum(self._bytes.values()))
 
     def _patterns(self) -> list[dict]:
@@ -484,7 +503,7 @@ class Tab:
             patterns += [
                 {"urlPattern": pattern, "requestStage": "Request"}
                 for pattern in plan.block_urls
-                if "?" in pattern or not Tab.native_blocking
+                if "?" in pattern or not self._native
             ]
             # Only the responses asked for stop on their way, and only for as long as it takes
             # to read their body: nothing else is buffered.
@@ -536,8 +555,20 @@ class Tab:
             override = as_phone(override) or override
         if not override and self._applied.get("agent"):
             override = {"userAgent": ""}  # Back to the browser's own.
+        # Network events count the bytes, record HAR, and keep service workers out; a context
+        # nothing has loaded in has no service worker, and the page counts its own bytes.
+        network = not self.fresh or bool(plan.har)
+        # Chromium drops blocked addresses itself only while the Network domain is on;
+        # without it they stop in Fetch, which costs a pause only when the page asks for one.
+        self._native = network and Tab.native_blocking
+        native = (
+            tuple(pattern for pattern in plan.block_urls if "?" not in pattern)
+            if plan.mode not in EARLY and self._native
+            else ()
+        )
         wanted = {
             "page": True,
+            "network": network,
             "fetch": {"patterns": self._patterns(), "handleAuthRequests": auth},
             "agent": override or None,
             "insecure": not plan.verify,
@@ -555,17 +586,16 @@ class Tab:
             if plan.mode in EARLY
             else plan.init_scripts,
             # Dropped by Chromium before they are sent: no pause, no round trip each.
-            "blocked": tuple(pattern for pattern in plan.block_urls if "?" not in pattern)
-            if plan.mode not in EARLY and Tab.native_blocking
-            else (),
+            "blocked": native,
         }
         calls = []
         for name, value in wanted.items():
-            if self._applied.get(name, False if name in {"insecure", "bare"} else None) == value:
+            if self._applied.get(name, _INITIAL.get(name)) == value:
                 continue
             if name == "page":
                 calls.append(self._send("Page.enable"))
                 calls.append(self._send("Page.setLifecycleEventsEnabled", {"enabled": True}))
+            elif name == "network":
                 calls.append(self._without_service_workers())
             elif name == "fetch":
                 calls.append(self._send("Fetch.enable", value))
@@ -1067,7 +1097,17 @@ class Tab:
         if self.plan.wait_until == "settled":
             await self._settled()
         if self.plan.wait_for is not None:
-            await self._present(self.plan.wait_for, 0.05)
+            plan = self.plan
+            # Nothing runs between this wait and the read: the page is read in the same call.
+            read = not (
+                plan.wait_for_response
+                or plan.stop_when
+                or plan.evaluate is not None
+                or plan.humanize
+                or plan.scroll
+                or plan.collect
+            )
+            await self._present(plan.wait_for, 0.05, read)
         if self.plan.wait_for_response:
             await self._answered(self.plan.wait_for_response)
 
@@ -1083,10 +1123,13 @@ class Tab:
                 return
             await self.changed.wait()
 
-    async def _present(self, selector: str, interval: float) -> None:
+    async def _present(self, selector: str, interval: float, read: bool = False) -> None:
         """Until an element matches. The page watches its own DOM and answers the moment
-        one appears; every second it answers anyway, so that a tab that failed is noticed."""
+        one appears; every second it answers anyway, so that a tab that failed is noticed.
+        With `read`, the answer is the page itself, read as `snapshot` reads it."""
         expression = _APPEARS.replace("SELECTOR", json.dumps(selector))
+        if read:
+            expression = f"{expression}.then(found => found ? {self._snapshot_script()} : false)"
         params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
         while True:
             self._alive()
@@ -1094,7 +1137,12 @@ class Tab:
                 reply = await self._send("Runtime.evaluate", params)
             except ProtocolError:
                 reply = {}  # The document is being replaced by a navigation: ask the next one.
-            if reply.get("result", {}).get("value") is True:
+            # A rejected promise (a selector that is not CSS) has its error as the value.
+            value = None if reply.get("exceptionDetails") else reply.get("result", {}).get("value")
+            if isinstance(value, dict) and "url" in value:
+                self.read_ahead = value
+                return
+            if value is True:
                 return
             if "SyntaxError" in str(reply.get("exceptionDetails", "")):
                 raise ValueError(f"Invalid CSS selector: {selector!r}")
@@ -1223,18 +1271,21 @@ class Tab:
             raise JavaScriptError(thrown.get("description") or details.get("text", "error"))
         return reply.get("result", {}).get("value")
 
+    def _snapshot_script(self) -> str:
+        return _SNAPSHOT.replace("SHADOW", "true" if self.plan.shadow_dom else "false")
+
     async def snapshot(self) -> tuple[str, str]:
+        value, self.read_ahead = self.read_ahead, None
+        if value is not None:  # Read already, the moment `wait_for` matched.
+            self.protocol = value.get("protocol") or ""
+            self.page_bytes = value.get("bytes") or 0
+            return value["url"], value["text"]
         for attempt in range(3):
             self._alive()
             try:
                 reply = await self._send(
                     "Runtime.evaluate",
-                    {
-                        "expression": _SNAPSHOT.replace(
-                            "SHADOW", "true" if self.plan.shadow_dom else "false"
-                        ),
-                        "returnByValue": True,
-                    },
+                    {"expression": self._snapshot_script(), "returnByValue": True},
                     timeout=15,
                 )
             except ProtocolError:
@@ -1242,6 +1293,7 @@ class Tab:
             value = reply.get("result", {}).get("value")
             if isinstance(value, dict):
                 self.protocol = value.get("protocol") or ""  # "h2", "http/1.1", "h3"
+                self.page_bytes = value.get("bytes") or 0
                 return value["url"], value["text"]
             if attempt < 2:
                 await asyncio.sleep(0.1)  # Mid-navigation; the next document is a moment away.
@@ -1337,7 +1389,9 @@ class Tab:
                         await self.changed.wait()
             self.dirty = self.leftover = False
 
-    async def close(self) -> None:
+    async def close(self, *, target: bool = True) -> None:
+        """Forget the tab; `target=False` when its context is disposed anyway, which closes
+        it with no command of its own."""
         self.closed = True
         self.cancel_emptying()
         for remove in self._removers:
@@ -1349,6 +1403,6 @@ class Tab:
         closed = getattr(self.owner, "_tab_closed", None)
         if closed is not None:
             closed(self)
-        if self.target and not self.cdp._closed:
+        if target and self.target and not self.cdp._closed:
             with contextlib.suppress(LeanpageError, TimeoutError):
                 await self.cdp.send("Target.closeTarget", {"targetId": self.target}, timeout=5)

@@ -36,6 +36,7 @@ from .auto import needs_rendering
 from .blocking import CONSENT, FAST_RESOURCES, TRACKERS, consent_cookies
 from .blocks import detect
 from .engine import Engine, create, engine_for_running_loop, spawn
+from .engine import options as engine_options
 from .errors import (
     BrowserClosedError,
     LeanpageError,
@@ -651,6 +652,13 @@ class AsyncSession:
         self._http = HttpClients()  # mode="http": curl_cffi clients, made when first used.
         self._pages: set = set()  # Pages from open(), each holding a tab slot until closed.
         self._ready_made: set[str] = set()  # Contexts from the engine's spares, behind the relay.
+        self._used: set[str] = set()  # Contexts a tab has navigated in (see Tab.fresh).
+        self._moving = asyncio.Lock()  # Leaving a browser without images (_leave_imageless).
+        self._active = 0  # Requests under way, each on the engine it began with.
+        self._leaving: asyncio.Task | None = None  # Releasing the browser it moved from.
+        self._pinned = False  # leanpage's own probe (httpmode.py): it stays in its browser.
+        self._idle = asyncio.Event()
+        self._idle.set()
         self._closed = False
         self._closing: asyncio.Task | None = None
 
@@ -658,11 +666,12 @@ class AsyncSession:
         """The seed of the next page's or tab's mouse and keys, from the session's `seed`."""
         return None if self._seed is None else f"{self._seed}:{next(self._seeds)}"
 
-    def _attach(self) -> Engine:
+    def _attach(self, imageless: bool = False) -> Engine:
+        """The session's engine; the first call chooses it, `imageless` its kind."""
         if self._closed:
             raise BrowserClosedError("Session is closed; create a new one")
         if self._engine is None:
-            self._engine = engine_for_running_loop()
+            self._engine = engine_for_running_loop(imageless and engine_options().imageless)
             self._engine.sessions.add(self)
         elif self._engine.loop is not asyncio.get_running_loop():
             raise RuntimeError("Use an AsyncSession from one event loop only")
@@ -821,6 +830,7 @@ class AsyncSession:
 
     def _dispose(self, engine: Engine, cdp, context: str) -> None:
         self._seeded = {seeded for seeded in self._seeded if seeded[0] != context}
+        self._used.discard(context)
         self._ready_made.discard(context)
         self._http.forget(context)
         engine.forget((context,))
@@ -1106,11 +1116,21 @@ class AsyncSession:
         if (options.get("mode") or self._mode) == "auto":
             return await self._auto(method, url, retry=retry, retries=retries, **options)
         plan = self._plan(method.upper(), url, options)
+        engine = await self._engine_for(plan)
+        self._active += 1  # On this engine until it ends: a move waits for it.
+        self._idle.clear()
+        try:
+            return await self._attempts(engine, plan, retry, retries)
+        finally:
+            self._active -= 1
+            if not self._active:
+                self._idle.set()
+
+    async def _attempts(self, engine: Engine, plan: Plan, retry, retries) -> Response:
         chosen = _one_of("retry", retry, "retries", retries)
         policy = self._retry if chosen is None else Retry.of(chosen)
         repeatable = plan.method in policy.methods
         host = urlsplit(plan.url).hostname or ""
-        engine = self._attach()
         tried: list[Proxy] = []
         attempt = 0
         revived = False
@@ -1129,6 +1149,16 @@ class AsyncSession:
                 if plan.mode == "http":  # Its Accept-Language, with locale="auto".
                     located = await self._located(engine, plan, proxy)
                     response = await self._load_http(engine, located, proxy)
+                elif self._auto_zone and self._looks_up_alone():
+                    # Where the proxy is, asked while the context and the tab are made:
+                    # only the tab's settings need the answer.
+                    placing = asyncio.ensure_future(self._located(engine, plan, proxy))
+                    placing.add_done_callback(_retrieved)
+                    engine.placing += 1
+                    try:
+                        response = await self._load(engine, plan, proxy, placing)
+                    finally:
+                        engine.placing -= 1
                 else:
                     located = await self._located(engine, plan, proxy)
                     response = await self._load(engine, located, proxy)
@@ -1202,7 +1232,20 @@ class AsyncSession:
             tried.append(proxy)
             await asyncio.sleep(policy.pause(attempt, response.headers.get("retry-after")))
 
-    async def _load(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Response:
+    async def _load(
+        self, engine: Engine, plan: Plan, proxy: Proxy | None, placing=None
+    ) -> Response:
+        """Load `plan` in a tab. `placing`, when given, is the plan with the proxy's place,
+        still being looked up: awaited before the tab is set up, its wait not counted."""
+        free = engine.slots._value
+        if placing is not None and (
+            free <= engine.waiting + engine.placing - 1 or engine.http_templates is None
+        ):
+            # Not more free tabs than requests about to want one (queued, or looking their
+            # place up as this one does): a tab taken now would wait for the answer while
+            # others wait for a tab. Nor before this browser's headers are known: learning
+            # them takes a tab. The place first, then the tab, as without the lookup.
+            plan, placing = await placing, None
         clock = time.perf_counter
         mark = clock()
         await engine.take_slot((id(self), proxy))
@@ -1240,12 +1283,18 @@ class AsyncSession:
                         tab = await engine.checkout(context, make, drawn)
                     self._tabs.add(tab)
                     timings["reused_tab"] = tab.loads > 0
+                    # Nothing has loaded in this context yet. Exact byte counts, which need
+                    # the Network domain, are kept for a session with a budget.
+                    tab.fresh = context not in self._used and self._max_bytes is None
+                    self._used.add(context)
                     # Reading the browser's own User-Agent is part of its start, which no
                     # timeout counts. It runs while the first tab opens; waiting for the
                     # rest of it does not use up this request's budget.
                     loop_clock = asyncio.get_running_loop().time
                     before = loop_clock()
                     identity = await engine.identity()
+                    if placing is not None:  # As before, the lookup uses no request time.
+                        plan = await placing
                     budget.reschedule(budget.when() + (loop_clock() - before))
                     await tab.prepare(plan, identity)
                     if self._profile is not None and not tab.workers_dressed:
@@ -1338,6 +1387,8 @@ class AsyncSession:
             timings["read"] = max(clock() - mark, 0.0) if "wait" in timings else 0.0
             response.timings = timings
             response.transferred = tab.transferred
+            if tab.bodyless and not tab.counting:  # No page to count its own bytes.
+                response.transferred = _estimated("raw", headers, tab)
             if plan.mode in EARLY or tab.unexpected:  # Ended at the response, uncounted.
                 read = "raw" if tab.unexpected else plan.mode
                 response.transferred = max(tab.transferred, _estimated(read, headers, tab))
@@ -1371,6 +1422,57 @@ class AsyncSession:
             else:
                 self._tabs.discard(tab)
                 engine.give_back(tab, reusable)
+
+    @staticmethod
+    def _imageless(plan: Plan | None) -> bool | None:
+        """True for a request that never needs images or web fonts: fast mode, both blocked,
+        nothing that looks at the page as a visitor sees it. False for one that needs an
+        ordinary browser (and for a live page, plan None); None where nothing is rendered."""
+        if plan is None:
+            return False
+        if plan.mode not in ("fast", "full"):
+            return None
+        return (
+            plan.mode == "fast"
+            and {"Image", "Font"} <= plan.blocked
+            and not (plan.screenshot or plan.pdf or plan.visible or plan.scroll or plan.collect)
+        )
+
+    async def _engine_for(self, plan: Plan | None) -> Engine:
+        """The engine for this request. A session's first request chooses its kind; a
+        session in a browser without images moves once to an ordinary one when a request
+        needs them."""
+        wanted = self._imageless(plan)
+        async with self._moving:  # A move under way ends first.
+            engine = self._engine
+            if engine is None:
+                return self._attach(bool(wanted))
+            if engine.imageless and wanted is False and not self._pinned:
+                return await self._leave_imageless(engine)
+            return self._attach()
+
+    async def _leave_imageless(self, engine: Engine) -> Engine:
+        """Move to an ordinary browser: the session's requests there end first, cookies are
+        carried over as when a browser is replaced, and the contexts there are disposed."""
+        await self._idle.wait()
+        await self._snapshot()
+        cdp = engine.cdp
+        if cdp is not None and not cdp._closed and self._bound == engine.generation:
+            for context in tuple(self._contexts.values()):
+                self._dispose(engine, cdp, context)
+        self._contexts.clear()
+        relays, self._relays = tuple(self._relays.values()), {}
+        await asyncio.gather(*(relay.close() for relay in relays), return_exceptions=True)
+        self._engine = None
+        # In the background: a request cancelled now must not leave the engine behind;
+        # close() waits for it.
+        self._leaving = spawn(engine.release(self))
+        return self._attach(False)
+
+    def _looks_up_alone(self) -> bool:
+        """Whether a lookup of the proxy's place needs no tab: curl_cffi asks for it. One
+        through a tab would wait for a tab slot that the waiting request holds."""
+        return _has_curl() and not self._mobile
 
     def _tab(self, cdp, context: str, proxy: Proxy | None, hidden: bool) -> Tab:
         tab = Tab(cdp, context, proxy, self, hidden=hidden)
@@ -1424,8 +1526,10 @@ class AsyncSession:
         async def ask(service: str) -> dict:
             plan = self._plan("GET", service, {"mode": mode, "timeout": _PLACE_TIMEOUT})
             plan = replace(plan, persona=None)
-            load = self._load_http if mode == "http" else self._load
-            answer = await load(engine, plan, proxy)
+            if mode == "http":  # No browser context: the session's cookies stay out of it.
+                answer = await self._load_http(engine, plan, proxy, jar=False)
+            else:
+                answer = await self._load(engine, plan, proxy)
             place = place_from(answer.text) if answer.ok else {}
             if not place.get("timezone"):
                 raise LookupError(f"{service} answered {answer.status_code} without a place")
@@ -1725,15 +1829,22 @@ class AsyncSession:
             "static_cache": self._static.stats() if self._static is not None else None,
         }
 
-    async def _load_http(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Response:
-        """mode="http": the request Chrome would send, without a tab; see httpmode.py."""
+    async def _load_http(
+        self, engine: Engine, plan: Plan, proxy: Proxy | None, jar: bool = True
+    ) -> Response:
+        """mode="http": the request Chrome would send, without a tab; see httpmode.py.
+        `jar=False`: without the session's cookies, and without a browser context."""
         cdp = await engine.connect()
-        context = await self._context(engine, cdp, proxy)
-        await self._context_ready(engine, cdp, proxy, context)  # Its cookies are sent too.
-        cookies = self._cookies_for(plan, context)
-        if cookies:
-            await cdp.send("Storage.setCookies", {"cookies": cookies, "browserContextId": context})
-            self._http.forget(context)
+        context = None
+        if jar:
+            context = await self._context(engine, cdp, proxy)
+            await self._context_ready(engine, cdp, proxy, context)  # Its cookies are sent too.
+            cookies = self._cookies_for(plan, context)
+            if cookies:
+                await cdp.send(
+                    "Storage.setCookies", {"cookies": cookies, "browserContextId": context}
+                )
+                self._http.forget(context)
         route = await self._curl_route(proxy)
         self._busy[proxy] += 1
         try:
@@ -1791,7 +1902,7 @@ class AsyncSession:
             raise ValueError("block_resources: Image, Media, Font, Stylesheet, Script, Other")
         if url is not None:
             url = self._address(url)
-        engine = self._attach()
+        engine = await self._engine_for(None)
         proxy = self._pool._pick() if self._pool else self._proxy
         persona = self._persona
         placed = None  # geolocation="auto": the proxy's coordinates.
@@ -2028,7 +2139,11 @@ class AsyncSession:
         Call it while your service starts, and the first request is as fast as the rest.
         With a proxy pool the context of the first proxy in turn is prepared.
         """
-        engine = self._attach()
+        try:
+            default = self._plan("GET", "http://127.0.0.1/", {})
+        except (ValueError, LeanpageError):
+            default = None
+        engine = self._attach(bool(self._imageless(default)))
         cdp = await engine.connect()
         proxy = self._pool._pick() if self._pool else self._proxy
         context = await self._context(engine, cdp, proxy)
@@ -2125,6 +2240,8 @@ class AsyncSession:
                 await self.save_state()
             except (LeanpageError, TimeoutError, OSError) as exc:
                 log.warning("Could not save the session state to %s: %r", self._state, exc)
+        if self._leaving is not None:  # The browser it moved from goes first.
+            await asyncio.gather(self._leaving, return_exceptions=True)
         engine = self._engine
         if engine is None:
             return

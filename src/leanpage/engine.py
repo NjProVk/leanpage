@@ -138,23 +138,46 @@ def _default_pages() -> int:
     return _env_count("LEANPAGE_MAX_PAGES") or default_pages()
 
 
+# LEANPAGE_EXPERIMENTAL_SPREAD=1 (or configure(experimental_spread=True)): browsers="auto",
+# this linger and imageless become the defaults, for a proxy checker's session per proxy.
+_SPREAD_LINGER = 5.0
+
+
+def _experimental_spread() -> bool:
+    return bool(_env_flag("LEANPAGE_EXPERIMENTAL_SPREAD"))
+
+
 def _default_linger() -> float:
     try:
         return max(0.0, float(os.environ["LEANPAGE_LINGER"]))
     except (KeyError, ValueError):
-        return 0.0
+        return _SPREAD_LINGER if _experimental_spread() else 0.0
 
 
 def _auto_browsers() -> int:
     """browsers="auto": at most this many. Each browser process does its own work on one
-    core; half the cores, up to four, leaves the rest to the renderers."""
-    from .limits import host_cpus
+    core; half the cores this process may use, up to four, leaves the rest to renderers."""
+    from .limits import cgroup_limits, host_cpus
 
-    return max(1, min(4, host_cpus() // 2))
+    cpus = host_cpus()
+    quota, _memory = cgroup_limits()
+    if quota is not None:
+        cpus = min(cpus, int(quota))
+    return max(1, min(4, cpus // 2))
+
+
+def _default_imageless() -> bool:
+    chosen = _env_flag("LEANPAGE_IMAGELESS")
+    return _experimental_spread() if chosen is None else chosen
+
+
+def _spread_by_default() -> bool:
+    chosen = os.environ.get("LEANPAGE_BROWSERS", "").strip()
+    return chosen == "auto" or (not chosen and _experimental_spread())
 
 
 def _env_browsers() -> int:
-    if os.environ.get("LEANPAGE_BROWSERS", "").strip() == "auto":
+    if _spread_by_default():
         return _auto_browsers()
     return _env_count("LEANPAGE_BROWSERS") or 1
 
@@ -190,13 +213,14 @@ class Options:
     )
     # browsers="auto": another browser starts, up to `browsers`, while each one's process is
     # busy for most of a core and the machine has CPU left.
-    spread: bool = field(
-        default_factory=lambda: os.environ.get("LEANPAGE_BROWSERS", "").strip() == "auto"
-    )
+    spread: bool = field(default_factory=_spread_by_default)
     # Seconds a browser stays after its last session closed, for the next session to use.
     linger: float = field(default_factory=_default_linger)
     # Contexts with a tab, made ahead through leanpage's relay, for sessions with a proxy.
     spare_contexts: int = field(default_factory=lambda: _env_count("LEANPAGE_SPARE_CONTEXTS") or 0)
+    # Fast-mode sessions get a browser that never requests images or web fonts (see
+    # IMAGELESS_ARGS); a session that needs them later moves to an ordinary one.
+    imageless: bool = field(default_factory=lambda: _default_imageless())
 
 
 _options: Options | None = None
@@ -239,9 +263,19 @@ def configure(**changes) -> None:
                 browser process is busy for most of a core and the machine has CPU left.
                 A browser does its own work on one core: with a session per page, as a
                 proxy checker opens, that core is what limits a single browser.
+    imageless   True: a session whose first request is in fast mode, blocking images and
+                web fonts, gets a browser where pages never request them (no pause, no round
+                trip each). Such an image stays incomplete, with no load or error event. A
+                session that needs them later (full mode, screenshot, pdf, visible, scroll,
+                open()) moves once to an ordinary browser, its cookies carried over, as when
+                a browser is replaced: a second browser for such a session. Default False.
+                Environment: LEANPAGE_IMAGELESS=1.
     linger      seconds a browser stays after its last session closed: a session opened
                 meanwhile uses it instead of starting another. Default 0: it stops at once.
                 Environment: LEANPAGE_LINGER.
+    experimental_spread   True: browsers="auto", linger=5 and imageless unless given. For
+                a session per proxy, as a proxy checker opens; experimental, off by default.
+                Environment: LEANPAGE_EXPERIMENTAL_SPREAD=1.
     spare_contexts  browser contexts kept ready, each with a tab, for sessions with a proxy
                 (http, socks4, socks5): a new session takes one instead of waiting for a
                 context, a window and a renderer to start. Each is used by one session only,
@@ -261,6 +295,11 @@ def configure(**changes) -> None:
                 and leaves the browser running. Environment: LEANPAGE_BROWSER_URL.
     """
     global _options
+    if "experimental_spread" in changes:  # Not kept: it sets the two that are.
+        on = changes.pop("experimental_spread")
+        changes.setdefault("browsers", "auto" if on else 1)
+        changes.setdefault("linger", _SPREAD_LINGER if on else 0.0)
+        changes.setdefault("imageless", on)
     unknown = changes.keys() - Options.__dataclass_fields__.keys()
     if unknown:
         raise TypeError(f"Unknown engine option(s): {', '.join(sorted(unknown))}")
@@ -346,6 +385,11 @@ _LONGEST_PAUSE = 3600.0
 # is emptied then, in the background.
 _EMPTY_AFTER = 0.1
 
+# A browser for fast-mode sessions, which block images and web fonts anyway: the page never
+# asks for them, where blocking costs a pause and a round trip each (about 1 ms of CPU).
+# What a page sees differs: such an image stays incomplete, with no load or error event.
+IMAGELESS_ARGS = ("--blink-settings=imagesEnabled=false", "--disable-remote-fonts")
+
 _ADAPT_EVERY = 1.0  # Seconds between looks at the memory and CPU, with max_pages="auto".
 # max_pages="auto" and the CPU: busy above _CPU_FULL for _CPU_HOT_LOOKS looks in a row, a tab
 # is taken away, down to half the start; a tab is added only while the CPU is below _CPU_ROOM
@@ -372,7 +416,8 @@ class _Slots(asyncio.Semaphore):
 class Engine:
     """One Chromium of an event loop, shared by the sessions attached to it."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop):
+    def __init__(self, loop: asyncio.AbstractEventLoop, imageless: bool = False):
+        self.imageless = imageless  # Its pages never request images or web fonts.
         self.loop = loop
         self.options = options()
         self._capacity = self.options.max_pages
@@ -385,6 +430,7 @@ class Engine:
         self.generation = 0  # Counts Chromium starts; contexts of an older one are gone.
         self.pages = 0  # Page loads started, for stats().
         self.waiting = 0  # Requests queued for a tab.
+        self.placing = 0  # Requests looking their proxy's place up (see Session._load).
         # The same queue by session and proxy: whose tab is worth keeping, whose is not.
         self.wanted: Counter = Counter()
         self.tabs = 0  # Tabs that exist in this Chromium: loading and parked.
@@ -552,7 +598,7 @@ class Engine:
                     temp_dir=chosen.temp_dir,
                     window_size=(1366, 768),
                     sandbox=chosen.sandbox,
-                    args=(*LEAN_ARGS, *chosen.args),
+                    args=(*LEAN_ARGS, *(IMAGELESS_ARGS if self.imageless else ()), *chosen.args),
                 )
             self.chromium = chromium
             try:
@@ -605,10 +651,10 @@ class Engine:
             deny = {"behavior": "deny", "browserContextId": context}
             await asyncio.gather(cdp.send("Browser.setDownloadBehavior", deny), tab.create())
             # What every request's tab needs once: done now, its renderer started meanwhile.
+            # Not the Network domain: its first request is in a fresh context (Tab.fresh).
             await asyncio.gather(
                 tab._send("Page.enable"),
                 tab._send("Page.setLifecycleEventsEnabled", {"enabled": True}),
-                tab._without_service_workers(),
             )
             tab._applied = {"page": True}
         except (LeanpageError, TimeoutError, OSError) as exc:
@@ -1066,11 +1112,12 @@ class Engine:
             self._reaper = self.loop.call_later(max(0.05, soonest + ttl - now), self._reap)
 
     def forget(self, contexts) -> None:
-        """A session is closing: its parked tabs go with its contexts."""
+        """A session is closing: its parked tabs go with its contexts, which the session
+        disposes, and that closes them: no command of their own."""
         for context in contexts:
             for tab in self.parked.pop(context, ()):
                 self._gone(tab)
-                spawn(tab.close())
+                spawn(tab.close(target=False))
 
     def _dismissed(self, task: asyncio.Task) -> None:
         self.closing.discard(task)
@@ -1135,6 +1182,7 @@ class Engine:
         chromium = self.chromium
         return {
             "running": self.alive,
+            "imageless": self.imageless,
             "pid": chromium.process.pid if self.alive and chromium.process else None,
             "profile": str(chromium.profile_path) if self.alive else None,
             "sessions": len(self.sessions),
@@ -1159,21 +1207,23 @@ class Engine:
 _engines: dict[asyncio.AbstractEventLoop, list[Engine]] = {}
 
 
-def engine_for_running_loop() -> Engine:
-    """The engine a new session of this loop attaches to: the one with the fewest sessions,
-    or a new one while that one is in use and the loop has fewer than `browsers`."""
+def engine_for_running_loop(imageless: bool = False) -> Engine:
+    """The engine a new session of this loop attaches to: of the kind asked for (see
+    IMAGELESS_ARGS), the one with the fewest sessions, or a new one while that one is in use
+    and the loop has fewer than `browsers` of that kind."""
     loop = asyncio.get_running_loop()
     for stale in [known for known in _engines if known.is_closed()]:
         for engine in _engines.pop(stale):
             engine.abandon()  # Sessions left open when their loop ended.
     engines = _engines.setdefault(loop, [])
+    kind = [engine for engine in engines if engine.imageless == imageless]
     # An engine without sessions is one being released: taking it keeps its browser.
-    chosen = min(engines, key=lambda engine: len(engine.sessions), default=None)
+    chosen = min(kind, key=lambda engine: len(engine.sessions), default=None)
     chosen_options = options()
     if chosen is None or (
-        chosen.sessions and len(engines) < chosen_options.browsers and _another(engines)
+        chosen.sessions and len(kind) < chosen_options.browsers and _another(kind)
     ):
-        chosen = Engine(loop)
+        chosen = Engine(loop, imageless)
         engines.append(chosen)
     return chosen
 
