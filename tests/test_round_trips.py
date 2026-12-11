@@ -80,6 +80,8 @@ def test_bytes_are_counted_without_network_events():
 
 
 def test_the_place_is_looked_up_while_the_context_is_made(monkeypatch, commands):
+    pytest.importorskip("curl_cffi", reason="the lookup needs no tab only with curl_cffi")
+
     async def scenario(origin):
         monkeypatch.setenv("LEANPAGE_GEO_URL", origin.url("/delay/400/geo"))
         made = {}

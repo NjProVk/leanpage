@@ -50,6 +50,7 @@ def test_a_session_that_needs_images_moves_to_an_ordinary_browser(configure):
 
 def test_learning_chromes_headers_needs_no_second_browser(configure):
     # mode="http" learns the headers from a page of leanpage's own on the session's browser.
+    pytest.importorskip("curl_cffi", reason='mode="http" needs curl_cffi')
     configure(imageless=True)
 
     async def scenario(origin):
