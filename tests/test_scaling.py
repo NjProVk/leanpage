@@ -109,7 +109,14 @@ def test_a_browser_lingers_for_the_next_session(configure):
         async with AsyncSession() as second:
             assert (await second.get(origin.url("/status/200"))).status_code == 200
             assert running(second) == seen["first"], "the next session found it running"
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(0.3)
+        assert len(leanpage.stats()) == 1, "still within linger"
+        # After linger, stopping Chromium takes its own time: on a slow Windows runner more
+        # than half a second.
+        for _ in range(150):
+            if not leanpage.stats():
+                break
+            await asyncio.sleep(0.1)
         assert leanpage.stats() == [], "without sessions, it goes after linger"
 
     run(scenario)
