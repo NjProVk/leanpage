@@ -603,9 +603,15 @@ where its host is, with the light children in their slots, as the page shows the
 shadow roots stay out.
 
 `scroll="end"` scrolls a screen at a time and waits a moment after each, so that what loads
-at the bottom arrives; it stops when the page no longer grows, after 40 screens, or a second
-before the timeout. A number scrolls that many screens. With `humanize` the wheel turns.
-`collect=` keeps the HTML of what matches at every screen.
+at the bottom arrives. At the bottom it waits up to 2 seconds for more, moving the page a
+little up and back as a hand does, since many lists load the next part on a scroll event and
+from an API that takes its time. It stops when nothing more comes, or a second before the
+timeout: give a long feed a longer `timeout`. A number scrolls that many screens. With
+`humanize` the wheel turns. `collect=` keeps the HTML of what matches at every screen.
+
+In fast mode a request with `scroll` loads the page's stylesheets, which fast mode skips
+otherwise: without them a list can be shorter than the window, and then there is nothing to
+scroll and nothing more is loaded.
 
 `mobile=True` gives pages the screen, touch and pixel ratio of a phone and the User-Agent and
 client hints of Chrome on Android; pages without a viewport tag lay themselves out 980 pixels

@@ -891,7 +891,9 @@ class AsyncSession:
                 blocked = frozenset()  # A picture of a page without its images helps nobody.
             else:
                 blocked = FAST_RESOURCES if fast else _FULL_RESOURCES
-                if visible:  # What a page hides, its stylesheets say.
+                if visible or scroll:
+                    # What a page hides, and how far it reaches down, its stylesheets say:
+                    # without them a list can fit the window and never load more.
                     blocked = blocked - {"Stylesheet"}
         if block_urls is None:
             block_urls = self._block_urls

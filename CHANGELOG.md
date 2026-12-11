@@ -11,6 +11,14 @@
 
 ### Fixed
 
+- `scroll="end"` stopped too early on lists that load more from a slow API, or whose first
+  items a script adds after the document: it gave up after less than a second at the
+  bottom, and a nudge within one frame gave the page no scroll event. It waits up to 2
+  seconds now, with real scroll events, and goes on until a second before the timeout
+  instead of stopping after 40 screens. quotes.toscrape.com/scroll gave 10 of its 100
+  quotes; it gives all of them.
+- In fast mode `scroll` now loads the page's stylesheets: without them a list could fit the
+  window, so that nothing could be scrolled and nothing more was loaded.
 - A click, hover or typing into an element that the page replaced right after it was found,
   as a list of suggestions does while they arrive, failed with "Node is detached from
   document". The selector is now asked again, a few times over a quarter of a second.

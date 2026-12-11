@@ -170,7 +170,11 @@ _APPEARS = """new Promise((resolve, reject) => {
 })"""
 
 
-_MOST_SCREENS = 40  # scroll="end" stops after this many screens however long the page is.
+# scroll="end" stops after this many screens however long the page is; on most pages the
+# request's timeout comes first, and the page is read a second before it.
+_MOST_SCREENS = 250
+# At the bottom, scroll="end" waits this long for more before it takes the page as complete.
+_BOTTOM_PATIENCE = 2.0
 _MATCHES = "selector => [...document.querySelectorAll(selector)].map(e => e.outerHTML)"
 
 # Headers of a document read before that are not sent to Chromium again with it: its
@@ -1045,7 +1049,6 @@ class Tab:
         plan, loop = self.plan, asyncio.get_running_loop()
         steps = _MOST_SCREENS if plan.scroll == "end" else int(plan.scroll)
         kept: dict[str, None] = {}
-        last, still = None, 0
         for step in range(steps + 1):
             if plan.collect:
                 kept.update(dict.fromkeys(await self._value(_MATCHES, plan.collect) or ()))
@@ -1063,15 +1066,31 @@ class Tab:
             where = await self._value(
                 "[scrollY + innerHeight, document.documentElement.scrollHeight]"
             )
-            if plan.scroll == "end" and where:
-                at_bottom = where[0] >= where[1] - 2
-                still = still + 1 if at_bottom and where == last else 0
-                if still >= 2:  # Twice at the bottom with nothing new: it is all there.
+            if plan.scroll == "end" and where and where[0] >= where[1] - 2:
+                patience = min(until, loop.time() + _BOTTOM_PATIENCE)
+                if not await self._grows(where[1], patience):  # It is all there.
                     if plan.collect:
                         kept.update(dict.fromkeys(await self._value(_MATCHES, plan.collect) or ()))
                     break
-                last = where
         return list(kept)
+
+    async def _grows(self, height: float, until: float) -> bool:
+        """Whether the page grows past `height` before `until` (event loop time), kept at
+        its bottom. More comes from an API that takes its time, or from a script that only
+        now fills a page read at DOMContentLoaded. A page that loads more as its bottom comes
+        into view asks for it on a scroll event: a nudge up and back gives it one, as a
+        person's hand does at the end of a list."""
+        loop = asyncio.get_running_loop()
+        while loop.time() < until:
+            # Two moves a frame apart: within one frame the page would see none at all.
+            await self._value("void scrollBy(0, -40)")
+            await asyncio.sleep(0.05)
+            await self._value("void scrollBy(0, innerHeight)")
+            await asyncio.sleep(0.25)
+            now = await self._value("document.documentElement.scrollHeight")
+            if now and now > height + 2:
+                return True
+        return False
 
     async def _value(self, expression: str, argument=None):
         """The JSON value of an expression in the page; with `argument`, of a function of it."""

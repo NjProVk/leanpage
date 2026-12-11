@@ -452,7 +452,8 @@ const more = () => {
   while (virtual && list.children.length > 10) { list.firstChild.remove(); dropped++; }
   spacer.style.height = dropped * 120 + 'px';
 };
-more();
+// ?late: the first items come from a script after the document is there, as an app's do.
+if (location.search.includes('late')) setTimeout(more, 1500); else more();
 let pending = false;  // One batch each time the reader nears the bottom.
 addEventListener('scroll', () => {
   if (pending || scrollY + innerHeight < document.documentElement.scrollHeight - 300) return;

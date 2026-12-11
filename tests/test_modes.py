@@ -489,6 +489,8 @@ def test_scroll_loads_a_feed_and_collect_keeps_rows_a_list_drops():
             assert "item 10" in first.text and "item 11" not in first.text
             fed = await session.get(origin.url("/feed"), scroll="end")
             assert "item 50" in fed.text
+            late = await session.get(origin.url("/feed?late"), scroll="end")
+            assert "item 50" in late.text, "items a script brings after the document"
             rows = await session.get(origin.url("/feed?virtual"), scroll="end", collect=".item")
             assert "item 50" in rows.text and "item 1<" not in rows.text, "the list dropped it"
             texts = [re.sub("<[^>]+>", "", row) for row in rows.collected]
