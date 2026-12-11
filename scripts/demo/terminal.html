@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>terminal</title>
+<style>
+  :root {
+    --bg0: #11271F; --bg1: #050E0A; --glow: #55E3AA;
+    --title: #EEFFF7; --sub: #A6E8C9; --muted: #6FB79A; --accent: #55E8BA;
+    --term: #07140F; --text: #D4EBDF;
+  }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background:
+      radial-gradient(900px 600px at 12% 0%, rgba(85, 227, 170, .16), transparent 70%),
+      linear-gradient(135deg, var(--bg0), var(--bg1));
+    display: flex; align-items: center; justify-content: center;
+    font-family: "Cascadia Mono", Consolas, ui-monospace, monospace;
+  }
+  .window {
+    width: 900px; height: 560px; border-radius: 12px; overflow: hidden;
+    background: var(--term); border: 1px solid #1E3A2F;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .55), 0 2px 0 rgba(255, 255, 255, .03) inset;
+    display: flex; flex-direction: column;
+  }
+  .bar {
+    height: 34px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 14px;
+    background: #0C1E17; border-bottom: 1px solid #16302A;
+  }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: #23463A; }
+  .name {
+    flex: 1; text-align: center; margin-right: 52px; color: var(--muted);
+    font: 13px "Segoe UI", system-ui, sans-serif;
+  }
+  .screen {
+    flex: 1; padding: 14px 18px; overflow: hidden; color: var(--text);
+    font-size: 15px; line-height: 22px; white-space: pre;
+  }
+  .row { min-height: 22px; }
+  .prompt { color: var(--accent); }
+  .command { color: var(--title); }
+  .cursor {
+    display: inline-block; width: 9px; height: 18px; margin-left: 1px; vertical-align: -3px;
+    background: var(--accent);
+  }
+  .cursor.blink { animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+</style>
+</head>
+<body>
+<div class="window">
+  <div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span>
+    <span class="name">bash</span></div>
+  <div class="screen" id="screen"></div>
+</div>
+<script>
+const screen = document.getElementById("screen");
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+// Whole lines only: the oldest goes when the screen is full, as in a terminal.
+const ROWS = Math.floor((screen.clientHeight - 28) / 22);
+function line() {
+  const row = document.createElement("div");
+  row.className = "row";
+  screen.append(row);
+  while (screen.children.length > ROWS) screen.firstElementChild.remove();
+  return row;
+}
+
+function prompt() {
+  const row = line();
+  row.innerHTML = '<span class="prompt">$ </span><span class="command"></span><span class="cursor blink"></span>';
+  return row;
+}
+
+// Typed by hand: a steady rhythm with small variations, a little slower at spaces.
+async function type(row, text) {
+  const command = row.querySelector(".command");
+  const cursor = row.querySelector(".cursor");
+  cursor.classList.remove("blink");
+  for (const character of text) {
+    command.textContent += character;
+    await sleep(character === " " ? 70 : 38 + Math.random() * 24);
+  }
+  await sleep(260);
+  cursor.remove();
+}
+
+// What the program printed, each line when it really arrived after the command started.
+async function replay(step) {
+  const started = performance.now();
+  for (const [at, text] of step.lines) {
+    const wait = at * 1000 - (performance.now() - started);
+    if (wait > 0) await sleep(wait);
+    line().textContent = text;
+  }
+  const rest = step.end * 1000 - (performance.now() - started);
+  if (rest > 0) await sleep(rest);
+}
+
+window.play = async (pauses) => {
+  const scene = await (await fetch("terminal.json")).json();
+  await sleep(700);
+  for (const [index, step] of scene.entries()) {
+    const row = prompt();
+    await sleep(index ? 500 : 600);
+    await type(row, step.command);
+    await replay(step);
+    await sleep(pauses[index] || 1500);
+  }
+  prompt();
+  await sleep(3500);
+};
+</script>
+</body>
+</html>

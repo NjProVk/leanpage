@@ -4,6 +4,11 @@
 
 ### Changed
 
+- The README is a third as long, with examples of everyday tasks and two recorded demos: a
+  terminal reading 20 pages through one Chrome, and Wikipedia searched like a person.
+  `scripts/demo/` records them again. The measurements moved to the Speed and Comparison
+  pages, with the numbers of the 0.10.0 run.
+
 - `markdown()` leaves out navigation inside a page's own `<main>` or `<article>` too: `<nav>`
   and blocks named as a table of contents, menu, dropdown, toolbar, cookie notice and the
   like. Wikipedia's Markdown began with the table of contents and 120 language links; it

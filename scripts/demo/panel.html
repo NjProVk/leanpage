@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { --title: #EEFFF7; --muted: #6FB79A; --accent: #55E8BA; --term: #07140F; --text: #D4EBDF; }
+  html, body { margin: 0; background: transparent; }
+  .window {
+    width: 440px; height: 718px; box-sizing: border-box; border-radius: 12px; overflow: hidden;
+    background: var(--term); border: 1px solid #1E3A2F; display: flex; flex-direction: column;
+  }
+  .bar {
+    height: 34px; flex: none; display: flex; align-items: center; gap: 8px; padding: 0 14px;
+    background: #0C1E17; border-bottom: 1px solid #16302A;
+  }
+  .dot { width: 12px; height: 12px; border-radius: 50%; background: #23463A; }
+  .name {
+    flex: 1; text-align: center; margin-right: 52px; color: var(--muted);
+    font: 13px "Segoe UI", system-ui, sans-serif;
+  }
+  pre {
+    margin: 0; padding: 14px 0 10px; font: 12.5px/22px "Cascadia Mono", Consolas, monospace;
+    color: var(--text);
+  }
+  pre div { padding: 0 14px; border-left: 3px solid transparent; white-space: pre; }
+  pre div.now { background: rgba(85, 232, 186, .10); border-left-color: var(--accent); }
+  .k { color: #7FD9B4; } .s { color: #E8D28A; } .c { color: #5E8F7B; }
+  .out {
+    flex: 1; margin: 6px 14px 14px; padding: 12px 14px; border-radius: 8px;
+    background: #0B1D16; border: 1px solid #16302A; color: var(--text);
+    font: 12.5px/20px "Cascadia Mono", Consolas, monospace; white-space: pre-wrap;
+    overflow: hidden; visibility: hidden;
+  }
+  .out.shown { visibility: visible; }
+  .out .h { color: var(--title); font-weight: 700; }
+  .label { color: var(--muted); font: 12px "Segoe UI", sans-serif; margin: 2px 0 8px; display: block; }
+</style>
+</head>
+<body>
+<div class="window" id="panel">
+  <div class="bar"><span class="dot"></span><span class="dot"></span><span class="dot"></span>
+    <span class="name">wiki.py</span></div>
+<pre id="code"><div>url = <span class="s">"https://www.wikipedia.org/"</span></div><div><span class="k">with</span> session.open(url, humanize=<span class="k">True</span>) <span class="k">as</span> page:</div><div>    page.type(<span class="s">"#searchInput"</span>, <span class="s">"Python programming"</span>)</div><div>    page.click(<span class="s">".suggestion-link"</span>)</div><div>    page.wait_for(<span class="s">"#firstHeading"</span>)</div><div>    page.scroll(dy=<span class="s">600</span>)</div><div>    print(page.title())</div><div>    intro = <span class="s">"#mw-content-text p:not(.mw-empty-elt)"</span></div><div>    print(page.text(intro))</div></pre>
+  <div class="out" id="out"><span class="label">output</span><span id="text"></span></div>
+</div>
+<script>
+  window.show = (index, output) => {
+    [...document.querySelectorAll("#code div")].forEach((row, at) => row.classList.toggle("now", at === index));
+    const out = document.getElementById("out");
+    out.classList.toggle("shown", Boolean(output));
+    const text = document.getElementById("text");
+    text.textContent = "";
+    if (!output) return;
+    const [first, ...rest] = output.split("\n");
+    const head = document.createElement("span");
+    head.className = "h";
+    head.textContent = first;
+    text.append(head, document.createTextNode("\n" + rest.join("\n")));
+  };
+</script>
+</body>
+</html>

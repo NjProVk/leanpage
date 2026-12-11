@@ -72,6 +72,8 @@ packages = ["src/leanpage"]
 
 [tool.hatch.build.targets.sdist]
 include = ["src", "tests", "docs", "examples", "deploy", "skills", "llms.txt", "mkdocs.yml", "README.md", "CHANGELOG.md", "LICENSE", "Dockerfile"]
+# The README's GIFs are shown from GitHub; the package need not carry them.
+exclude = ["docs/assets/*.gif"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

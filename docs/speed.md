@@ -292,3 +292,65 @@ things bound it in practice:
 - Chromium opens at most six connections per host for one session. Many requests to one host
   go faster through several sessions than through one.
 - Your own `rate_limit`, which is there for the site's sake.
+
+## Measured on CI
+
+The "Compare" workflow runs these scripts for every release on a GitHub runner
+(ubuntu-latest, 4 cores, Chrome 158), against pages on loopback, so that the numbers show
+the engine and not the network. The figures below are from the run for leanpage 0.10.0.
+Medians of 20 requests on a warm session.
+
+### Per request
+
+`python benchmarks/speed.py`. The local page has a stylesheet, four images, a script, a slow
+third-party-style script and data a script fetches and inserts.
+
+| | Median |
+| --- | --- |
+| Plain HTTP client (`curl_cffi`), for comparison | 0.5 ms |
+| `mode="status"` | 5.7 ms |
+| `mode="raw"` | 4.1 ms |
+| `mode="fast"` (default) | 60 ms |
+| `mode="full"` | 361 ms |
+| `mode="fast"` with `wait_for` the data a script fetches | 111 ms |
+
+Starting Chromium took 236 ms, once per process. On a fresh runner the very first start
+takes longer for every tool alike, about 10 s, while Chrome reads its files from disk and
+builds its font cache.
+
+### Throughput
+
+96 loads of the local page through 4 sessions at once:
+
+| `mode="status"` | `mode="raw"` | `mode="fast"` |
+| --- | --- | --- |
+| 197 pages/s | 240 pages/s | 33 pages/s |
+
+### Live pages
+
+A form with two iframes:
+
+| | Median |
+| --- | --- |
+| `session.open(url)`: a new tab and the page loaded | 66 ms |
+| `page.type("#name", "leanpage")`: 16 key events | 32 ms |
+| `page.click("#go")`: wait, scroll, mouse down and up | 13 ms |
+| `page.text("#out")` | 0.3 ms |
+
+### Memory
+
+`python benchmarks/memory.py --sessions 40` and `--sessions 100`: every session through its
+own account on an authenticated proxy, PSS summed over all Chrome processes.
+
+| | Processes | Memory |
+| --- | --- | --- |
+| Chrome idle, 1 session | 10 | 299 MB |
+| 40 sessions idle | 10 | 362 MB |
+| 100 sessions idle | 10 | 445 MB |
+| 40 sessions loading 160 pages, 4 tabs at a time | 14 at the peak | 431 MB at the peak |
+| 100 sessions loading 400 pages, 4 tabs at a time | 14 at the peak | 514 MB at the peak |
+| After the last session closed | 0 | 0, profile removed |
+
+The 10 processes are Chrome's 9 and the watchdog; each open tab adds one. A real page needs
+far more memory per tab than the test page, typically 50 to 300 MB, and that is what
+`max_pages` limits.
