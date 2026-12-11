@@ -36,6 +36,11 @@
 - `browsers="auto"` and `max_pages="auto"` measure the CPU on the cores this process may use
   (its affinity, as `taskset` or a container's cpuset sets it), not the whole machine;
   `browsers="auto"` also counts a cgroup's CPU quota.
+- The relay asks the kernel whose a connection is (netlink sock_diag, on Linux) instead of
+  reading all of /proc/net/tcp for every connection: about 20 microseconds a connection,
+  where the table took 0.7 ms with 80 sockets on the machine, 3 ms with 2,100 and 10 ms with
+  6,100. SOCKS logins, `dns=` and spare contexts go through the relay. Where netlink is not
+  allowed, or the kernel does not find the socket, /proc/net/tcp answers as before.
 
 ### Fixed
 

@@ -15,6 +15,7 @@ TLS still runs between Chromium and the site, so the site sees the same browser.
 import asyncio
 import base64
 import contextlib
+import errno
 import ipaddress
 import logging
 import os
@@ -324,9 +325,56 @@ async def _read(reader: asyncio.StreamReader, count: int) -> bytes:
     return await reader.readexactly(count)
 
 
-def _owner_uid(local, remote) -> int | None:
-    """The user id of the TCP socket from `local` to `remote` (address, port) on this
-    machine, from /proc/net/tcp; None where the system does not say (not Linux)."""
+_SOCK_DIAG = 4  # NETLINK_SOCK_DIAG
+_BY_FAMILY = 20  # SOCK_DIAG_BY_FAMILY
+_REQUEST = 1  # NLM_F_REQUEST, without NLM_F_DUMP: the one socket asked about
+_ALL_STATES = 0xFFFFFFFF
+_NO_COOKIE = 0xFFFFFFFF  # INET_DIAG_NOCOOKIE, in both halves: matched by addresses alone
+# Errors that pass: too many open files, too little memory. Any other one means the kernel
+# cannot be asked here (a sandbox, a kernel without netlink), and /proc/net/tcp answers.
+_PASSING = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
+_diag_works = hasattr(socket, "AF_NETLINK")  # Linux
+
+
+def _diag_uid(local, remote) -> int | None:
+    """The user id of the TCP socket from `local` to `remote` (address, port), asked of the
+    kernel through netlink sock_diag: microseconds, where reading /proc/net/tcp takes
+    milliseconds on a machine with thousands of sockets. None when the kernel says nothing
+    about that very socket: it knows no such socket, or cannot be asked here."""
+    global _diag_works
+    if not _diag_works:
+        return None
+    try:
+        family = socket.AF_INET6 if ":" in local[0] else socket.AF_INET
+        asked = struct.pack(">HH", local[1], remote[1])
+        asked += socket.inet_pton(family, local[0]).ljust(16, b"\0")
+        asked += socket.inet_pton(family, remote[0]).ljust(16, b"\0")
+    except (OSError, TypeError, IndexError, struct.error):
+        return None  # Not an IP address and port: no question to ask.
+    request = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 0, 0, _ALL_STATES)
+    request += asked + struct.pack("=III", 0, _NO_COOKIE, _NO_COOKIE)
+    header = struct.pack("=IHHII", 16 + len(request), _BY_FAMILY, _REQUEST, 1, 0)
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, _SOCK_DIAG) as kernel:
+            kernel.settimeout(1.0)  # The answer is queued before send() returns.
+            kernel.send(header + request)
+            reply = kernel.recv(8192)
+    except OSError as error:
+        if error.errno not in _PASSING:
+            _diag_works = False
+        return None
+    # No such socket: an error message. No such connection, but a listener on the local port
+    # asked about: the kernel answers about the listener. Only the very socket asked counts.
+    if len(reply) < 84 or struct.unpack_from("=H", reply, 4)[0] != _BY_FAMILY:
+        return None
+    if reply[20:56] != asked:  # inet_diag_msg.id: the ports and addresses
+        return None
+    return struct.unpack_from("=I", reply, 80)[0]  # inet_diag_msg.idiag_uid
+
+
+def _proc_uid(local, remote) -> int | None:
+    """The same from /proc/net/tcp, which lists every IPv4 TCP socket of the machine: slow
+    with many sockets, but it finds every one. None where the system does not say."""
 
     def hexed(address) -> str:
         host, port = address[0], address[1]
@@ -342,6 +390,18 @@ def _owner_uid(local, remote) -> int | None:
     except (OSError, ValueError, TypeError, IndexError):
         return None
     return None
+
+
+async def _owner_uid(local, remote) -> int | None:
+    """The user id of the TCP socket from `local` to `remote` (address, port) on this
+    machine; None where the system does not say (not Linux)."""
+    owner = _diag_uid(local, remote)  # On the loop: one socket, asked of the kernel.
+    # The kernel does not find a socket bound to a device (SO_BINDTODEVICE, which any user
+    # may set since Linux 5.7), so where it says nothing the table decides, off the loop: it
+    # lists every socket of the machine.
+    if owner is None:
+        owner = await asyncio.to_thread(_proc_uid, local, remote)
+    return owner
 
 
 class Relay:
@@ -392,8 +452,7 @@ class Relay:
         # Chromium cannot log in to a SOCKS proxy, so this one takes no login. Where the
         # system says whose a connection is (Linux), another user's is turned away.
         peer, ours = writer.get_extra_info("peername"), writer.get_extra_info("sockname")
-        # Off the loop: the table lists every socket of the machine, and may be long.
-        owner = await asyncio.to_thread(_owner_uid, peer, ours) if hasattr(os, "getuid") else None
+        owner = await _owner_uid(peer, ours) if hasattr(os, "getuid") else None
         if owner is not None and owner != os.getuid():
             log.warning("Relay refused a connection from another user (uid %d)", owner)
             return
