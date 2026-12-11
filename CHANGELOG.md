@@ -14,7 +14,8 @@
 - `LEANPAGE_EXPERIMENTAL_SPREAD=1` (or `configure(experimental_spread=True)`):
   `browsers="auto"`, `linger=5` and `imageless` become the defaults, for a proxy checker that
   opens a session per proxy. Experimental, off by default. On the checker of
-  docs/scaling.md, 30 checks at once: 10.6 checks a second with the defaults, 26.3 with it.
+  docs/scaling.md, 30 checks at once: 10.6 and 13.6 checks a second with the defaults in two
+  runs, 26.3 and 32.4 with it.
 
 ### Changed
 
@@ -25,7 +26,8 @@
   headers, 0 for a file of another site that does not allow timing); a session with
   `max_bytes` still counts exactly. No empty list of blocked addresses is sent, disposing a
   context closes its tabs without a command each, and `wait_for` reads the page in the same
-  call. On the proxy checker of docs/scaling.md a check took 6.5% less CPU (139 to 130 ms).
+  call. On the proxy checker of docs/scaling.md a check took 3 to 6.5% less CPU over three
+  runs (about 138 to 132 ms).
 - `timezone`, `locale` and `geo` set to `"auto"`: the location service is asked while the
   context and the tab are made, when free tabs outnumber the requests about to want one;
   otherwise first, as before. It is asked without the session's browser context, so the
