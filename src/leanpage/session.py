@@ -1820,8 +1820,9 @@ class AsyncSession:
                     humanize=self._humanize if humanize is None else humanize,
                     seed=self._next_seed(),
                 )
-                await page._initialize(None)
-                await self._dress(page, identity, persona, placed)
+                await asyncio.gather(
+                    page._initialize(None), self._dress(page, identity, persona, placed)
+                )
                 for script in self._init_scripts:
                     await page.add_init_script(script)
             except BaseException:
@@ -1930,39 +1931,51 @@ class AsyncSession:
         language = self._headers.get("accept-language")
         if override and (language or (persona and persona.languages)):
             override["acceptLanguage"] = language[1] if language else persona.languages
+        # Independent of each other: sent together, and answered together once the tab's
+        # renderer runs.
+        calls = []
         if persona:
-            await apply_persona(page.send, persona, None)
+            calls.append(apply_persona(page.send, persona, None))
         if self._profile is not None:
-            await self._dress_workers(self._attach(), page.session_id, page.target_id, persona)
+            calls.append(
+                self._dress_workers(self._attach(), page.session_id, page.target_id, persona)
+            )
         if override:
-            await page.send("Emulation.setUserAgentOverride", override)
+            calls.append(page.send("Emulation.setUserAgentOverride", override))
         extra = {name: value for key, (name, value) in self._headers.items() if key != "user-agent"}
         if extra:
-            await page.send("Network.setExtraHTTPHeaders", {"headers": extra})
+            calls.append(page.send("Network.setExtraHTTPHeaders", {"headers": extra}))
         width, height = self._viewport or (PHONE_SIZE if self._mobile else (0, 0))
         screen = PHONE_SIZE if self._mobile else self._screen
         scale = PHONE_SCALE if self._mobile else 1 if self._viewport else 0
-        await page.send(
-            "Emulation.setDeviceMetricsOverride",
-            {
-                "width": width,
-                "height": height,
-                "deviceScaleFactor": scale,
-                "mobile": self._mobile,
-                "screenWidth": screen[0],
-                "screenHeight": screen[1],
-            },
+        calls.append(
+            page.send(
+                "Emulation.setDeviceMetricsOverride",
+                {
+                    "width": width,
+                    "height": height,
+                    "deviceScaleFactor": scale,
+                    "mobile": self._mobile,
+                    "screenWidth": screen[0],
+                    "screenHeight": screen[1],
+                },
+            )
         )
         if self._mobile:
-            await page.send(
-                "Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}
+            calls.append(
+                page.send(
+                    "Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 5}
+                )
             )
         if self._geolocation is not None or placed is not None:
             latitude, longitude = placed or self._geolocation
-            await page.send(
-                "Emulation.setGeolocationOverride",
-                {"latitude": latitude, "longitude": longitude, "accuracy": 20},
+            calls.append(
+                page.send(
+                    "Emulation.setGeolocationOverride",
+                    {"latitude": latitude, "longitude": longitude, "accuracy": 20},
+                )
             )
+        await asyncio.gather(*calls)
 
     async def get(self, url: str, **options: "Unpack[RequestOptions]") -> Response:
         return await self.request("GET", url, **options)

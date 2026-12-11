@@ -158,12 +158,15 @@ class AsyncPage(Actions):
         self._on("Page.frameNavigated", self._frame_navigated)
         self._on("Page.frameDetached", self._frame_detached)
         self._on("Page.javascriptDialogOpening", self._dialog_opening)
-        await self.send("Page.enable")
         # Runtime.evaluate works without subscribing to Runtime events. Enabling
         # them serializes page console arguments and adds observable side effects.
-        await self.send("Network.enable")
-        await self.send("Page.setLifecycleEventsEnabled", {"enabled": True})
-        tree = await self.send("Page.getFrameTree")
+        # A new tab answers once its renderer runs: these wait for it together.
+        *_, tree = await asyncio.gather(
+            self.send("Page.enable"),
+            self.send("Network.enable"),
+            self.send("Page.setLifecycleEventsEnabled", {"enabled": True}),
+            self.send("Page.getFrameTree"),
+        )
         self._frame_id = tree["frameTree"]["frame"]["id"]
         # A window the page opened may have its document before this page is made.
         self.url = tree["frameTree"]["frame"].get("url") or self.url
@@ -196,6 +199,7 @@ class AsyncPage(Actions):
             await self.evaluate(script)
         for script in init_scripts:
             await self.add_init_script(script)
+        # Only once the tab's renderer runs: sent before, it misses file: requests.
         await self._intercept()
 
     async def _intercept(self) -> None:
@@ -553,12 +557,14 @@ class AsyncPage(Actions):
                     # A reload and a step in the history name no loader: the next document
                     # of the top frame is the one.
                     waits = loader or command != "Page.navigate"
+                    address = None  # Where the top frame is, as its events tell.
                     if waits and wait_until != "commit":
                         expected = "load" if wait_until == "load" else "DOMContentLoaded"
                         while True:
                             kind, event = await events.get()
                             if kind == "within":  # Only the address changed: done.
                                 if event.get("frameId") == top:
+                                    address = event.get("url") or address
                                     break
                                 continue
                             # A script can redirect before DOMContentLoaded. Follow
@@ -568,6 +574,7 @@ class AsyncPage(Actions):
                                 frame = event["frame"]
                                 if "parentId" not in frame:
                                     loader = frame.get("loaderId", loader)
+                                    address = frame["url"] + frame.get("urlFragment", "")
                                     if event.get("type") == "BackForwardCacheRestore":
                                         break  # Back from the cache, loaded as it was.
                                 continue
@@ -582,7 +589,14 @@ class AsyncPage(Actions):
                     if wait_until == "settled":
                         await self.evaluate(SETTLED)  # Then no change in the DOM for half a second.
                     self._check()
-                    self.url = await self.evaluate("location.href")
+                    while address is not None and not events.empty():  # Moved on meanwhile.
+                        kind, event = events.get_nowait()
+                        if kind == "within" and event.get("frameId") == top:
+                            address = event.get("url") or address
+                        elif kind == "frame" and "parentId" not in event["frame"]:
+                            frame = event["frame"]
+                            address = frame["url"] + frame.get("urlFragment", "")
+                    self.url = address or await self.evaluate("location.href")
                 # An interactive challenge has its own budget. Exhausting it is
                 # an observable page state, not a failed transport/navigation.
                 if self._turnstile and wait_until != "commit":
@@ -714,6 +728,11 @@ class AsyncPage(Actions):
     async def _input(self, method: str, params: dict) -> dict:
         await self._to_front()
         return await self.send(method, params)
+
+    async def _inputs(self, calls: list[tuple[str, dict]]) -> None:
+        await self._to_front()
+        self._check()
+        await self._cdp.send_all(calls, self.session_id)
 
     async def add_init_script(self, script: str, *, url_pattern: str | None = None) -> str:
         """Run source before page scripts on each subsequent new document."""
@@ -963,6 +982,9 @@ class AsyncFrame(Actions):
     async def _input(self, method: str, params: dict) -> dict:
         await self.page._to_front()
         return await self.page.send(method, params)  # Input goes to the page as a whole.
+
+    async def _inputs(self, calls: list[tuple[str, dict]]) -> None:
+        await self.page._inputs(calls)
 
     async def _run(self, params: dict, timeout: float | None = None) -> dict:
         """Runtime.evaluate in this frame's world, made anew after its document changed."""
