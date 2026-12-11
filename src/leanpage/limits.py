@@ -8,6 +8,7 @@ cgroup v2 (current Docker, Kubernetes, systemd) and v1 are both read. Elsewhere,
 Linux without limits, the answer is the CPUs this process may run on.
 """
 
+import contextlib
 import math
 import os
 import sys
@@ -182,17 +183,34 @@ def memory_left(root: Path | None = None, own: str | None = None) -> tuple[int, 
     return None
 
 
-def _machine_cpu() -> tuple[float, float] | None:
-    """(busy CPU seconds, all CPU seconds) since boot, summed over CPUs; None if unknown."""
-    if sys.platform.startswith("linux"):
-        first = (_read(Path("/proc/stat")) or "").splitlines()[:1]
-        fields = first[0].split()[1:] if first and first[0].startswith("cpu ") else []
-        if len(fields) < 5:
+def _machine_cpu(
+    stat: str | None = None, allowed: set[int] | None = None
+) -> tuple[float, float] | None:
+    """(busy CPU seconds, all CPU seconds) since boot, summed over the CPUs this process may
+    run on (its affinity); None if unknown. `stat` and `allowed` stand in for /proc/stat
+    and the affinity in tests."""
+    if sys.platform.startswith("linux") or stat is not None:
+        if stat is None:
+            stat = _read(Path("/proc/stat")) or ""
+        if allowed is None:
+            with contextlib.suppress(AttributeError, OSError):
+                allowed = os.sched_getaffinity(0)
+        busy = every = 0
+        for line in stat.splitlines():
+            name, _, rest = line.partition(" ")
+            if not (name.startswith("cpu") and name[3:].isdigit()):
+                continue
+            if allowed is not None and int(name[3:]) not in allowed:
+                continue  # Another process's core: how busy it is does not matter here.
+            ticks = [int(value) for value in rest.split()[:8] if value.isdigit()]
+            if len(ticks) < 5:
+                continue
+            every += sum(ticks)
+            busy += sum(ticks) - ticks[3] - ticks[4]  # Not idle, not waiting for the disk.
+        if not every:
             return None
-        ticks = [int(value) for value in fields[:8] if value.isdigit()]
-        idle = ticks[3] + (ticks[4] if len(ticks) > 4 else 0)  # idle and iowait
-        hertz = os.sysconf("SC_CLK_TCK")
-        return (sum(ticks) - idle) / hertz, sum(ticks) / hertz
+        hertz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        return busy / hertz, every / hertz
     if sys.platform == "win32":
         import ctypes
 

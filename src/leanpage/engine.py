@@ -138,23 +138,41 @@ def _default_pages() -> int:
     return _env_count("LEANPAGE_MAX_PAGES") or default_pages()
 
 
+# LEANPAGE_EXPERIMENTAL_SPREAD=1 (or configure(experimental_spread=True)): browsers="auto"
+# and this linger become the defaults, for a proxy checker's session per proxy to try.
+_SPREAD_LINGER = 5.0
+
+
+def _experimental_spread() -> bool:
+    return bool(_env_flag("LEANPAGE_EXPERIMENTAL_SPREAD"))
+
+
 def _default_linger() -> float:
     try:
         return max(0.0, float(os.environ["LEANPAGE_LINGER"]))
     except (KeyError, ValueError):
-        return 0.0
+        return _SPREAD_LINGER if _experimental_spread() else 0.0
 
 
 def _auto_browsers() -> int:
     """browsers="auto": at most this many. Each browser process does its own work on one
-    core; half the cores, up to four, leaves the rest to the renderers."""
-    from .limits import host_cpus
+    core; half the cores this process may use, up to four, leaves the rest to renderers."""
+    from .limits import cgroup_limits, host_cpus
 
-    return max(1, min(4, host_cpus() // 2))
+    cpus = host_cpus()
+    quota, _memory = cgroup_limits()
+    if quota is not None:
+        cpus = min(cpus, int(quota))
+    return max(1, min(4, cpus // 2))
+
+
+def _spread_by_default() -> bool:
+    chosen = os.environ.get("LEANPAGE_BROWSERS", "").strip()
+    return chosen == "auto" or (not chosen and _experimental_spread())
 
 
 def _env_browsers() -> int:
-    if os.environ.get("LEANPAGE_BROWSERS", "").strip() == "auto":
+    if _spread_by_default():
         return _auto_browsers()
     return _env_count("LEANPAGE_BROWSERS") or 1
 
@@ -190,9 +208,7 @@ class Options:
     )
     # browsers="auto": another browser starts, up to `browsers`, while each one's process is
     # busy for most of a core and the machine has CPU left.
-    spread: bool = field(
-        default_factory=lambda: os.environ.get("LEANPAGE_BROWSERS", "").strip() == "auto"
-    )
+    spread: bool = field(default_factory=_spread_by_default)
     # Seconds a browser stays after its last session closed, for the next session to use.
     linger: float = field(default_factory=_default_linger)
     # Contexts with a tab, made ahead through leanpage's relay, for sessions with a proxy.
@@ -242,6 +258,9 @@ def configure(**changes) -> None:
     linger      seconds a browser stays after its last session closed: a session opened
                 meanwhile uses it instead of starting another. Default 0: it stops at once.
                 Environment: LEANPAGE_LINGER.
+    experimental_spread   True: browsers="auto" and linger=5 unless given. For a session
+                per proxy, as a proxy checker opens; experimental, off by default.
+                Environment: LEANPAGE_EXPERIMENTAL_SPREAD=1.
     spare_contexts  browser contexts kept ready, each with a tab, for sessions with a proxy
                 (http, socks4, socks5): a new session takes one instead of waiting for a
                 context, a window and a renderer to start. Each is used by one session only,
@@ -261,6 +280,10 @@ def configure(**changes) -> None:
                 and leaves the browser running. Environment: LEANPAGE_BROWSER_URL.
     """
     global _options
+    if "experimental_spread" in changes:  # Not kept: it sets the two that are.
+        on = changes.pop("experimental_spread")
+        changes.setdefault("browsers", "auto" if on else 1)
+        changes.setdefault("linger", _SPREAD_LINGER if on else 0.0)
     unknown = changes.keys() - Options.__dataclass_fields__.keys()
     if unknown:
         raise TypeError(f"Unknown engine option(s): {', '.join(sorted(unknown))}")

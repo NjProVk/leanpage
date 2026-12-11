@@ -49,6 +49,27 @@ def test_options_from_the_environment(monkeypatch):
     assert chosen.recycle_wait == 60.0
 
 
+def test_the_experimental_spread_switch(monkeypatch, configure):
+    # One switch to try browsers="auto" and linger on a server; anything given wins.
+    for name in ("LEANPAGE_BROWSERS", "LEANPAGE_LINGER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LEANPAGE_EXPERIMENTAL_SPREAD", "1")
+    chosen = engine_module.Options()
+    assert chosen.spread and chosen.linger == 5.0
+    assert chosen.browsers == engine_module._auto_browsers()
+    monkeypatch.setenv("LEANPAGE_BROWSERS", "2")
+    monkeypatch.setenv("LEANPAGE_LINGER", "1")
+    chosen = engine_module.Options()
+    assert (chosen.browsers, chosen.spread, chosen.linger) == (2, False, 1.0)
+    monkeypatch.delenv("LEANPAGE_EXPERIMENTAL_SPREAD")
+    configure(experimental_spread=True, linger=2)
+    chosen = engine_module.options()
+    assert chosen.spread and chosen.linger == 2.0
+    configure(experimental_spread=False)
+    chosen = engine_module.options()
+    assert (chosen.browsers, chosen.spread, chosen.linger) == (1, False, 0.0)
+
+
 def test_invalid_options_are_refused(configure):
     for wrong in ({"browsers": 0}, {"recycle_after": -1}, {"max_memory_mb": -5}, {"linger": -1}):
         with pytest.raises(ValueError):
