@@ -30,6 +30,8 @@ from .network import (
     ResponseWaiter,
     Route,
     _Expectation,
+    as_sent,
+    asks_for_login,
     fetch_pattern,
     run_handler,
     url_matcher,
@@ -42,6 +44,10 @@ from .turnstile import ChallengeStatus, Turnstile
 from .waits import SETTLED, Navigation, NetworkIdle
 
 log = logging.getLogger(__name__)
+
+# How Chrome ends a page whose site asks for a login (401 with WWW-Authenticate), with its
+# own login form over a blank page in place of the site's.
+_ASKS_LOGIN = "net::ERR_INVALID_AUTH_CREDENTIALS"
 
 
 def scoped_script(script: str, pattern: str | None = None) -> str:
@@ -86,6 +92,7 @@ class AsyncPage(Actions):
         self._closed = False
         self._removers = []
         self._auth_attempts: set[str] = set()
+        self._logins = False  # A site of this page asked for a login (see _navigate).
         self._handler_error: Exception | None = None
         self._navigation_lock = asyncio.Lock()
         self._frame_id = ""
@@ -208,11 +215,14 @@ class AsyncPage(Actions):
         login would stop working."""
         auth = bool(self._proxy is not None and self._proxy.http_login)
         patterns = [{"urlPattern": "*", "resourceType": kind} for kind in self._blocked]
+        document = {"urlPattern": "*", "resourceType": "Document"}
         if auth:
             # The proxy asks for the login on a context's first request, a document;
             # Chromium keeps it for that context, so scripts, styles and XHR go through
             # without stopping here.
-            patterns.append({"urlPattern": "*", "resourceType": "Document"})
+            patterns.append(document)
+        if self._logins:  # A site of this page asked for a login: see _navigate.
+            patterns.append(document | {"requestStage": "Response"})
         if self._file_filter is not None:
             patterns.append({"urlPattern": "file:*"})
         patterns += [
@@ -349,14 +359,25 @@ class AsyncPage(Actions):
             if not self._closed and "No dialog is showing" not in str(exc):
                 self._handler_error = exc
 
-    async def _answer(self, method: str, params: dict) -> None:
+    async def _answer(self, method: str, params: dict, timeout: float = 10) -> dict:
         """Answer a paused request. Not through send(): an error the caller has yet to be
         told about must not stop the page's requests too."""
-        await self._cdp.send(method, params, self.session_id, timeout=10)
+        return await self._cdp.send(method, params, self.session_id, timeout=timeout)
 
     async def _request_paused(self, event: dict) -> None:
         try:
             params = {"requestId": event["requestId"]}
+            if "responseStatusCode" in event or "responseErrorReason" in event:
+                # A document of a page whose site asked for a login: see _navigate.
+                if asks_for_login(event):
+                    headers = {
+                        header["name"].lower(): header["value"]
+                        for header in event.get("responseHeaders", ())
+                    }
+                    await as_sent(self._answer, event, headers)
+                else:
+                    await self._answer("Fetch.continueRequest", params)
+                return
             url = event["request"]["url"]
             if self._file_filter is not None and url[:5].lower() == "file:":
                 if not await self._file_allowed(url):
@@ -550,6 +571,15 @@ class AsyncPage(Actions):
             try:
                 async with compat.timeout(deadline):
                     navigation = await self.send(command, params, timeout=deadline)
+                    if navigation.get("errorText") == _ASKS_LOGIN and not self._logins:
+                        # The site asks for a login, and Chrome, having nobody to ask, gave
+                        # up on the page. As Chrome does once its question is turned down,
+                        # the page is asked for again, and shown as the site sends it (see
+                        # network.asks_for_login). Its documents stop at the response from
+                        # now on: Chrome would give up on the next one that asks as well.
+                        self._logins = True
+                        await self._intercept()
+                        navigation = await self.send(command, params, timeout=deadline)
                     if navigation.get("errorText"):
                         raise NavigationError(navigation["errorText"])
                     loader = navigation.get("loaderId")

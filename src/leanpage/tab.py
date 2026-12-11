@@ -13,9 +13,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import cdp as protocol
 from . import compat, human
-from .engine import create, spawn
+from .engine import create
 from .errors import (
     BrowserClosedError,
     JavaScriptError,
@@ -25,7 +24,7 @@ from .errors import (
     ProxyError,
 )
 from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone
-from .network import HarRecorder, vanished
+from .network import NOT_REPLAYED, HarRecorder, as_sent, asks_for_login, paused_body, vanished
 from .persona import Persona
 from .persona import apply as apply_persona
 from .picture import capture, print_pdf
@@ -88,9 +87,6 @@ _NATIVE = {
 }
 _LAST = len(_NATIVE)
 CAPTURE_LIMIT = 20 * 1024 * 1024  # A recorded response larger than this keeps no body.
-# An uncompressed body of at most this size is read in one message rather than in parts.
-# A compressed one never is: its size once decoded is not told, and could pass the limit.
-_ONE_MESSAGE = 8 * 1024 * 1024
 # Bodies `capture` leaves unread: streams that never end, whose body would never come, and
 # binary kinds whose size is not told. A body comes in one message, and one past the
 # connection's limit would close it.
@@ -184,9 +180,6 @@ _MOST_SCREENS = 250
 _BOTTOM_PATIENCE = 2.0
 _MATCHES = "selector => [...document.querySelectorAll(selector)].map(e => e.outerHTML)"
 
-# Headers of a document read before that are not sent to Chromium again with it: its
-# cookies are in the browser already, and the body is handed over decoded.
-_NOT_REPLAYED = frozenset({"set-cookie", "content-encoding", "content-length", "transfer-encoding"})
 # What the next page of a reused tab could read of the one before it. The tab's navigations
 # keep its browsing context group, so window.name would last across sites.
 _FORGET = "try { sessionStorage.clear() } catch (error) {} window.name = ''"
@@ -489,7 +482,7 @@ class Tab:
         plan = self.plan
         document = {"urlPattern": "*", "resourceType": "Document"}
         patterns = [document | {"requestStage": "Response"}]
-        auth = self.proxy is not None and self.proxy.http_login and not self.relayed
+        auth = self._answers_logins
         unframed = plan.frames is not True and plan.mode not in EARLY
         if auth or self.headers or plan.method != "GET" or plan.document is not None or unframed:
             patterns.append(document | {"requestStage": "Request"})
@@ -518,6 +511,12 @@ class Tab:
                 ]
         return patterns
 
+    @property
+    def _answers_logins(self) -> bool:
+        """Whether Chrome hands this tab its requests for a login: an HTTP proxy's, answered
+        with the proxy's credentials. Behind leanpage's relay the relay logs in."""
+        return self.proxy is not None and self.proxy.http_login and not self.relayed
+
     async def _without_service_workers(self) -> None:
         """Every navigation goes to the network, never to a site's service worker.
 
@@ -542,7 +541,7 @@ class Tab:
             HarRecorder(self.cdp, self.session, keep=self._this_request) if plan.har else None
         )
         self.changed.clear()
-        auth = self.proxy is not None and self.proxy.http_login and not self.relayed
+        auth = self._answers_logins
         override = dict(identity or {})
         if self.agent:
             override["userAgent"] = self.agent[1]
@@ -751,6 +750,10 @@ class Tab:
                         self.final_url = event["request"]["url"]
                         self.answered = True
                         self.changed.set()
+                        # A tab that answers logins has refused the site's already.
+                        if asks_for_login(event) and not self._answers_logins:
+                            await as_sent(self._send, event, headers)
+                            return
                 elif not top and status and self.current:
                     if plan.capture:
                         await self._capture(event, status)
@@ -813,7 +816,7 @@ class Tab:
         kept = [
             {"name": name, "value": value}
             for name, value in headers.items()
-            if name.lower() not in _NOT_REPLAYED
+            if name.lower() not in NOT_REPLAYED
         ]
         self.first = False
         self.status, self.reason, self.response_headers = status, reason, dict(headers)
@@ -943,34 +946,6 @@ class Tab:
         matcher = _url_matcher(plan.block_urls)
         return bool(matcher and matcher.fullmatch(url))
 
-    async def _body_of(self, request_id: str, headers: dict) -> bytes:
-        """The body of a paused response. One that says it is small and is not compressed
-        comes in one message; any other is read in parts: in one message, as getResponseBody
-        hands it over, a large one would pass the connection's limit and close it."""
-        length = headers.get("content-length", "")
-        plain = headers.get("content-encoding", "identity").strip().lower() in ("", "identity")
-        # Base64 and JSON escapes make the message larger than the body: well within limits.
-        small = min(_ONE_MESSAGE, protocol.MAX_MESSAGE // 8)
-        if plain and length.isdigit() and int(length) <= small:
-            reply = await self._send("Fetch.getResponseBody", {"requestId": request_id})
-            data = reply.get("body", "")
-            return base64.b64decode(data) if reply.get("base64Encoded") else data.encode("utf-8")
-        reply = await self._send("Fetch.takeResponseBodyAsStream", {"requestId": request_id})
-        handle, parts = reply["stream"], []
-        try:
-            while True:
-                chunk = await self._send(
-                    "IO.read", {"handle": handle, "size": protocol.MAX_MESSAGE // 4}
-                )
-                data = chunk.get("data", "")
-                encoded = chunk.get("base64Encoded")
-                parts.append(base64.b64decode(data) if encoded else data.encode("utf-8"))
-                if chunk.get("eof"):
-                    return b"".join(parts)
-        finally:
-            # Not waited for: nothing after it depends on the stream being closed.
-            spawn(self._send("IO.close", {"handle": handle}, timeout=2))
-
     async def _save_body(self, request_id: str, target) -> None:
         """The body of a paused response written to `target` as it is read, a megabyte at
         a time; the file appears under its name only once it is whole."""
@@ -1005,7 +980,7 @@ class Tab:
         if read_body and self.plan.save_to is not None and status < 400:
             await self._save_body(event["requestId"], self.plan.save_to)
         elif read_body:
-            self.body = await self._body_of(event["requestId"], headers)
+            self.body = await paused_body(self._send, event["requestId"], headers)
         self.status, self.response_headers = status, headers
         self.final_url = event["request"]["url"]
         self.answered = True

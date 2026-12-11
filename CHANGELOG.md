@@ -46,6 +46,16 @@
 
 - spare_contexts made their tab with the Network domain on, which a fresh context does not
   need.
+- A page whose site asks for a login (401 with `WWW-Authenticate`) failed in fast and full
+  mode and on live pages with `NavigationError: net::ERR_INVALID_AUTH_CREDENTIALS`, unless
+  the session used an HTTP proxy with a login: Chrome answers such a request itself and,
+  with nobody to ask, gives up on the page. It now comes back as raw mode returns it:
+  status 401 and the site's page, its cookies kept. Other pages cost nothing more in
+  `get()`: the response stops in Fetch as every document's does, and is given back to
+  Chrome as its own. A live page asks for such a page twice, as Chrome does once its login
+  prompt is turned down, and from then on that page's documents stop at the response. A
+  frame or a script's request that asks for a login still waits for one: in full mode a
+  page with such a frame comes back incomplete at its timeout.
 
 ## 0.11.0
 
