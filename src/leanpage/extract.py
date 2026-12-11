@@ -1314,7 +1314,7 @@ def _content(tree: _Tree, main, include=None, exclude=None) -> tuple[list[_Node]
     if main is True:
         for node in tree.mains:
             if not _invisible(node):
-                return [node], frozenset(), left_out
+                return [node], _NAVIGATION, left_out | _clutter_in(node)
         chosen = []
         for node in tree.articles:
             above = node.parent
@@ -1326,7 +1326,10 @@ def _content(tree: _Tree, main, include=None, exclude=None) -> tuple[list[_Node]
                 if not _invisible(node):
                     chosen.append(node)
         if chosen:
-            return chosen, frozenset(), left_out
+            cut = set(left_out)
+            for node in chosen:
+                cut |= _clutter_in(node)
+            return chosen, _NAVIGATION, cut
     chosen, boilerplate = _readable(tree)
     return chosen or whole, frozenset({"nav", "aside"}), tree.banners | boilerplate | left_out
 
@@ -1336,13 +1339,15 @@ def _content(tree: _Tree, main, include=None, exclude=None) -> tuple[list[_Node]
 _NAMES = re.compile(r"[a-z0-9]+")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 # Class and id words of blocks around the content: left out, and they count against a block.
-_CLUTTER_WORDS = frozenset({"nav", "ad", "ads", "menu"})
+_CLUTTER_WORDS = frozenset({"nav", "ad", "ads", "menu", "toc"})
 _CLUTTER_STEMS = (
     "cookie", "consent", "gdpr", "share", "sharing", "social", "related", "comment",
     "newsletter", "subscribe", "sidebar", "footer", "navbar", "navigation", "breadcrumb",
-    "banner", "promo", "advert", "sponsor", "popup",
+    "banner", "promo", "advert", "sponsor", "popup", "dropdown", "toolbar",
 )  # fmt: skip
 _CLUTTER_ROLES = frozenset({"navigation", "complementary", "banner", "contentinfo"})
+# Inside a page's own <main> or <article>, navigation still goes; an <aside> stays.
+_NAVIGATION = frozenset({"nav"})
 # Words that make a block more likely to be the content, and never clutter.
 _CONTENT_WORDS = frozenset(
     {"article", "body", "content", "entry", "hentry", "main", "post", "text", "blog", "story"}
@@ -1385,6 +1390,39 @@ def _cluttered(node: _Node) -> bool:
 
 def _chars(text: str) -> int:
     return len(" ".join(text.split()))
+
+
+def _clutter_in(root: _Node) -> set:
+    """Blocks inside a page's <main> or <article> whose class, id or role say they are
+    around the content, not in it: a table of contents, a toolbar, a menu of languages,
+    share buttons. One that holds most of the text stays, and so does one with code in
+    it, as a documentation page's sidebar with an example."""
+    sizes: dict[_Node, int] = {}
+    code: set = set()
+
+    def measure(node: _Node) -> int:
+        total = 0
+        for child in node.children:
+            if child.__class__ is str:
+                total += _chars(child)
+            else:
+                total += measure(child)
+                if child.tag == "pre" or child in code:
+                    code.add(node)
+        sizes[node] = total
+        return total
+
+    whole = measure(root)
+    found = set()
+    stack = [child for child in root.children if child.__class__ is not str]
+    while stack:
+        node = stack.pop()
+        if _cluttered(node) and sizes[node] * 2 <= whole:
+            if node not in code:
+                found.add(node)
+            continue  # With code: kept whole, its title too.
+        stack.extend(child for child in node.children if child.__class__ is not str)
+    return found
 
 
 def _readable(tree: _Tree) -> tuple[list[_Node], set]:
@@ -1595,9 +1633,9 @@ def markdown(
     With `main=True` only the main content is kept: the page's <main> if it has one, else
     its <article> elements, else the block that scores best on text and link density, as
     Readability scores it, with blocks whose class or id names clutter (cookie, share,
-    related, sidebar, ...) and <nav>, <aside> and the page's own <header> and <footer> left
-    out. `main="auto"` always scores, also where there is a <main>. `main=False` renders
-    the whole page.
+    related, sidebar, toc, ...) and <nav>, <aside> and the page's own <header> and <footer>
+    left out. Inside a <main> or <article>, <nav> and those blocks go as well. `main="auto"`
+    always scores, also where there is a <main>. `main=False` renders the whole page.
 
     include     only the elements matching these selectors, in page order (`main` is then
                 not used); exclude: leave out the elements matching these. Simple

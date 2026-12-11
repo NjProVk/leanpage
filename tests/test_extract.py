@@ -380,7 +380,9 @@ def test_main_content_without_main_is_found_by_text_and_link_density():
 
 def test_main_auto_always_scores():
     inside = f"<main>{CLUTTERED}</main>"
-    assert "cookies" in md(inside), "main=True keeps the whole <main>"
+    kept = md(inside)
+    assert "Pears keep well" in kept and "cookies" not in kept, "clutter inside <main> goes"
+    assert "[Home]" in kept, "the rest of <main> stays: it is the page's own word"
     assert markdown(f"<body>{inside}</body>", PAGE, "auto") == STORY
     with pytest.raises(ValueError):
         markdown(inside, PAGE, "yes")
@@ -943,3 +945,25 @@ def test_markdown_can_leave_out_what_the_html_hides():
     plain = markdown(html, "https://example.test/")
     assert "Read aloud never" in plain and "Clear text" in plain
     assert markdown(html, "https://example.test/", visible=True).strip() == "Shown"
+
+
+def test_main_leaves_out_what_is_around_the_content_inside_it():
+    # As on Wikipedia: its <main> holds the article and also the contents, a menu of
+    # languages, the page's tabs and its appearance settings.
+    page = """<main>
+    <div class="vector-page-titlebar"><div class="vector-page-titlebar-toc">
+    <label>Toggle the table of contents</label></div><h1>Pear</h1>
+    <div id="p-lang-btn" class="vector-dropdown"><ul><li><a href="/de">Deutsch</a></li></ul></div>
+    </div>
+    <div class="vector-page-toolbar"><a href="/talk">Talk</a></div>
+    <nav aria-label="Appearance">Text size</nav>
+    <div id="toc">Contents 1 History</div>
+    <p>The pear is a fruit tree of the genus Pyrus, eaten fresh or cooked.</p>
+    <div class="sidebar"><p class="sidebar-title">Example</p><pre>eat(pear)</pre></div>
+    <aside>A pull quote stays.</aside>
+    </main>"""
+    written = md(page)
+    for gone in ("Toggle", "Deutsch", "Talk", "Text size", "Contents"):
+        assert gone not in written, gone
+    for kept in ("# Pear", "genus Pyrus", "Example", "eat(pear)", "A pull quote stays."):
+        assert kept in written, kept

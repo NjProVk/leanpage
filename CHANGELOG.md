@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- `markdown()` leaves out navigation inside a page's own `<main>` or `<article>` too: `<nav>`
+  and blocks named as a table of contents, menu, dropdown, toolbar, cookie notice and the
+  like. Wikipedia's Markdown began with the table of contents and 120 language links; it
+  begins with the article now. A block with code in it stays.
+
 ### Fixed
 
 - A click, hover or typing into an element that the page replaced right after it was found,

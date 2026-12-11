@@ -155,12 +155,17 @@ With `main=True`, the default, only the main content is kept:
 In 3 and 4, `<nav>`, `<aside>` and the page's own `<header>` and `<footer>` are left out (a
 header or footer inside a `<section>` belongs to that section and is kept), and so are blocks
 whose class, id or role name what stands around content: cookie, consent, share, social,
-related, comments, newsletter, sidebar, footer, nav, menu, breadcrumb, banner, promo, ad,
-sponsor, popup. A block that also names content (`article`, `content`, `main`, ...) or that
-holds more than half of the page's text is kept.
+related, comments, newsletter, sidebar, footer, nav, menu, toc, dropdown, toolbar,
+breadcrumb, banner, promo, ad, sponsor, popup. A block that also names content (`article`,
+`content`, `main`, ...) or that holds more than half of the page's text is kept.
+
+In 1 and 2, inside the page's own `<main>` or `<article>`, `<nav>` and the blocks with
+those names are left out too: Wikipedia's `<main>`, for one, also holds the table of
+contents, a menu of 120 languages and the page's tabs. An `<aside>` there stays, and so does
+a block with code in it, such as a documentation page's sidebar with an example.
 
 `main="auto"` always scores the page (steps 3 and 4), also where it has a `<main>` or an
-`<article>`: for sites whose `<main>` holds the cookie banner and the related links too.
+`<article>`: for sites whose `<main>` holds the related links and the rest of the site.
 `main=False` renders the whole page.
 
 ```python
