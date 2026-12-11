@@ -248,7 +248,13 @@ def test_sweep_spares_live_and_foreign_directories():
     dead._lock.close()  # What the OS does to a killed owner's lock.
     grace, storage.GRACE = storage.GRACE, 0
     try:
-        assert storage.sweep_stale(TEMP) == 1
+        removed = 0
+        for _ in range(20):  # On Windows a scanner can hold a file just written for a moment.
+            removed += storage.sweep_stale(TEMP)
+            if not dead.path.exists():
+                break
+            time.sleep(0.2)
+        assert removed == 1
         assert live.path.is_dir() and kept.path.is_dir() and foreign.is_dir()
         assert not dead.path.exists()
     finally:
