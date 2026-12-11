@@ -557,13 +557,17 @@ class AsyncPage(Actions):
                     # A reload and a step in the history name no loader: the next document
                     # of the top frame is the one.
                     waits = loader or command != "Page.navigate"
+                    # Until this navigation's own document has committed, what the top frame
+                    # reports belongs to an earlier one: the error page of a navigation that
+                    # failed can commit after this one began.
+                    arrived = loader is None
                     address = None  # Where the top frame is, as its events tell.
                     if waits and wait_until != "commit":
                         expected = "load" if wait_until == "load" else "DOMContentLoaded"
                         while True:
                             kind, event = await events.get()
                             if kind == "within":  # Only the address changed: done.
-                                if event.get("frameId") == top:
+                                if event.get("frameId") == top and arrived:
                                     address = event.get("url") or address
                                     break
                                 continue
@@ -573,6 +577,9 @@ class AsyncPage(Actions):
                             if kind == "frame":
                                 frame = event["frame"]
                                 if "parentId" not in frame:
+                                    if not arrived and frame.get("loaderId") != loader:
+                                        continue  # Of an earlier navigation.
+                                    arrived = True
                                     loader = frame.get("loaderId", loader)
                                     address = frame["url"] + frame.get("urlFragment", "")
                                     if event.get("type") == "BackForwardCacheRestore":

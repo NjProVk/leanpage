@@ -1,5 +1,7 @@
 """Live pages: clicks, typing, forms, dialogs and frames, from sessions and from Browser."""
 
+import asyncio
+
 import pytest
 
 from helpers import TEMP, Served, run
@@ -212,3 +214,37 @@ def test_visible_html_leaves_out_what_a_visitor_does_not_see():
     assert "Shown paragraph for every visitor." in html and "<title>Hidden</title>" in html
     for hidden in ("Gone by", "Hidden from readers", "Transparent", "Not displayed", "<script"):
         assert hidden not in html
+
+
+def test_a_late_document_of_an_earlier_navigation_does_not_end_goto(monkeypatch):
+    """The error page of a navigation that failed can commit after the next goto() began,
+    as it does after a file the file filter refused: goto() waits for its own document."""
+
+    def deliver(page, method: str, params: dict) -> None:
+        for callback in tuple(page._cdp._listeners.get((page.session_id, method), ())):
+            result = callback(params)
+            if hasattr(result, "__await__"):
+                asyncio.ensure_future(result)
+
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            async with await session.open(origin.url("/")) as page:
+                send = page.send
+
+                async def late(method, params=None, **options):
+                    reply = await send(method, params, **options)
+                    if method == "Page.navigate":
+                        top, url = page._frame_id, "chrome-error://chromewebdata/"
+                        stale = {"id": top, "loaderId": "EARLIER", "url": url}
+                        deliver(page, "Page.frameNavigated", {"frame": stale, "type": "Navigation"})
+                        loaded = {"frameId": top, "loaderId": "EARLIER", "name": "DOMContentLoaded"}
+                        deliver(page, "Page.lifecycleEvent", loaded)
+                    return reply
+
+                monkeypatch.setattr(page, "send", late)
+                # Its answer comes at once; a blocking script holds DOMContentLoaded back.
+                await page.goto(origin.url("/early"))
+                assert await page.text("#tail") == "tail"
+                assert page.url.endswith("/early")
+
+    run(scenario)

@@ -78,6 +78,8 @@
   document". The selector is now asked again, a few times over a quarter of a second.
 - `page.frame(selector)` could return a frame whose document had not come yet with an empty
   `name` and `url`; they are read from the frame tree now.
+- `goto()` right after a navigation that failed, such as a file the file filter refused,
+  could return once the error page of that navigation had loaded, before its own document.
 
 ## 0.10.0
 
