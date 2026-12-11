@@ -138,6 +138,27 @@ def _default_pages() -> int:
     return _env_count("LEANPAGE_MAX_PAGES") or default_pages()
 
 
+def _default_linger() -> float:
+    try:
+        return max(0.0, float(os.environ["LEANPAGE_LINGER"]))
+    except (KeyError, ValueError):
+        return 0.0
+
+
+def _auto_browsers() -> int:
+    """browsers="auto": at most this many. Each browser process does its own work on one
+    core; half the cores, up to four, leaves the rest to the renderers."""
+    from .limits import host_cpus
+
+    return max(1, min(4, host_cpus() // 2))
+
+
+def _env_browsers() -> int:
+    if os.environ.get("LEANPAGE_BROWSERS", "").strip() == "auto":
+        return _auto_browsers()
+    return _env_count("LEANPAGE_BROWSERS") or 1
+
+
 def _default_recycle_wait() -> float:
     try:
         return max(0.0, float(os.environ["LEANPAGE_RECYCLE_WAIT"]))
@@ -154,7 +175,7 @@ class Options:
     sandbox: bool | None = field(default_factory=lambda: _env_flag("LEANPAGE_SANDBOX"))
     args: tuple[str, ...] = ()
     tab_ttl: float = field(default_factory=_default_ttl)
-    browsers: int = field(default_factory=lambda: _env_count("LEANPAGE_BROWSERS") or 1)
+    browsers: int = field(default_factory=_env_browsers)
     recycle_after: int | None = field(default_factory=lambda: _env_count("LEANPAGE_RECYCLE_AFTER"))
     max_memory_mb: float | None = field(
         default_factory=lambda: _env_amount("LEANPAGE_MAX_MEMORY_MB")
@@ -167,6 +188,13 @@ class Options:
     adaptive: bool = field(
         default_factory=lambda: os.environ.get("LEANPAGE_MAX_PAGES", "").strip() == "auto"
     )
+    # browsers="auto": another browser starts, up to `browsers`, while each one's process is
+    # busy for most of a core and the machine has CPU left.
+    spread: bool = field(
+        default_factory=lambda: os.environ.get("LEANPAGE_BROWSERS", "").strip() == "auto"
+    )
+    # Seconds a browser stays after its last session closed, for the next session to use.
+    linger: float = field(default_factory=_default_linger)
 
 
 _options: Options | None = None
@@ -205,6 +233,13 @@ def configure(**changes) -> None:
     browsers    Chromium processes per event loop, each with its own max_pages. A session
                 uses the one with the fewest sessions, for its whole life; each starts when
                 a session first needs it. Default 1. Environment: LEANPAGE_BROWSERS.
+                "auto": one, and another (up to half the cores, at most 4) while every
+                browser process is busy for most of a core and the machine has CPU left.
+                A browser does its own work on one core: with a session per page, as a
+                proxy checker opens, that core is what limits a single browser.
+    linger      seconds a browser stays after its last session closed: a session opened
+                meanwhile uses it instead of starting another. Default 0: it stops at once.
+                Environment: LEANPAGE_LINGER.
     recycle_after   page loads after which a browser is replaced by a new one, at a moment
                 when none of its tabs is in use. Cookies are carried over. Default None: never.
                 Environment: LEANPAGE_RECYCLE_AFTER.
@@ -230,11 +265,17 @@ def configure(**changes) -> None:
         changes |= {"max_pages": default_pages(), "adaptive": True}
     elif "max_pages" in changes:
         changes["adaptive"] = False
+    if changes.get("browsers") == "auto":
+        changes |= {"browsers": _auto_browsers(), "spread": True}
+    elif "browsers" in changes:
+        changes["spread"] = False
     updated = replace(options(), **changes)
     if updated.max_pages < 1 or updated.tab_ttl < 0:
         raise ValueError("max_pages must be positive and tab_ttl not negative")
     if updated.browsers < 1:
         raise ValueError("browsers must be positive")
+    if updated.linger < 0:
+        raise ValueError("linger must not be negative")
     if min(updated.recycle_after or 0, updated.max_memory_mb or 0, updated.recycle_wait) < 0:
         raise ValueError("recycle_after, max_memory_mb and recycle_wait must not be negative")
     # 0 means off, as it does in the environment.
@@ -374,6 +415,7 @@ class Engine:
         self._next_try = 0.0
         self._shrinking: asyncio.Task | None = None  # max_pages="auto" taking a slot away.
         self._adapting: asyncio.Task | None = None
+        self._lingering: asyncio.TimerHandle | None = None  # When an idle browser stops.
         # max_pages="auto": the CPU in use (0 to 1) and the browser process's cores, as last
         # seen; the looks in a row the CPU was full; whether a busy browser was mentioned.
         self.cpu_busy: float | None = None
@@ -472,7 +514,8 @@ class Engine:
                 continue
             left = await asyncio.to_thread(memory_left)
             self.cpu_busy, self.browser_cpu = await asyncio.to_thread(meter.look)
-            self._adjust(left, self.cpu_busy, self.browser_cpu)
+            if self.options.adaptive:
+                self._adjust(left, self.cpu_busy, self.browser_cpu)
 
     @property
     def in_use(self) -> int:
@@ -519,7 +562,7 @@ class Engine:
             self.generation += 1
             # The requests that hold a slot now are the first ones this browser loads.
             self.since_start = self.in_use
-            if self.options.adaptive and self._adapting is None:
+            if (self.options.adaptive or self.options.spread) and self._adapting is None:
                 self._adapting = asyncio.ensure_future(self._adapt())
             return cdp
 
@@ -571,6 +614,9 @@ class Engine:
         if self._adapting is not None:
             self._adapting.cancel()
             self._adapting = None
+        if self._lingering is not None:
+            self._lingering.cancel()
+            self._lingering = None
         for tabs in self.parked.values():
             for tab in tabs:
                 tab.cancel_emptying()
@@ -960,10 +1006,31 @@ class Engine:
         if not task.cancelled():
             task.exception()
 
+    @property
+    def busy(self) -> bool:
+        """Its browser process used most of a core at the last look."""
+        return self.browser_cpu is not None and self.browser_cpu >= _BROWSER_FULL
+
     async def release(self, session) -> None:
         self.sessions.discard(session)
         if self.sessions:
             return
+        if self.options.linger > 0 and self.alive and self._replacing is None:
+            # A proxy checker closes a session and opens the next a moment later: that
+            # one finds this browser running instead of waiting for a new one.
+            if self._lingering is not None:
+                self._lingering.cancel()
+            self._lingering = self.loop.call_later(self.options.linger, self._linger_over)
+            return
+        await self._release()
+
+    def _linger_over(self) -> None:
+        self._lingering = None
+        if not self.sessions:
+            spawn(self._release())
+
+    async def _release(self) -> None:
+        """Stop the browser of an engine nobody uses, and forget the engine."""
         replacing = self._replacing
         if replacing is not None:  # Nobody is left to use a new browser.
             replacing.cancel()
@@ -1025,10 +1092,25 @@ def engine_for_running_loop() -> Engine:
     engines = _engines.setdefault(loop, [])
     # An engine without sessions is one being released: taking it keeps its browser.
     chosen = min(engines, key=lambda engine: len(engine.sessions), default=None)
-    if chosen is None or (chosen.sessions and len(engines) < options().browsers):
+    chosen_options = options()
+    if chosen is None or (
+        chosen.sessions and len(engines) < chosen_options.browsers and _another(engines)
+    ):
         chosen = Engine(loop)
         engines.append(chosen)
     return chosen
+
+
+def _another(engines: list[Engine]) -> bool:
+    """With browsers="auto", whether one more browser would help: the machine has CPU left,
+    and every browser has requests waiting for a tab or a process busy for most of a core.
+    Pages that wait on slow proxies fill the tabs first; quick ones, the browser's core."""
+    if not options().spread:
+        return True
+    machine = [engine.cpu_busy for engine in engines if engine.cpu_busy is not None]
+    if machine and max(machine) >= _CPU_FULL:
+        return False
+    return all(engine.busy or engine.waiting for engine in engines)
 
 
 def stats() -> list[dict]:

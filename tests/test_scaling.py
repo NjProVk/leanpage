@@ -50,7 +50,7 @@ def test_options_from_the_environment(monkeypatch):
 
 
 def test_invalid_options_are_refused(configure):
-    for wrong in ({"browsers": 0}, {"recycle_after": -1}, {"max_memory_mb": -5}):
+    for wrong in ({"browsers": 0}, {"recycle_after": -1}, {"max_memory_mb": -5}, {"linger": -1}):
         with pytest.raises(ValueError):
             configure(**wrong)
     with pytest.raises(ValueError):
@@ -93,6 +93,54 @@ def test_sessions_spread_over_browsers(configure):
 
     run(scenario)
     assert_gone(*seen["first"])
+
+
+def test_a_browser_lingers_for_the_next_session(configure):
+    # A proxy checker closes a session and opens the next: that one must not wait for a
+    # new browser, and the browser must still go once nobody comes.
+    configure(linger=0.5)
+    seen = {}
+
+    async def scenario(origin):
+        async with AsyncSession() as first:
+            assert (await first.get(origin.url("/status/200"))).status_code == 200
+            seen["first"] = running(first)
+        assert len(leanpage.stats()) == 1, "the browser stays for the next session"
+        async with AsyncSession() as second:
+            assert (await second.get(origin.url("/status/200"))).status_code == 200
+            assert running(second) == seen["first"], "the next session found it running"
+        await asyncio.sleep(1.0)
+        assert leanpage.stats() == [], "without sessions, it goes after linger"
+
+    run(scenario)
+    assert_gone(*seen["first"])
+
+
+def test_auto_browsers_start_one_more_while_requests_wait(configure):
+    configure(browsers="auto", max_pages=1)
+    if engine_module.options().browsers < 2:
+        pytest.skip("browsers='auto' allows one browser on a machine with this few cores")
+    assert engine_module.options().spread
+
+    async def scenario(origin):
+        slow = origin.url("/delay/1500/status/200")
+        first, second, third = AsyncSession(), AsyncSession(), AsyncSession()
+        try:
+            loading = [asyncio.ensure_future(first.get(slow))]
+            await asyncio.sleep(0.5)  # It holds the browser's only tab.
+            loading.append(asyncio.ensure_future(second.get(slow)))
+            await asyncio.sleep(0.2)
+            assert second._engine is first._engine, "nothing waited when it came: one browser"
+            assert first._engine.waiting == 1
+            loading.append(asyncio.ensure_future(third.get(slow)))
+            await asyncio.sleep(0.2)
+            assert third._engine is not first._engine, "a request waits: one more browser"
+            assert len(leanpage.stats()) == 2
+            assert [r.status_code for r in await asyncio.gather(*loading)] == [200] * 3
+        finally:
+            await asyncio.gather(first.close(), second.close(), third.close())
+
+    run(scenario)
 
 
 def test_blocking_sessions_spread_over_browsers(configure):
