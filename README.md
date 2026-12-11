@@ -25,6 +25,11 @@ this Chrome would send, its TLS handshake and headers included, at 2615 pages pe
 the same run. Start times, the other modes and how it was measured are on the
 [Comparison](https://njprovk.github.io/leanpage/comparison/) page.
 
+Since 0.10.0, measured before and after on one machine: with several sessions, `status` and
+`raw` requests load about twice as many pages a second (394 to 479 instead of 202 to 245 for
+`status`), and typing on a live page takes 12 ms instead of 20. The table is on the
+[Speed](https://njprovk.github.io/leanpage/speed/) page.
+
 ## Install
 
 ```bash
@@ -129,6 +134,25 @@ with Session(proxy=pool, retry=2, mode="auto") as session:
 
 Results come as loads finish, and a failed one does not stop the rest. A proxy that keeps
 failing rests for a minute, and a retry goes through a different one.
+
+A proxy checker opens a session for each proxy instead. Every new session costs Chrome a
+context of its own, and one browser makes about 20 of those a second, so let it start more:
+
+```python
+import leanpage
+from leanpage import AsyncSession
+
+leanpage.configure(browsers="auto", linger=5)  # more browsers under load, kept between waves
+
+async def check(proxy: str) -> bool:
+    async with AsyncSession(proxy=proxy, expect_status=200, timeout=15) as session:
+        response = await session.get("https://example.com/", wait_for="h1")
+        return response.ok
+```
+
+Measured on loopback with 30 checks at once, each through its own login: 13 checks a second
+with the defaults, 34 with these settings, 39 with `browsers=4`, and 136 for curl_cffi, which
+starts no browser. More in [Scaling](https://njprovk.github.io/leanpage/scaling/).
 
 ### Picking data out of a page
 

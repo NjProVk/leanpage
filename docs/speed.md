@@ -293,6 +293,36 @@ things bound it in practice:
   go faster through several sessions than through one.
 - Your own `rate_limit`, which is there for the site's sake.
 
+## Since 0.10.0
+
+`python benchmarks/speed.py` on one machine (Linux on WSL 2, 16 cores, Chrome 158), the code
+before these changes and after them, run in turn, twice each. Where the two runs differ, both
+are shown.
+
+| | Before | After |
+| --- | --- | --- |
+| `mode="status"` | 4.0 ms | 3.0 ms |
+| `mode="raw"` | 5.1 ms | 3.3 ms |
+| `mode="fast"` | 59 ms | 54 ms |
+| `session.open(url)` | 42 ms | 35 ms |
+| `page.type()`, 8 characters | 20 ms | 12 ms |
+| 96 loads, 8 sessions, `mode="status"` | 202 and 245 pages/s | 394 and 479 pages/s |
+| 96 loads, 8 sessions, `mode="raw"` | 242 and 253 pages/s | 365 and 473 pages/s |
+| 96 loads, 8 sessions, `mode="fast"` | 54 and 61 pages/s | 46 and 73 pages/s |
+
+What changed:
+
+- A tab given back keeps its page and frees its place at once; the session's next request
+  goes straight on from that page instead of through about:blank, and going on to another
+  site no longer starts a new renderer process.
+- Status and raw requests, which never draw the page, get tabs without a window.
+- An uncompressed body of up to 8 MB is read in one message.
+- Typing and clicking without humanize send their input events together.
+
+Fast mode with 8 sessions spread too much from run to run to show a difference. A session
+per page, as a proxy checker opens, is in [scaling.md](scaling.md): there the settings
+`browsers` and `linger` matter far more than any of this.
+
 ## Measured on CI
 
 The "Compare" workflow runs these scripts for every release on a GitHub runner

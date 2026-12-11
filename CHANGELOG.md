@@ -8,6 +8,18 @@
   another status is read at its response, as raw mode reads it, and neither rendered nor
   waited for. A `wait_for` that only the real page satisfies no longer waits out the
   timeout on Google's 429 page or a proxy's error page.
+- `configure(browsers="auto")` (or `LEANPAGE_BROWSERS=auto`): one browser, and more under
+  load, up to half the cores and at most 4, while every browser has requests waiting for a
+  tab or a busy process and the machine has CPU left.
+- `configure(linger=N)`: a browser stays N seconds after its last session closed, so that
+  the next session does not wait for a new Chromium. A proxy checker that opens a session per
+  proxy no longer starts Chromium again between waves of checks.
+- `configure(spare_contexts=N)`: contexts with a tab made ahead of time for sessions with a
+  proxy, each used by one session only, its traffic through leanpage's relay. The relay now
+  takes HTTP proxies too, and sends their login with the first request.
+- On loopback, a checker with a session per proxy and 30 checks at once did 13 checks a
+  second with the defaults, 34 with `browsers="auto", linger=5` and 39 with `browsers=4`.
+  docs/scaling.md explains where the limit is.
 
 ### Changed
 

@@ -17,7 +17,9 @@ leanpage.configure(
 
 | Setting | Environment | Default | Meaning |
 | --- | --- | --- | --- |
-| `browsers` | `LEANPAGE_BROWSERS` | 1 | Chromium processes per event loop. |
+| `browsers` | `LEANPAGE_BROWSERS` | 1 | Chromium processes per event loop; `"auto"` adds them as needed, up to half the cores and at most 4. |
+| `linger` | `LEANPAGE_LINGER` | 0 | Seconds a browser stays after its last session closed, for the next session to use. |
+| `spare_contexts` | `LEANPAGE_SPARE_CONTEXTS` | 0 | Browser contexts made ahead, each with a tab, for sessions with a proxy. |
 | `recycle_after` | `LEANPAGE_RECYCLE_AFTER` | off | Page loads after which a browser is replaced. |
 | `max_memory_mb` | `LEANPAGE_MAX_MEMORY_MB` | off | Memory of a browser's processes, in MB, above which it is replaced. Linux and Windows. |
 | `recycle_wait` | `LEANPAGE_RECYCLE_WAIT` | 60 | Seconds a replacement waits for busy tabs before it is put off. |
@@ -39,7 +41,12 @@ slots.
   until it is closed.
 - A browser is started only when a session needs it. While every running browser has at
   least one session and there are fewer than N, a new session gets a new browser.
+- With `browsers="auto"` the limit is half the cores, at most 4, and a new browser starts
+  only while every running one has requests waiting for a tab or a process busy for most of
+  a core, and the machine's CPU is not full. Without load it stays at one browser.
 - A browser whose last session closes is stopped and its profile removed, as with one browser.
+  With `linger=N` it stays N seconds first: a session opened meanwhile uses it instead of
+  waiting for a new Chromium to start.
 - `max_pages` applies to each browser: N browsers load up to N x `max_pages` pages at once.
 - Blocking `Session`s share one background event loop and are spread over its browsers the
   same way. Each other event loop that uses sessions has browsers of its own.
@@ -179,6 +186,42 @@ of it the context and the tab. With the default `max_pages` (8 there) the same l
 the pages mostly wait for the network, and add browsers while the browser process is the
 busy one. Avoid what costs a request per session: `timezone`, `locale` and `geo` set to
 `"auto"` ask a service once for each new proxy.
+
+A proxy checker on loopback, on the same machine: a session per check, each through its own
+login on an authenticating HTTP proxy, `timezone="auto"`, `geo="auto"` and
+`expect_status=200`, one fast-mode page with `wait_for`, the document 200 ms away as behind a
+remote proxy, 30 checks in flight, 200 checks:
+
+| Settings | Checks per second | Median check |
+| --- | --- | --- |
+| defaults: one browser, `max_pages` 8 | 13.0 | 2.26 s |
+| `browsers="auto"`, `linger=5` | 34.4 | 0.70 s |
+| `browsers=4` | 38.8 | 0.68 s |
+| curl_cffi, the same proxies, no browser | 135.8 | 0.20 s |
+
+With the defaults most of a check is spent waiting for one of the 8 tabs. One browser's
+process does 45 to 60 ms of work per check on its one core, so it serves at most about 20
+checks a second, and browsers add up nearly in line: 1, 2 and 4 of them gave 19.9, 30.9 and
+40.9. A whole check costs 140 to 170 ms of CPU over all of Chrome's processes, against under
+1 ms for curl_cffi: count on about 6 checks a second for each core the machine has free. Most
+of that is fixed by Chrome itself for each context, a window and a renderer process, and
+cannot be skipped without giving up the context's isolation or the browser's fingerprint.
+
+For such work:
+
+```python
+leanpage.configure(browsers="auto", linger=5)  # or browsers=4, max_pages=10
+```
+
+`browsers="auto"` starts at one browser and adds more under load, so a short burst is faster
+with a fixed number. `linger` keeps a browser between waves of checks, which otherwise start
+Chromium anew each time the last session of a wave closes.
+
+`spare_contexts=N` makes N contexts with a tab ahead of time, each used by one session only.
+Their traffic goes through leanpage's relay on this machine, which logs in to the proxy
+itself. With few checks in flight it shortened the median check from 460 to 376 ms; when the
+browser process is the limit it gains nothing. It costs some CPU in Python for the traffic,
+and a proxy that refuses CONNECT to port 80 cannot reach `http://` sites through it.
 
 **recycle_after.** The time between replacements is about `recycle_after` divided by the
 pages loaded per second by that browser. Every replacement costs a Chromium start and cold
