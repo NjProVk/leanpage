@@ -141,7 +141,7 @@ class CDP:
                     sent.append((message_id, method, future))
                     await self.websocket.send(json.dumps(message))
                 replies = [await future for _, _, future in sent]
-            for (_, method, _), reply in zip(sent, replies):
+            for (_, method, _), reply in zip(sent, replies, strict=True):
                 if "error" in reply:
                     raise ProtocolError(method, reply["error"])
             return [reply.get("result", {}) for reply in replies]
