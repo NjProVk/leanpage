@@ -133,7 +133,9 @@ def test_a_dead_proxy_or_a_refused_login_ends_the_request_before_the_page_loads(
     navigated: list[str] = []
 
     async def slow(self, plan, identity):  # The proxy's answer comes first.
-        await asyncio.sleep(0.3)
+        ahead = self.owner._aheads.get(self.context)
+        if ahead is not None:  # Windows tries a refused connection again for 2 s.
+            await asyncio.wait([ahead], timeout=10)
         return await prepare(self, plan, identity)
 
     async def noted(self):
