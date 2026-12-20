@@ -3,6 +3,7 @@ opened ahead, a refusal known before the page loads."""
 
 import asyncio
 import contextlib
+import os
 import socket
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import leanpage
 from leanpage import AsyncSession, ProxyError
 from leanpage import engine as engine_module
 from leanpage.proxy import Proxy
+from leanpage import relay as relay_module
 from leanpage.relay import Relay, key
 from leanpage.tab import Tab
 from servers import AuthProxy, Origin, self_signed_certificate
@@ -182,3 +184,32 @@ def test_the_login_goes_where_chromium_puts_it():
     assert relay._signed(own) is own, "Chromium's own answer goes on as it is"
     assert key("[::1]", 443) == ("::1", 443) and key("Example.COM", 443) == ("example.com", 443)
     assert key("пример.рф", 443) == ("xn--e1afmkfd.xn--p1ai", 443)
+
+
+def test_a_tunnel_passes_bytes_both_ways_and_what_came_before_it():
+    async def scenario():
+        accepted: asyncio.Queue = asyncio.Queue()
+        server = await asyncio.start_server(
+            lambda reader, writer: accepted.put_nowait((reader, writer)), "127.0.0.1", 0
+        )
+        port = server.sockets[0].getsockname()[1]
+        client = await asyncio.open_connection("127.0.0.1", port)
+        near = await accepted.get()  # The relay's side of Chromium's connection.
+        far = await asyncio.open_connection("127.0.0.1", port)
+        site = await accepted.get()
+        client[1].write(b"early")  # Read into the stream before the tunnel stands.
+        await asyncio.sleep(0.1)
+        tunnel = asyncio.ensure_future(relay_module._tunnel(near, far))
+        assert await asyncio.wait_for(site[0].readexactly(5), 5) == b"early"
+        body = os.urandom(4 << 20)  # More than any buffer holds: the sender is slowed down.
+        site[1].write(body)
+        assert await asyncio.wait_for(client[0].readexactly(len(body)), 10) == body
+        client[1].write_eof()
+        assert await asyncio.wait_for(site[0].read(), 5) == b""  # The end passes too.
+        site[1].close()
+        await asyncio.wait_for(tunnel, 5)
+        assert await asyncio.wait_for(client[0].read(), 5) == b""
+        client[1].close()
+        server.close()
+
+    asyncio.run(scenario())

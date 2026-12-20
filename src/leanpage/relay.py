@@ -614,15 +614,12 @@ class Relay:
             writer.write(bytes([5, _FAILED, 0, 1, 0, 0, 0, 0, 0, 0]))
             await writer.drain()
             return
-        remote_reader, remote_writer = remote
         writer.write(bytes([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
         await writer.drain()
         try:
-            await asyncio.gather(
-                _pipe(reader, remote_writer), _pipe(remote_reader, writer), return_exceptions=True
-            )
+            await _tunnel((reader, writer), remote)
         finally:
-            remote_writer.close()
+            remote[1].close()
 
     async def _serve_http(self, head: bytes, reader, writer) -> None:
         """Chromium's requests to an HTTP proxy, on to the real one with the login in each.
@@ -641,15 +638,10 @@ class Relay:
                 host, port = _target(target)
                 tunnel, remote = await self._through(host, port, lines, remote, writer)
                 if tunnel is not None:
-                    remote_reader, remote_writer = tunnel
                     try:
-                        await asyncio.gather(
-                            _pipe(reader, remote_writer),
-                            _pipe(remote_reader, writer),
-                            return_exceptions=True,
-                        )
+                        await _tunnel((reader, writer), tunnel)
                     finally:
-                        remote_writer.close()
+                        tunnel[1].close()
                     return
                 async with compat.timeout(_HANDSHAKE):  # Chromium tries again at once, if at all.
                     head = await _head(reader)
@@ -996,6 +988,69 @@ def _body(lines: list[tuple[str, str]]) -> tuple[bool, int]:
         elif name.lower() == "content-length" and value.strip().isdigit():
             size = int(value)
     return chunked, size
+
+
+async def _tunnel(one, other) -> None:
+    """Bytes both ways between two connections, (reader, writer) each, until both have
+    ended: at the transports, as they arrive, with no task switch for each piece."""
+    if not all(isinstance(getattr(reader, "_buffer", None), bytearray) for reader, _ in (one, other)):
+        # A stream that does not keep its bytes where CPython does: read it as a stream.
+        await asyncio.gather(
+            _pipe(one[0], other[1]), _pipe(other[0], one[1]), return_exceptions=True
+        )
+        return
+    loop = asyncio.get_running_loop()
+    ends = [loop.create_future(), loop.create_future()]
+    first, second = one[1].transport, other[1].transport
+    # Each side's protocol writes to the other side; the other side's protocol slows it down.
+    sides = ((one[0], first, _Splice(second, ends[0])), (other[0], second, _Splice(first, ends[1])))
+    for reader, transport, splice in sides:
+        held = bytes(reader._buffer)  # What the stream had read already goes first.
+        reader._buffer.clear()
+        transport.set_protocol(splice)
+        if held:
+            splice.peer.write(held)
+        if reader.at_eof() or getattr(reader, "_eof", False):
+            splice.eof_received()
+        elif not transport.is_closing() and not transport.is_reading():
+            transport.resume_reading()
+    await asyncio.gather(*ends)
+
+
+class _Splice(asyncio.Protocol):
+    """One way of a tunnel: what one connection receives, written to the other at once."""
+
+    def __init__(self, peer: asyncio.Transport, ended: asyncio.Future):
+        self.peer = peer
+        self.ended = ended
+
+    def data_received(self, data: bytes) -> None:
+        self.peer.write(data)
+
+    def eof_received(self) -> bool:
+        with contextlib.suppress(OSError, RuntimeError):
+            if self.peer.can_write_eof():
+                self.peer.write_eof()
+            else:
+                self.peer.close()
+        self._end()
+        return True  # The other way may still be under way.
+
+    def connection_lost(self, error) -> None:
+        self.peer.close()
+        self._end()
+
+    def pause_writing(self) -> None:  # The peer sends faster than this side takes.
+        with contextlib.suppress(OSError, RuntimeError):
+            self.peer.pause_reading()
+
+    def resume_writing(self) -> None:
+        with contextlib.suppress(OSError, RuntimeError):
+            self.peer.resume_reading()
+
+    def _end(self) -> None:
+        if not self.ended.done():
+            self.ended.set_result(None)
 
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
