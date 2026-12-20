@@ -1450,8 +1450,13 @@ class AsyncSession:
                     self._tabs.add(tab)
                     timings["reused_tab"] = tab.loads > 0
                     # Nothing has loaded in this context yet. Exact byte counts, which need
-                    # the Network domain, are kept for a session with a budget.
-                    tab.fresh = context not in self._used and self._max_bytes is None
+                    # the Network domain, are kept for a session with a budget, and for one
+                    # with a static cache: the page's own count includes what came from it.
+                    tab.fresh = (
+                        context not in self._used
+                        and self._max_bytes is None
+                        and self._static is None
+                    )
                     self._used.add(context)
                     # Reading the browser's own User-Agent is part of its start, which no
                     # timeout counts. It runs while the first tab opens; waiting for the
