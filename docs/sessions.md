@@ -114,7 +114,7 @@ Session(
 | `seed` | Makes the generated profile reproducible. |
 | `timezone` | The timezone pages report, such as `"Europe/Berlin"`. `"auto"`: the timezone of the address the proxy sends from. See [Privacy](#privacy). |
 | `locale` | The language pages report and ask for, such as `"de-DE"`. `"auto"`: the language of the country the proxy sends from. |
-| `geo` | `"auto"`: timezone, language and `navigator.geolocation` of where each proxy sends from, asked once per proxy for 5 minutes. Options given explicitly win. See [Privacy](#privacy). |
+| `geo` | `"auto"`: timezone, language and `navigator.geolocation` of where each proxy sends from, asked once per proxy for 5 minutes. Or a function of the proxy that gives its place from a database of your own. Options given explicitly win. See [Privacy](#privacy). |
 | `state` | A JSON file for cookies and the localStorage of the sites the session read: read when the session starts, written when it closes (and by `save_state()`). A login survives restarts of your program. See [Keeping a login](#keeping-a-login). |
 | `debug_dir` | A folder for evidence of what went wrong. See [Evidence of failures](#evidence-of-failures). Environment: `LEANPAGE_DEBUG_DIR`. |
 | `dev_cache`, `dev_cache_ttl` | A folder that keeps GET responses while you write a parser. See [A cache for development](#a-cache-for-development). |
@@ -790,6 +790,51 @@ The same answer gives `locale="auto"`, the language most people of that country 
 the page and for `Accept-Language` (in http mode too), and `geolocation="auto"`, the place
 `navigator.geolocation` reports. `geo="auto"` asks for all three; an option given explicitly
 wins. A language that does not fit the country of the address is a common sign of a bot.
+
+#### A place from a database of your own
+
+`geo` also takes a function of the proxy (a `leanpage.proxy.Proxy`, with `host`, `port`,
+`scheme` and `username`; None for a direct connection) that gives its place without asking
+a service: a dict with `"timezone"`, `"country"` (two
+letters) and `"latitude"` and `"longitude"` (or `"loc"`, `"52.52,13.40"`), as
+`LEANPAGE_GEO_URL` answers. None, or an answer without a timezone, leaves it to the services as
+`geo="auto"` does. A plain function runs in a thread; a coroutine function is awaited. Its
+answers are kept as the services' are, for that function: give every session the same one,
+not a new lambda each. With a local copy of GeoLite2 City (a free MaxMind
+account) or DB-IP's City Lite, and `pip install maxminddb`:
+
+```python
+import socket
+
+import maxminddb
+
+from leanpage import Session
+
+addresses = maxminddb.open_database("GeoLite2-City.mmdb")
+
+
+def place(proxy):
+    if proxy is None:
+        return None  # The server's own connection: the services know it.
+    found = addresses.get(socket.gethostbyname(proxy.host))
+    location = (found or {}).get("location") or {}
+    return {
+        "timezone": location.get("time_zone"),  # DB-IP's lite database has none: services
+        "country": (found or {}).get("country", {}).get("iso_code"),
+        "latitude": location.get("latitude"),
+        "longitude": location.get("longitude"),
+    }
+
+
+with Session(proxy="http://user:password@203.0.113.7:8080", geo=place) as session:
+    session.get("https://example.com")
+```
+
+This looks up the proxy's own address, so it holds only for proxies that send from it, as
+datacenter and static proxies do. A gateway, and residential and mobile proxies in general,
+send from other addresses than the one you connect to, often a new one for every connection
+or every few minutes: for them the database knows the gateway, not the exit, and the services,
+asked through the proxy, are the ones that see the address the site sees.
 
 Timezone, language, CPU count and screen are native Chromium settings. The graphics card
 and the memory size come from a script that runs before the page's own; the functions it

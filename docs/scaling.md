@@ -231,21 +231,36 @@ over; with such sessions there are two browsers.
 A proxy far from the server costs a round trip for each step of a check: at a fixed number
 of checks in flight, every round trip saved is throughput. On Linux an HTTP proxy's login
 goes through leanpage's relay, which sends it before the proxy asks and opens the tunnel to
-the page while the context and the tab are made (`proxy_relay`, see
+the page before the tab is ready (`proxy_relay`, see
 [proxies.md](proxies.md#a-proxy-far-away)). The checker above with the proxy 150 ms away
-instead of the page, 30 in flight:
+instead of the page, 30 in flight, the site's certificate trusted:
 
-| Version | Checks per second | Median check |
-| --- | --- | --- |
-| without the relay | 8.5 to 9.8 | 2.99 to 3.45 s |
-| with it | 9.9 to 10.7 | 2.72 to 2.85 s |
-| curl_cffi | 46.4 | 0.61 s |
+| Version | Site | Checks per second | Median check |
+| --- | --- | --- | --- |
+| without the relay | HTTP/1.1 | 9.6 to 11.4 | 2.58 to 3.08 s |
+| with it | HTTP/1.1 | 11.2 to 13.9 | 2.11 to 2.76 s |
+| without the relay | HTTP/2 | 9.9 to 11.5 | 2.56 to 2.99 s |
+| with it | HTTP/2 | 12.9 to 15.4 | 1.89 to 2.25 s |
+| curl_cffi | HTTP/1.1 | 46.4 | 0.61 s |
 
 Four runs each, half of them with a proxy that closes the connection after asking for the
-login. A check still costs about 15 round trips there: the location lookup, the tunnel, TLS,
-the page, and its files over more connections. `html=False` leaves out reading the page's HTML
-back, for checks that need its status, title, `extract`, `evaluate` or `detect_blocks` only
-(see [sessions.md](sessions.md#checks-without-the-html)).
+login. With four checks in flight a check took 1.68 s over HTTP/1.1 and 1.38 to 1.42 s over
+HTTP/2, about 10 and 8 round trips and the server's own delays: 4 for the location lookup
+(curl through the proxy, which the tab's making overlaps), TLS and the document, and the
+page's files; over HTTP/1.1 they need two tunnels more, as the browser opens a connection for
+each file it fetches at the same time. A `geo` function from a database of your own skips the
+lookup: 1.08 s (see [sessions.md](sessions.md#a-place-from-a-database-of-your-own)).
+`html=False` leaves out reading the page's HTML back, for checks that need its status, title,
+`extract`, `evaluate` or `detect_blocks` only (see
+[sessions.md](sessions.md#checks-without-the-html)).
+
+With fewer tabs than checks in flight (`max_pages=8` and 30 checks), most of a check waits
+for a tab, and a tab is held for the context, the tab, the navigation and the page's files:
+over HTTP/2 12 to 23 ms, 43 to 134 ms, 319 to 550 ms and 417 to 470 ms (medians), 0.89 to
+1.06 s in all, while the wait for a tab was 1.8 to 2.5 s. With `max_pages=32`, nobody waits
+for a tab, but the browser is busier: the context took 45 to 110 ms and the tab 330 to 720
+ms. Making contexts or tabs at most two or four at a time changed neither the checks a second
+(16.1 and 15.9 without a limit, 16.0 to 16.5 with one) nor the slowest tenth (1.87 to 1.96 s).
 
 `LEANPAGE_EXPERIMENTAL_SPREAD=1` turns on `browsers="auto"`, `linger=5` and `imageless`
 together, to try on a server; whatever is set explicitly wins.

@@ -56,9 +56,10 @@ proxy checker opens a context for every proxy, so it pays this on every check.
 `leanpage.configure(proxy_relay=True)`, the default on Linux, sends HTTP proxies with a login
 through the relay on 127.0.0.1. Chromium speaks HTTP to it, and every request goes on as
 Chromium sent it, with the login added where Chromium puts it after a 407: the proxy never
-has to ask. While the context and its tab are made (and the proxy's place is looked up, with
-`timezone="auto"`), the relay already connects to the proxy and asks it for the tunnel to the
-first page's site, so that page waits for neither; TLS is still Chromium's own. A proxy that
+has to ask. Before the page's tab is ready, the relay already connects to the proxy and asks it
+for the tunnel to the first page's site, so that page waits for neither: while the proxy's
+place is looked up (`timezone="auto"`) and the context and tab are made, or, when the request
+waits for a tab, about a second before its turn. TLS is still Chromium's own. A proxy that
 cannot be reached, refuses the login or refuses the tunnel is known then: the request raises
 `ProxyError` before the page loads, and the context goes, instead of Chromium making a page
 of the error.
@@ -76,10 +77,13 @@ login through it while the session is open, which is why it is off there by defa
 `LEANPAGE_PROXY_RELAY=0` or `1` sets it for the process.
 
 On that checker, with the proxy 150 ms away and 30 checks in flight, the median check went
-from 2.99 to 3.45 s down to 2.72 to 2.85 s, and checks a second from 8.5 to 9.8 up to 9.9 to
-10.7, over four runs each; 50 ms away, where the one browser's core was the limit, from 13.5
-to 14.6 to 14.6 to 15.2. A dead proxy took 6 ms of CPU and 73 ms instead of 132 to 136 ms and
-1.2 s; a refused login 74 ms of CPU and 1.0 s instead of 95 to 97 ms and 1.2 to 1.4 s.
+from 2.58 to 3.08 s down to 2.11 to 2.76 s over HTTP/1.1, and from 2.56 to 2.99 s down to 1.89
+to 2.25 s over HTTP/2; checks a second from 9.6 to 11.4 up to 11.2 to 13.9, and from 9.9 to
+11.5 up to 12.9 to 15.4, over four runs each. With 8 tabs for 30 checks, over HTTP/2, the
+tunnel opened before the tab's turn took the navigation from 542 to 550 ms down to 319 to 328
+ms, and checks a second from 7.1 to 7.3 up to 7.6 to 8.3. A dead proxy took 6 ms of CPU and
+73 ms instead of 132 to 136 ms and 1.2 s; a refused login 74 ms of CPU and 1.0 s instead of 95
+to 97 ms and 1.2 to 1.4 s.
 
 ## DNS servers of your own
 

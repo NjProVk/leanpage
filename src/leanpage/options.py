@@ -109,7 +109,7 @@ class SessionOptions(TypedDict, total=False):
     mobile: bool
     geolocation: tuple[float, float]
     auto_first: Literal["http", "raw"] | None
-    geo: Literal["auto"] | None
+    geo: Literal["auto"] | Callable[[Any], Any] | None
     consent: Literal["reject"] | None
     frames: bool | Literal["same-site"]
     block_consent: bool

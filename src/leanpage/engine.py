@@ -7,7 +7,7 @@ import contextlib
 import logging
 import os
 import sys
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 
 from . import compat
@@ -450,6 +450,9 @@ class Engine:
         self.generation = 0  # Counts Chromium starts; contexts of an older one are gone.
         self.pages = 0  # Page loads started, for stats().
         self.waiting = 0  # Requests queued for a tab.
+        self._joined = 0  # Requests that joined that queue, ever; and that left it:
+        self._left = 0  # the difference is how far from its turn a request is.
+        self._turns: deque = deque(maxlen=32)  # When the latest ones got their tab.
         self.placing = 0  # Requests looking their proxy's place up (see Session._load).
         # The same queue by session and proxy: whose tab is worth keeping, whose is not.
         self.wanted: Counter = Counter()
@@ -789,13 +792,20 @@ class Engine:
             except Exception as exc:  # Its lock is released; the next start sweeps the rest.
                 log.warning("Chromium cleanup was incomplete: %r", exc)
 
-    async def take_slot(self, key) -> None:
+    async def take_slot(self, key, near=None, lead: float = 1.0) -> None:
+        """Wait for a tab. `near`, if given, is called once this request is about `lead`
+        seconds from its turn, judging by how fast tabs came free lately (at once when one
+        is free): for what should be ready when the tab is, the tunnel to the page's site."""
         self.waiting += 1
         self.wanted[key] += 1
+        joined, self._joined = self._joined, self._joined + 1
+        watch = asyncio.ensure_future(self._nearing(joined, near, lead)) if near else None
+        turnover = False  # This request waited for a tab that another one gave back.
         try:
             while True:
                 self._consider()
                 await self._open.wait()
+                turnover = turnover or self.slots.locked()
                 try:
                     await self.slots.acquire()
                 except asyncio.CancelledError:
@@ -810,11 +820,40 @@ class Engine:
                 self.slots.release()
         finally:
             self.waiting -= 1
+            self._left += 1
             self.wanted[key] -= 1
             if not self.wanted[key]:
                 del self.wanted[key]
+            if watch is not None:
+                watch.cancel()
+        if turnover:  # The pace at which tabs come free; a free one at once says nothing of it.
+            self._turns.append(self.loop.time())
         self.pages += 1
         self.since_start += 1
+
+    async def _nearing(self, joined: int, near, lead: float) -> None:
+        while True:
+            ahead = joined - self._left  # Requests before this one, still waiting.
+            free = self.slots._value
+            if ahead < free:
+                break
+            turns = self._turns
+            if len(turns) > 1 and turns[-1] > turns[0]:
+                pace = (turns[-1] - turns[0]) / (len(turns) - 1)  # Between two turns.
+                # The next turn is due within a pace of the last one, and not before now.
+                since = min(self.loop.time() - turns[-1], pace)
+                wait = (ahead + 1 - free) * pace - since
+                if wait <= lead:
+                    break
+                # At most half the time left: a pace that quickens is caught in time, and a
+                # long queue wakes a few times each, not four times a second.
+                await asyncio.sleep(min(wait - lead, max(0.25, (wait - lead) / 2)))
+            else:
+                await asyncio.sleep(0.25)  # No pace known yet: tabs have not come free twice.
+        try:
+            near()
+        except Exception as error:  # What it starts is an optimisation, never a failure.
+            log.debug("Work before a tab failed: %r", error)
 
     def _returned(self) -> None:
         """A slot came back: a load ended, a page closed, or a request let its turn pass."""
