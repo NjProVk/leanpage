@@ -520,13 +520,15 @@ class Relay:
             del self._ahead[where]
             _drop(task)
 
-    def discard(self, task: asyncio.Task) -> None:
-        """Forget a tunnel opened ahead, so that the next try asks the proxy again."""
+    def discard(self, task: asyncio.Future) -> None:
+        """Forget a tunnel opened ahead, so that the next try asks the proxy again. `task`
+        is one ahead() gave, or a future that waited for one and failed with its error."""
+        failure = _failure(task)
         for where, held in tuple(self._ahead.items()):
-            if held is task:
+            if held is task or (failure is not None and _failure(held) is failure):
                 del self._ahead[where]
-                task.cancel()
-                _drop(task)
+                held.cancel()
+                _drop(held)
 
     async def _claim(self, host: str, port: int):
         """The tunnel opened ahead to host:port, taken once; None if there is none or the
@@ -924,6 +926,13 @@ def key(host: str, port: int) -> tuple[str, int]:
     with contextlib.suppress(UnicodeError):
         name = _ascii(name).decode("ascii")
     return name, port
+
+
+def _failure(task: asyncio.Future) -> BaseException | None:
+    """What a finished task failed with; None while it runs, once cancelled or when it worked."""
+    if not task.done() or task.cancelled():
+        return None
+    return task.exception()
 
 
 def _drop(task: asyncio.Task) -> None:

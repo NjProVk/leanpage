@@ -196,6 +196,31 @@ def test_the_login_goes_where_chromium_puts_it():
     assert key("пример.рф", 443) == ("xn--e1afmkfd.xn--p1ai", 443)
 
 
+def test_a_refused_tunnel_is_forgotten_through_whatever_waited_for_it():
+    async def scenario():
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            closed = probe.getsockname()[1]
+        relay = Relay(Proxy.parse(f"http://u:p@127.0.0.1:{closed}"))
+
+        async def waited():  # As a session waits while the browser is still starting.
+            return await relay.ahead("example.com", 443)
+
+        for forget in ("itself", "its waiter"):
+            ahead = relay.ahead("example.com", 443)
+            waiter = asyncio.ensure_future(waited())
+            await asyncio.wait([ahead, waiter], timeout=10)
+            assert isinstance(waiter.exception(), relay_module.RelayError)
+            relay.discard(ahead if forget == "itself" else waiter)
+            again = relay.ahead("example.com", 443)
+            assert again is not ahead, f"forgotten through {forget}: the next try asks again"
+            again.cancel()
+            relay.discard(again)
+        await relay.close()
+
+    asyncio.run(scenario())
+
+
 def test_a_tunnel_passes_bytes_both_ways_and_what_came_before_it():
     async def scenario():
         accepted: asyncio.Queue = asyncio.Queue()
