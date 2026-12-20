@@ -342,9 +342,7 @@ def _keep_place(key, place: dict) -> None:
     now = time.monotonic()
     with _PLACES_GUARD:
         _PLACES.pop(key, None)
-        while _PLACES and (
-            len(_PLACES) >= _PLACES_KEPT or next(iter(_PLACES.values()))[0] <= now
-        ):
+        while _PLACES and (len(_PLACES) >= _PLACES_KEPT or next(iter(_PLACES.values()))[0] <= now):
             del _PLACES[next(iter(_PLACES))]
         _PLACES[key] = (now + ttl, place)
 

@@ -871,7 +871,9 @@ class AuthProxy:
         try:
             while request := await _read_request(reader):
                 method, target, headers, body = request
-                self.heads.append((asyncio.get_running_loop().time(), method, target, headers.lines))
+                self.heads.append(
+                    (asyncio.get_running_loop().time(), method, target, headers.lines)
+                )
                 user = self._user(method, headers)
                 if user is None:
                     self.challenges += 1

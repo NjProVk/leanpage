@@ -464,9 +464,7 @@ class Relay:
 
     async def start(self) -> str:
         """Listen, and return the address to give Chromium: "socks5://127.0.0.1:port"."""
-        self._server = await asyncio.start_server(
-            self._accepted, "127.0.0.1", 0, limit=_HEAD_LIMIT
-        )
+        self._server = await asyncio.start_server(self._accepted, "127.0.0.1", 0, limit=_HEAD_LIMIT)
         port = self._server.sockets[0].getsockname()[1]
         self.address = f"socks5://127.0.0.1:{port}"
         return self.address
@@ -862,9 +860,13 @@ class Relay:
         body = b""
         if not chunked and 0 < size <= _HEAD_LIMIT:
             body = await reader.readexactly(size)
-        closing = chunked or size > _HEAD_LIMIT or any(
-            name.lower() in ("connection", "proxy-connection") and value.lower() == "close"
-            for name, value in headers
+        closing = (
+            chunked
+            or size > _HEAD_LIMIT
+            or any(
+                name.lower() in ("connection", "proxy-connection") and value.lower() == "close"
+                for name, value in headers
+            )
         )
         kept = [
             (name, value)
@@ -873,9 +875,8 @@ class Relay:
         ]
         kept.append(("Content-Length", str(len(body))))
         status_line = head.split(b"\r\n", 1)[0].decode("latin-1")
-        answer = (
-            status_line + "\r\n" + "".join(f"{name}: {value}\r\n" for name, value in kept)
-        ).encode("latin-1") + b"\r\n" + body
+        lines_out = "".join(f"{name}: {value}\r\n" for name, value in kept)
+        answer = (status_line + "\r\n" + lines_out).encode("latin-1") + b"\r\n" + body
         # Refused, and the proxy takes Basic alone: Chromium would send the same again.
         schemes = [value for name, value in headers if name.lower() == "proxy-authenticate"]
         refused = code == 407 and ours and all(s.lower().startswith("basic") for s in schemes)
@@ -993,7 +994,9 @@ def _body(lines: list[tuple[str, str]]) -> tuple[bool, int]:
 async def _tunnel(one, other) -> None:
     """Bytes both ways between two connections, (reader, writer) each, until both have
     ended: at the transports, as they arrive, with no task switch for each piece."""
-    if not all(isinstance(getattr(reader, "_buffer", None), bytearray) for reader, _ in (one, other)):
+    if not all(
+        isinstance(getattr(reader, "_buffer", None), bytearray) for reader, _ in (one, other)
+    ):
         # A stream that does not keep its bytes where CPython does: read it as a stream.
         await asyncio.gather(
             _pipe(one[0], other[1]), _pipe(other[0], one[1]), return_exceptions=True

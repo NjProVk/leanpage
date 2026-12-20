@@ -15,8 +15,8 @@ import pytest
 import leanpage
 from leanpage import AsyncSession, ProxyError
 from leanpage import engine as engine_module
-from leanpage.proxy import Proxy
 from leanpage import relay as relay_module
+from leanpage.proxy import Proxy
 from leanpage.relay import Relay, key
 from leanpage.tab import Tab
 from servers import AuthProxy, Origin, self_signed_certificate
@@ -177,12 +177,19 @@ def test_the_relay_is_on_where_it_can_tell_whose_a_connection_is(monkeypatch):
 
 def test_the_login_goes_where_chromium_puts_it():
     relay = Relay(Proxy.parse("http://u:p@h:1"))
-    tunnel = relay._signed([("Host", "a:443"), ("Proxy-Connection", "keep-alive"), ("User-Agent", "x")])
+    tunnel = relay._signed(
+        [("Host", "a:443"), ("Proxy-Connection", "keep-alive"), ("User-Agent", "x")]
+    )
     assert [name for name, _ in tunnel] == CONNECT_HEADERS
     request = relay._signed(
         [("Host", "a"), ("Proxy-Connection", "keep-alive"), ("Accept", "*/*")], request=True
     )
-    assert [name for name, _ in request] == ["Host", "Proxy-Connection", "Proxy-Authorization", "Accept"]
+    assert [name for name, _ in request] == [
+        "Host",
+        "Proxy-Connection",
+        "Proxy-Authorization",
+        "Accept",
+    ]
     own = [("Host", "a:443"), ("Proxy-Authorization", "Digest x")]
     assert relay._signed(own) is own, "Chromium's own answer goes on as it is"
     assert key("[::1]", 443) == ("::1", 443) and key("Example.COM", 443) == ("example.com", 443)
