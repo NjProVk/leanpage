@@ -1172,11 +1172,13 @@ class Engine:
 
     def forget(self, contexts) -> None:
         """A session is closing: its parked tabs go with its contexts, which the session
-        disposes, and that closes them: no command of their own."""
+        disposes, and that closes them: no command of their own. Except a tab outside any
+        window: disposing its context leaves it and its renderer process running."""
         for context in contexts:
             for tab in self.parked.pop(context, ()):
                 self._gone(tab)
-                spawn(tab.close(target=False))
+                # A tab outside any window outlives its context, renderer and all: closed.
+                spawn(tab.close(target=tab.hidden))
 
     def _dismissed(self, task: asyncio.Task) -> None:
         self.closing.discard(task)

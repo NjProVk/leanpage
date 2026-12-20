@@ -59,6 +59,39 @@ def test_cancelled_requests_leave_no_tabs():
     run(scenario)
 
 
+def test_tabs_outside_any_window_go_with_their_session():
+    # Disposing a context closes its tabs, but not one outside any window: a status or raw
+    # read's tab would keep its renderer process running after its session closed.
+    import psutil
+
+    def renderers(browser) -> list:
+        found = []
+        for process in browser.children(recursive=True):
+            try:
+                if "--type=renderer" in " ".join(process.cmdline()):
+                    found.append(process)
+            except psutil.Error:
+                pass
+        return found
+
+    async def scenario(origin):
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            browser = psutil.Process(keeper._engine.chromium.process.pid)
+            for mode in ("raw", "status", "raw"):
+                async with AsyncSession() as session:
+                    assert (await session.get(origin.url("/"), mode=mode)).ok
+            await settle(keeper._engine)
+            for _ in range(100):
+                left = renderers(browser)
+                if not left:
+                    break
+                await asyncio.sleep(0.05)
+            assert not left, f"{len(left)} renderer(s) outlived their sessions"
+
+    run(scenario)
+
+
 def test_recovers_after_chromium_dies(caplog):
     seen = {}
 
