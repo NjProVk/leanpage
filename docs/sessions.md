@@ -729,7 +729,7 @@ if not response.complete:
 | `data` | What an `extract` spec found. |
 | `captured` | The page's own responses that matched `capture`. |
 | `collected` | With `collect`: the HTML of each match, in order, also of rows the page dropped meanwhile. |
-| `timings` | Browser modes: seconds `queued` for a tab, getting the `tab` ready, on the `navigate` step, on the `wait`, `looking` around (humanize, scroll) and on the `read`; `reused_tab` says whether an earlier request's tab served it. |
+| `timings` | Browser modes: seconds waiting for the proxy's `place` (`timezone`, `locale` or `geo` set to `"auto"`), `queued` for a tab, getting the browser `context` (0 when the session has it already) and the `tab` ready, on the `navigate` step, on the `wait`, `looking` around (humanize, scroll) and on the `read`; `reused_tab` says whether an earlier request's tab served it. |
 | `links()`, `meta`, `json_ld()`, `tables()`, `markdown()` | Links, metadata, structured data, tables and readable Markdown of the page. See [parsing.md](parsing.md). |
 | `is_success`, `is_redirect`, `is_error` | Status 2xx; a 3xx with a `location`; 4xx or 5xx. |
 | `json(**options)` | `text` parsed as JSON; options go to `json.loads`. |

@@ -340,11 +340,14 @@ def test_responses_say_where_their_time_went_and_stats_count_reused_tabs():
             browser = leanpage.stats()[0]
         for response in (first, second):
             phases = response.timings
-            assert {"queued", "tab", "navigate", "wait", "read"} <= phases.keys()
-            assert all(phases[name] >= 0 for name in ("queued", "tab", "navigate", "wait", "read"))
+            names = ("place", "queued", "context", "tab", "navigate", "wait", "read")
+            assert set(names) <= phases.keys()
+            assert all(phases[name] >= 0 for name in names)
             spent = sum(phases[name] for name in ("tab", "navigate", "wait", "read"))
             assert spent <= response.elapsed + 0.05
+            assert phases["place"] == 0, "nothing set to auto"
         assert first.timings["reused_tab"] is False and second.timings["reused_tab"] is True
+        assert first.timings["context"] > second.timings["context"], "the second had it"
         assert browser["tabs_created"] >= 1 and browser["tabs_reused"] >= 1
 
     run(scenario)

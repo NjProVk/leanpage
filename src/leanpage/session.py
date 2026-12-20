@@ -1413,6 +1413,8 @@ class AsyncSession:
     ) -> Response:
         """Load `plan` in a tab. `placing`, when given, is the plan with the proxy's place,
         still being looked up: awaited before the tab is set up, its wait not counted."""
+        clock = time.perf_counter
+        placed = 0.0  # Waited for the proxy's place before taking a tab.
         free = engine.slots._value
         if placing is not None and (
             free <= engine.waiting + engine.placing - 1 or engine.http_templates is None
@@ -1421,21 +1423,24 @@ class AsyncSession:
             # place up as this one does): a tab taken now would wait for the answer while
             # others wait for a tab. Nor before this browser's headers are known: learning
             # them takes a tab. The place first, then the tab, as without the lookup.
+            mark = clock()
             plan, placing = await placing, None
-        clock = time.perf_counter
+            placed = clock() - mark
         mark = clock()
         await engine.take_slot((id(self), proxy))
         # Where the time went, in seconds: see Response.timings.
-        timings: dict = {"queued": clock() - mark}
+        timings: dict = {"queued": clock() - mark, "place": placed}
         tab: Tab | None = None
         reusable = False
         held = None  # The context whose cookies this tab may change.
         self._busy[proxy] += 1
         try:
             cdp = await engine.connect()
+            mark = clock()
             context = await self._context(
                 engine, cdp, proxy, spare=plan.mode not in EARLY, plan=plan
             )
+            timings["context"] = clock() - mark
             self._http.hold(context)
             held = context
             self._refused_ahead(engine, cdp, proxy, context, plan.url)
@@ -1480,8 +1485,12 @@ class AsyncSession:
                     relay = self._relays.get(proxy)
                     if relay is not None:
                         relay.agent = _connect_agent(plan, identity)
+                    inside = 0.0  # The place, waited for here: no request time, not the tab's.
                     if placing is not None:  # As before, the lookup uses no request time.
+                        inside = clock()
                         plan = await placing
+                        inside = clock() - inside
+                        timings["place"] += inside
                     budget.reschedule(budget.when() + (loop_clock() - before))
                     await tab.prepare(plan, identity)
                     if self._profile is not None and not tab.workers_dressed:
@@ -1489,7 +1498,7 @@ class AsyncSession:
                         tab.workers_dressed = True
                     await self._context_ready(engine, cdp, proxy, context)
                     self._refused_ahead(engine, cdp, proxy, context, plan.url)
-                    timings["tab"], mark = clock() - mark, clock()
+                    timings["tab"], mark = clock() - mark - inside, clock()
                     await tab.navigate()
                     timings["navigate"], mark = clock() - mark, clock()
                     await tab.wait()

@@ -4,6 +4,9 @@
 
 ### Added
 
+- `response.timings` has `place`, the seconds a request waited for its proxy's place
+  (`timezone`, `locale` or `geo` set to `"auto"`), and `context`, those it took to get its
+  browser context. `tab` no longer counts the wait for the place.
 - `html=False` (a request option, and `Session(html=False)` for every request): a page in
   fast or full mode comes back without its HTML. Status, url, headers, `title`, `extract`,
   `evaluate` and `detect_blocks` are read inside the page; `detect_blocks` gives the same

@@ -45,6 +45,23 @@ def test_a_place_is_kept_for_minutes_and_asked_again_after(monkeypatch):
     run(scenario)
 
 
+def test_the_wait_for_the_place_is_in_the_timings(monkeypatch):
+    async def scenario(origin):
+        monkeypatch.setenv("LEANPAGE_GEO_URL", origin.url("/delay/600/geo"))
+        async with AsyncSession() as keeper:
+            await keeper.start()  # The browser is up: the lookup is what takes the time.
+            waited = []
+            for _ in range(2):
+                async with AsyncSession(timezone="auto") as session:
+                    seen = await session.get(origin.url("/"), mode="fast", evaluate=ZONE)
+                    assert seen.result == "Asia/Tokyo"
+                    waited.append(seen.timings["place"])
+        assert waited[0] >= 0.4, "the page waited for the answer"
+        assert waited[1] < 0.05, "the second session knew the place"
+
+    run(scenario)
+
+
 def test_a_lookup_that_found_nothing_is_asked_again_sooner(monkeypatch):
     monkeypatch.setattr(persona, "GEO_SERVICES", ())  # Only the stand-in: nothing outside.
 
