@@ -1,8 +1,11 @@
 """Recognising a protection's page instead of the site's (experimental, off by default)."""
 
+import pytest
+
 from helpers import Served, run
 from leanpage import AsyncSession, ProxyPool, Session
-from leanpage.blocks import detect
+from leanpage.blocks import MARKS, Seen, detect
+from servers import Origin, _response
 
 CHALLENGE = "<html><head><title>Just a moment...</title></head><body></body></html>"
 
@@ -63,3 +66,78 @@ def test_a_blocked_proxy_is_passed_over_for_that_site_only():
     assert flagged.blocked == 1 and flagged.blocked_on == ("127.0.0.1",)
     assert flagged.last_error == "blocked on 127.0.0.1: cloudflare"
     assert flagged.failures_in_a_row == 0  # Not resting as a whole.
+
+
+# The pages above as a site sends them, scripts of other sites moved out of the way.
+PAGES = [
+    (403, {"Server": "cloudflare", "cf-mitigated": "challenge"}, CHALLENGE, "cloudflare"),
+    (
+        403,
+        {"Server": "cloudflare"},
+        "<title>Attention Required! | Cloudflare</title><div id='cf-error-details'>",
+        "cloudflare",
+    ),
+    (
+        403,
+        {"X-DataDome": "protected"},
+        "<div data-src='https://ct.captcha-delivery.com/c.js'></div>",
+        "datadome",
+    ),
+    (403, {}, '<div id="px-captcha"></div>', "perimeterx"),
+    (403, {}, "Request unsuccessful. Incapsula incident ID: 1-2", "imperva"),
+    (403, {"Server": "AkamaiGHost"}, "<TITLE>Access Denied</TITLE>Reference #18.4f2c", "akamai"),
+    (200, {}, "<title>Are you a robot?</title><div class='g-recaptcha'></div>", "captcha"),
+    (
+        200,
+        {"Server": "cloudflare"},
+        "<div data-tag='https://js.datadome.co/tags.js'></div><p>shop</p>",
+        None,
+    ),
+    (200, {}, "<title>Sign in</title><div class='g-recaptcha'></div>" + "<p>text</p>" * 3000, None),
+    (403, {}, "<h1>Forbidden</h1>", None),
+]
+
+
+def test_a_page_read_without_its_html_gets_the_same_verdict(monkeypatch):
+    route = Origin._route
+
+    def served(self, method, target, path, headers, body):
+        if path.startswith("/block/"):
+            status, extra, page, _ = PAGES[int(path.rsplit("/", 1)[1])]
+            sent = [("Content-Type", "text/html"), *extra.items()]
+            return _response(status, page.encode(), sent)
+        return route(self, method, target, path, headers, body)
+
+    monkeypatch.setattr(Origin, "_route", served)
+
+    async def scenario(origin):
+        async with AsyncSession(detect_blocks=True, retry=0) as session:
+            for number, (_, _, _, verdict) in enumerate(PAGES):
+                address = origin.url(f"/block/{number}")
+                whole = await session.get(address, mode="fast")
+                bare = await session.get(address, mode="fast", html=False)
+                assert whole.blocked == bare.blocked == verdict, number
+                assert bare.text == "" and bare.title == whole.title
+            # Read the moment wait_for matches, as with the HTML; scripts still answer.
+            whole = await session.get(origin.url("/"), wait_for="#js")
+            bare = await session.get(
+                origin.url("/"), wait_for="#js", html=False, evaluate="document.title"
+            )
+            assert bare.text == "" and whole.text and bare.result == whole.title == bare.title
+
+    run(scenario)
+
+
+def test_every_mark_detect_reads_is_one_a_page_looks_for():
+    asked = set()
+
+    class Asked(Seen):
+        def __contains__(self, mark):
+            asked.add(mark)
+            return False
+
+    # Refused, by a server that names Cloudflare: every branch reads its marks.
+    assert detect(403, {"Server": "cloudflare"}, seen=Asked(())) is None
+    assert asked == set(MARKS)
+    with pytest.raises(KeyError):
+        "a mark of its own" in Seen(())  # noqa: B015

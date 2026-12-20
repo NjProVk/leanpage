@@ -35,7 +35,7 @@ from urllib.parse import urldefrag, urlencode, urlsplit
 from . import compat
 from .auto import needs_rendering
 from .blocking import CONSENT, FAST_RESOURCES, TRACKERS, consent_cookies
-from .blocks import detect
+from .blocks import MARKS, Seen, detect
 from .engine import Engine, create, engine_for_running_loop, spawn
 from .engine import options as engine_options
 from .errors import (
@@ -578,6 +578,8 @@ class AsyncSession:
                      with `TrafficLimitExceeded`. `stats()` shows what was spent.
     visible          True: every request reads only what a visitor sees as well (see the
                      request option `visible`).
+    html             False: rendered pages come back without their HTML (see the request
+                     option `html`).
     expect_status    the status codes worth rendering, for every request (see the request
                      option `expect_status`).
     impersonate      accepted for curl_cffi compatibility and ignored: this is a real Chromium.
@@ -621,6 +623,7 @@ class AsyncSession:
         humanize: bool = False,
         shadow_dom: bool = False,
         visible: bool = False,
+        html: bool = True,
         expect_status=None,
         mobile: bool = False,
         geolocation=None,
@@ -638,6 +641,7 @@ class AsyncSession:
         self._seed = seed
         self._shadow_dom = bool(shadow_dom)  # Pages read with their open shadow roots.
         self._visible = bool(visible)  # Pages read as a visitor sees them, as well.
+        self._html = bool(html)  # False: rendered pages come back without their HTML.
         self._expect_status = _statuses(expect_status)  # Others are read raw, at once.
         self._mobile = bool(mobile)  # Chrome on an Android phone instead of a desktop.
         self._auto_first = _auto_first(auto_first, self._mobile)
@@ -1054,6 +1058,8 @@ class AsyncSession:
         shadow_dom = options.pop("shadow_dom", None)
         visible = options.pop("visible", None)
         visible = bool(self._visible if visible is None else visible)
+        html = options.pop("html", None)
+        html = bool(self._html if html is None else html)
         expect_status = options.pop("expect_status", None)
         expect_status = self._expect_status if expect_status is None else _statuses(expect_status)
         scroll = options.pop("scroll", None)
@@ -1198,6 +1204,8 @@ class AsyncSession:
             # Raw, status and http modes have no page to move over: there it does nothing.
             shadow_dom=bool(self._shadow_dom if shadow_dom is None else shadow_dom),
             visible=visible,
+            html=html,
+            marks=MARKS if self._detect_blocks and not html else (),
             expect_status=expect_status,
             cut_rate_limited=bool(self._detect_blocks),
             scroll=scroll,
@@ -1243,6 +1251,13 @@ class AsyncSession:
                     `response.visible_html`, the HTML without what its styles hide; then
                     `markdown()` reads that. In raw and http mode `markdown()` leaves out
                     what the HTML itself hides. `Session(visible=True)` for every request.
+        html        False: in fast and full mode the page's HTML is not read back, for a
+                    check that needs only its status, url, headers, title, `extract`,
+                    `evaluate` and `detect_blocks`: those are read inside the page. A large
+                    page (a search result is about 1 MB) is then neither serialized into a
+                    message nor decoded here. `response.text` is empty, and the parsing
+                    helpers find nothing. Other modes bring the body as they always do.
+                    `Session(html=False)` for every request.
         expect_status  200, or several: an answer with another status is read at its
                     response, as raw mode reads it, and neither rendered nor waited for;
                     so a `wait_for` that only the real page satisfies does not wait out the
@@ -1355,7 +1370,7 @@ class AsyncSession:
             if self._detect_blocks:
                 text = "" if response.mode == "status" else response.text
                 response.blocked = detect(
-                    response.status_code, response.headers, text, response.url
+                    response.status_code, response.headers, text, response.url, response._seen
                 )
                 if response.blocked is None and callable(self._detect_blocks):
                     found = self._detect_blocks(response)
@@ -1537,6 +1552,14 @@ class AsyncSession:
                         reason=reason,
                     )
                     response.result = result
+                    if tab.glimpse is not None:  # Read without its HTML: what it saw itself.
+                        response._title = tab.glimpse.get("title") or None
+                        if "found" in tab.glimpse:
+                            response._seen = Seen(
+                                tab.glimpse["found"],
+                                tab.glimpse.get("heading") or "",
+                                tab.glimpse.get("size") or 0,
+                            )
                     if plan.visible:
                         response.visible_html = await tab.visible()
                     if collected is not None:
