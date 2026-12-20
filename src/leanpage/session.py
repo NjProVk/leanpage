@@ -94,9 +94,17 @@ _CARRIED_FIELDS = (
 _AUTO_HOSTS = 4096  # Site sections whose need for rendering a session remembers.
 # Where each proxy sends from, for the "auto" settings: shared by every session of the
 # process, and asked with this timeout for all the services together.
-_PLACES: dict = {}
+_PLACES: dict = {}  # (proxy, services) -> (when it expires, place); the oldest first
 _PLACES_KEPT = 4096
+_PLACES_GUARD = threading.Lock()  # Sessions on other loops (Session's thread) share it.
 _PLACE_TIMEOUT = 5.0
+# Seconds a place found is used (LEANPAGE_PLACE_TTL, 0: asked every time). A gateway that
+# moves to another exit address under one URL, as rotating ones do every few minutes, gets
+# the new place within this; a checker that opens many sessions per proxy still asks once.
+_PLACE_TTL = 300.0
+_NO_PLACE_TTL = 60.0  # A lookup that found nothing: asked again sooner.
+# Lookups under way, by (loop, key): the sessions of a loop that ask at once share one.
+_LOOKUPS: dict = {}
 _FULL_RESOURCES = frozenset({"Image", "Media", "Font"})
 # Contexts kept per session when it rotates through a large proxy pool. Each holds the
 # cookies of one proxy; beyond this the least recently used idle one is dropped.
@@ -307,6 +315,45 @@ def _retrieved(future: asyncio.Future) -> None:
     """Take a background future's error: it is raised to whoever awaits it, if anyone."""
     if not future.cancelled():
         future.exception()
+
+
+def _place_ttl() -> float:
+    try:
+        return max(0.0, float(os.environ.get("LEANPAGE_PLACE_TTL", "") or _PLACE_TTL))
+    except ValueError:
+        return _PLACE_TTL
+
+
+def _known_place(key) -> dict | None:
+    with _PLACES_GUARD:
+        held = _PLACES.get(key)
+        if held is None:
+            return None
+        if held[0] <= time.monotonic():
+            del _PLACES[key]
+            return None
+        return held[1]
+
+
+def _keep_place(key, place: dict) -> None:
+    ttl = _place_ttl() if place else min(_place_ttl(), _NO_PLACE_TTL)
+    if ttl <= 0:
+        return
+    now = time.monotonic()
+    with _PLACES_GUARD:
+        _PLACES.pop(key, None)
+        while _PLACES and (
+            len(_PLACES) >= _PLACES_KEPT or next(iter(_PLACES.values()))[0] <= now
+        ):
+            del _PLACES[next(iter(_PLACES))]
+        _PLACES[key] = (now + ttl, place)
+
+
+def _looked_up(where, lookup: asyncio.Future) -> None:
+    if _LOOKUPS.get(where) is lookup:
+        del _LOOKUPS[where]
+    if not lookup.cancelled():
+        lookup.exception()  # Every waiter has it; none may be left to read it.
 
 
 def _connect_agent(plan: Plan, identity: dict | None) -> str | None:
@@ -682,7 +729,6 @@ class AsyncSession:
         self._auto_zone = any(self._auto_place.values())  # Something is asked per proxy.
         # mode="auto": (host, first path segment) -> whether its pages needed rendering.
         self._rendered_hosts: dict[tuple[str, str], bool] = {}
-        self._zone_lock = asyncio.Lock()
         self._engine: Engine | None = None
         self._contexts: OrderedDict[Proxy | None, str] = OrderedDict()
         # A new context's setup (downloads, cookies, permissions), until it is done.
@@ -1630,16 +1676,37 @@ class AsyncSession:
 
     async def _place_for(self, engine: Engine, proxy: Proxy | None) -> dict:
         """Where `proxy` sends from, for timezone, locale and geo "auto". Known to the whole
-        process once asked: a proxy checker opens a session for every proxy."""
+        process for a while once asked (_PLACE_TTL): a proxy checker opens a session for
+        every proxy. Sessions that ask about the same proxy at once share one lookup, which
+        goes on when one of them is cancelled."""
         key = (proxy, geo_services())
-        async with self._zone_lock:
-            if key in _PLACES:
-                return _PLACES[key]
-            place = await self._look_up_place(engine, proxy)
-            if len(_PLACES) >= _PLACES_KEPT:
-                _PLACES.pop(next(iter(_PLACES)))
-            _PLACES[key] = place
-            return place
+        while True:
+            place = _known_place(key)
+            if place is not None:
+                return place
+            where = (asyncio.get_running_loop(), key)
+            lookup = _LOOKUPS.get(where)
+            if lookup is None:
+                lookup = asyncio.ensure_future(self._shared_lookup(engine, proxy, key))
+                _LOOKUPS[where] = lookup
+                lookup.add_done_callback(functools.partial(_looked_up, where))
+            try:
+                place, trusted = await asyncio.shield(lookup)
+            except asyncio.CancelledError:
+                if lookup.cancelled() and not compat.cancelling(asyncio.current_task()):
+                    continue  # The lookup was stopped, not this request: ask again.
+                raise
+            if trusted or self._closed:
+                return place
+            # The session that asked closed meanwhile, its clients with it: ask again.
+
+    async def _shared_lookup(self, engine: Engine, proxy: Proxy | None, key) -> tuple[dict, bool]:
+        """The place, and whether it is kept: not when this session closed while asking."""
+        place = await self._look_up_place(engine, proxy)
+        if self._closed:
+            return place, False
+        _keep_place(key, place)
+        return place, True
 
     async def _look_up_place(self, engine: Engine, proxy: Proxy | None) -> dict:
         """Ask the geolocation services through the proxy: without a tab where curl_cffi is
