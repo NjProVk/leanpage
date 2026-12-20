@@ -810,6 +810,25 @@ class AsyncSession:
             self._dispose(engine, cdp, context)
         raise error
 
+    async def _early_tunnel(self, engine: Engine, plan: Plan, proxy: Proxy | None):
+        """For a proxy whose context is still to be made, what opens the tunnel to the page's
+        site through its relay before the request has a tab; None where the relay does not
+        carry the proxy, or spare contexts stand ready instead."""
+        if (
+            proxy is None
+            or proxy in self._contexts
+            or not engine.options.proxy_relay
+            or engine.options.spare_contexts
+        ):
+            return None
+        try:
+            await self._server_for(proxy)  # Makes the relay of a proxy that goes through one.
+        except LeanpageError:
+            return None  # Raised again where the context is made.
+        if self._relays.get(proxy) is None:
+            return None
+        return lambda: self._ahead(engine, proxy, plan)
+
     def _ahead(self, engine: Engine, proxy: Proxy | None, plan: Plan | None):
         """The tunnel to `plan`'s site through the relay of `proxy`, opened now for a new
         context's first page; None where there is none to open."""
@@ -1416,6 +1435,9 @@ class AsyncSession:
         clock = time.perf_counter
         placed = 0.0  # Waited for the proxy's place before taking a tab.
         free = engine.slots._value
+        # The tunnel to the page's site opens before the tab, for a context still to be
+        # made: beside the lookup when a tab is free, else a moment before this one's turn.
+        early = await self._early_tunnel(engine, plan, proxy)
         if placing is not None and (
             free <= engine.waiting + engine.placing - 1 or engine.http_templates is None
         ):
@@ -1423,11 +1445,14 @@ class AsyncSession:
             # place up as this one does): a tab taken now would wait for the answer while
             # others wait for a tab. Nor before this browser's headers are known: learning
             # them takes a tab. The place first, then the tab, as without the lookup.
+            if early is not None and engine.slots._value > engine.waiting:
+                early()
+                early = None
             mark = clock()
             plan, placing = await placing, None
             placed = clock() - mark
         mark = clock()
-        await engine.take_slot((id(self), proxy))
+        await engine.take_slot((id(self), proxy), near=early)
         # Where the time went, in seconds: see Response.timings.
         timings: dict = {"queued": clock() - mark, "place": placed}
         tab: Tab | None = None

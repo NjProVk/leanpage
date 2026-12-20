@@ -2,6 +2,7 @@
 opened ahead, a refusal known before the page loads."""
 
 import asyncio
+import base64
 import contextlib
 import os
 import socket
@@ -265,3 +266,70 @@ def test_a_tunnel_passes_bytes_both_ways_and_what_came_before_it():
         server.close()
 
     asyncio.run(scenario())
+
+
+def test_a_request_hears_when_its_turn_for_a_tab_is_near():
+    async def scenario():
+        engine = engine_module.Engine(asyncio.get_running_loop())
+        engine.slots = engine_module._Slots(2, engine._returned)
+        await engine.take_slot("a")
+        await engine.take_slot("b")  # Both tabs in use.
+        now = engine.loop.time()
+        engine._turns.clear()
+        engine._turns.extend(now - 8 + 2 * n for n in range(5))  # A turn every 2 s, just now.
+        heard: list[str] = []
+        first = asyncio.ensure_future(
+            engine.take_slot("c", near=lambda: heard.append("c"), lead=1.0)
+        )
+        second = asyncio.ensure_future(
+            engine.take_slot("d", near=lambda: heard.append("d"), lead=1.0)
+        )
+        await asyncio.sleep(0.2)
+        assert heard == [], "the first in line is 2 s from its turn"
+        await asyncio.sleep(1.1)
+        assert heard == ["c"], "a second later it is a second from it; the next one 3 s"
+        engine.slots.release()  # The first gets its tab; the other is first in line now.
+        await asyncio.wait_for(first, 1)
+        await asyncio.sleep(0.3)
+        assert heard == ["c"]
+        await asyncio.sleep(1.0)
+        assert heard == ["c", "d"] and not second.done()
+        engine.slots.release()
+        await asyncio.wait_for(second, 1)
+
+    asyncio.run(scenario())
+
+
+def test_with_tabs_taken_the_tunnel_opens_before_the_tab():
+    async def test(secure, plain, proxy):
+        proxy.users = {"ann": "pw", "bob": "pw"}
+        url = lambda user: f"http://{user}:pw@127.0.0.1:{proxy.port}"  # noqa: E731
+        answered: list[float] = []
+
+        async def check(user: str, after: float):
+            await asyncio.sleep(after)
+            async with AsyncSession(proxy=url(user), verify=False) as session:
+                await session.get(secure.url("/headers"))
+                answered.append(asyncio.get_running_loop().time())  # Its tab is free again.
+
+        async with AsyncSession() as keeper:  # One browser for all, as a checker keeps it.
+            await keeper.start()
+            engine = keeper._engine
+            now = engine.loop.time()  # A turn every 0.1 s: the next in line is about to go.
+            engine._turns.extend(now - 0.4 + n / 10 for n in range(5))
+            await asyncio.gather(check("ann", 0), check("bob", 0.05))
+        second = base64.b64encode(b"bob:pw").decode()
+        tunnels = [
+            when
+            for when, method, _, lines in proxy.heads
+            if method == "CONNECT" and ("Proxy-Authorization", f"Basic {second}") in lines
+        ]
+        # The second session's tunnel went while the first one still had the only tab.
+        assert tunnels and min(tunnels) < answered[0] - 0.1
+
+    saved = engine_module.options()
+    leanpage.configure(proxy_relay=True, max_pages=1)
+    try:
+        scenario_with(test, delay=0.2)
+    finally:
+        engine_module._options = saved
