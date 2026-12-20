@@ -799,7 +799,8 @@ a service: a dict with `"timezone"`, `"country"` (two
 letters) and `"latitude"` and `"longitude"` (or `"loc"`, `"52.52,13.40"`), as
 `LEANPAGE_GEO_URL` answers. None, or an answer without a timezone, leaves it to the services as
 `geo="auto"` does. A plain function runs in a thread; a coroutine function is awaited. Its
-answers are kept as the services' are. With a local copy of GeoLite2 City (a free MaxMind
+answers are kept as the services' are, for that function: give every session the same one,
+not a new lambda each. With a local copy of GeoLite2 City (a free MaxMind
 account) or DB-IP's City Lite, and `pip install maxminddb`:
 
 ```python
