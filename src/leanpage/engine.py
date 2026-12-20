@@ -800,10 +800,12 @@ class Engine:
         self.wanted[key] += 1
         joined, self._joined = self._joined, self._joined + 1
         watch = asyncio.ensure_future(self._nearing(joined, near, lead)) if near else None
+        turnover = False  # This request waited for a tab that another one gave back.
         try:
             while True:
                 self._consider()
                 await self._open.wait()
+                turnover = turnover or self.slots.locked()
                 try:
                     await self.slots.acquire()
                 except asyncio.CancelledError:
@@ -824,7 +826,8 @@ class Engine:
                 del self.wanted[key]
             if watch is not None:
                 watch.cancel()
-        self._turns.append(self.loop.time())
+        if turnover:  # The pace at which tabs come free; a free one at once says nothing of it.
+            self._turns.append(self.loop.time())
         self.pages += 1
         self.since_start += 1
 
@@ -837,12 +840,16 @@ class Engine:
             turns = self._turns
             if len(turns) > 1 and turns[-1] > turns[0]:
                 pace = (turns[-1] - turns[0]) / (len(turns) - 1)  # Between two turns.
-                wait = (ahead + 1 - free) * pace - (self.loop.time() - turns[-1])
+                # The next turn is due within a pace of the last one, and not before now.
+                since = min(self.loop.time() - turns[-1], pace)
+                wait = (ahead + 1 - free) * pace - since
                 if wait <= lead:
                     break
-                await asyncio.sleep(min(wait - lead, 0.25))
+                # At most half the time left: a pace that quickens is caught in time, and a
+                # long queue wakes a few times each, not four times a second.
+                await asyncio.sleep(min(wait - lead, max(0.25, (wait - lead) / 2)))
             else:
-                await asyncio.sleep(0.05)  # No pace known yet.
+                await asyncio.sleep(0.25)  # No pace known yet: tabs have not come free twice.
         try:
             near()
         except Exception as error:  # What it starts is an optimisation, never a failure.

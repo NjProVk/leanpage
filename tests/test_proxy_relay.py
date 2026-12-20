@@ -300,6 +300,26 @@ def test_a_request_hears_when_its_turn_for_a_tab_is_near():
     asyncio.run(scenario())
 
 
+def test_a_queue_at_the_start_does_not_open_every_tunnel_at_once():
+    async def scenario():
+        engine = engine_module.Engine(asyncio.get_running_loop())
+        engine.slots = engine_module._Slots(2, engine._returned)
+        await engine.take_slot("a")
+        await engine.take_slot("b")  # Both free at once: no pace of tabs coming free in that.
+        heard: list[str] = []
+        queued = [
+            asyncio.ensure_future(engine.take_slot(name, near=lambda n=name: heard.append(n)))
+            for name in "cdefg"
+        ]
+        await asyncio.sleep(0.4)
+        assert heard == [], "nothing is known yet of when their turns come"
+        for task in queued:
+            task.cancel()
+        await asyncio.gather(*queued, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_with_tabs_taken_the_tunnel_opens_before_the_tab():
     async def test(secure, plain, proxy):
         proxy.users = {"ann": "pw", "bob": "pw"}
