@@ -52,7 +52,7 @@ from .httpmode import HttpClients
 from .integrations.otel import traced
 from .keep import DevCache, keep_evidence, load_local, load_state, save_state
 from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone, geolocation_of
-from .persona import LOCALES, Persona, geo_services, place_from
+from .persona import LOCALES, Persona, geo_services, place_from, place_of
 from .persona import apply as apply_persona
 from .picture import pdf as pdf_params
 from .picture import shot
@@ -550,6 +550,12 @@ class AsyncSession:
                      through that proxy (by default at ipinfo.io, then get.geojs.io, then
                      ip-api.com; LEANPAGE_GEO_URL names your own service first).
     locale           the language pages report and ask for, such as "de-DE".
+    geo              "auto": timezone, language and location of where each proxy sends
+                     from. A function of the proxy (a `Proxy`, None for a direct
+                     connection) instead: the place without asking a service, a dict with
+                     "timezone", "country" and "latitude"/"longitude", or None to ask the
+                     services as "auto" does. For a local database of addresses, for proxies
+                     that send from their own address (see docs/sessions.md).
     state            a JSON file for cookies: read when the session starts, written when it
                      closes. A login survives restarts of your program.
     debug_dir        a folder for evidence: for every failed load, unfinished page and
@@ -643,13 +649,18 @@ class AsyncSession:
         self._expect_status = _statuses(expect_status)  # Others are read raw, at once.
         self._mobile = bool(mobile)  # Chrome on an Android phone instead of a desktop.
         self._auto_first = _auto_first(auto_first, self._mobile)
-        if geo not in (None, "auto"):
-            raise ValueError('geo takes "auto": timezone, language and location of the proxy')
+        if geo not in (None, "auto") and not callable(geo):
+            raise ValueError(
+                'geo takes "auto", or a function of a proxy that gives its place: '
+                "timezone, language and location of the proxy"
+            )
+        self._geo = geo if callable(geo) else None  # Asked first: a local database.
         # What is taken from where each proxy sends from, asked once per proxy.
+        wanted = geo is not None
         self._auto_place = {
-            "timezone": timezone == "auto" or (geo == "auto" and timezone is None),
-            "locale": locale == "auto" or (geo == "auto" and locale is None),
-            "geolocation": geolocation == "auto" or (geo == "auto" and geolocation is None),
+            "timezone": timezone == "auto" or (wanted and timezone is None),
+            "locale": locale == "auto" or (wanted and locale is None),
+            "geolocation": geolocation == "auto" or (wanted and geolocation is None),
         }
         if self._auto_place["timezone"]:
             timezone = "auto"
@@ -1739,7 +1750,7 @@ class AsyncSession:
         process for a while once asked (_PLACE_TTL): a proxy checker opens a session for
         every proxy. Sessions that ask about the same proxy at once share one lookup, which
         goes on when one of them is cancelled."""
-        key = (proxy, geo_services())
+        key = (proxy, geo_services(), self._geo)
         while True:
             place = _known_place(key)
             if place is not None:
@@ -1768,11 +1779,32 @@ class AsyncSession:
         _keep_place(key, place)
         return place, True
 
+    async def _place_given(self, proxy: Proxy | None) -> dict:
+        """The place the `geo` function gives for `proxy`: called in a thread unless it is
+        a coroutine function; {} when it gives none or fails, and the services are asked."""
+        label = proxy.label if proxy else "the direct connection"
+        try:
+            if inspect.iscoroutinefunction(self._geo):
+                answer = await self._geo(proxy)
+            else:
+                answer = await asyncio.to_thread(self._geo, proxy)
+                if inspect.isawaitable(answer):
+                    answer = await answer
+        except Exception as error:
+            log.warning("The geo function failed for %s (%r): the services are asked", label, error)
+            return {}
+        return place_of(answer)
+
     async def _look_up_place(self, engine: Engine, proxy: Proxy | None) -> dict:
         """Ask the geolocation services through the proxy: without a tab where curl_cffi is
         installed, all at once, the first answer that names a timezone winning. A service
         of your own (LEANPAGE_GEO_URL) is asked first, alone. When every service failed
-        because of the proxy itself, that error is raised now: the page would fail too."""
+        because of the proxy itself, that error is raised now: the page would fail too.
+        A function given as `geo` is asked before all of them."""
+        if self._geo is not None:
+            place = await self._place_given(proxy)
+            if place.get("timezone"):
+                return place
         mode = "http" if _has_curl() and not self._mobile else "raw"
 
         async def ask(service: str) -> dict:

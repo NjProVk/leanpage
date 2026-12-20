@@ -56,6 +56,12 @@ def place_from(text: str) -> dict:
         answer = json.loads(text)
     except ValueError:
         return {}
+    return place_of(answer)
+
+
+def place_of(answer) -> dict:
+    """The same of an answer already read: a dict with "timezone", "country" or
+    "country_code", and "loc" ("52.52,13.40") or "latitude" and "longitude"."""
     if not isinstance(answer, dict):
         return {}
     place: dict = {}

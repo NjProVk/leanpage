@@ -107,3 +107,44 @@ def test_sessions_asking_at_once_share_one_lookup_that_a_cancel_does_not_stop(mo
         assert origin.paths().count("/delay/1500/geo") == 1
 
     run(scenario)
+
+
+def test_a_function_gives_the_place_without_asking_a_service(monkeypatch):
+    given: list = []
+
+    def nearby(proxy):  # A local database, read in a thread.
+        given.append(proxy)
+        return {"timezone": "Europe/Berlin", "country": "DE", "latitude": 52.5, "longitude": 13.4}
+
+    async def scenario(origin):
+        monkeypatch.setenv("LEANPAGE_GEO_URL", origin.url("/geo"))
+        for _ in range(2):
+            async with AsyncSession(geo=nearby) as session:
+                seen = await session.get(origin.url("/"), mode="fast", evaluate=ZONE)
+                assert seen.result == "Europe/Berlin"
+                echo = (await session.get(origin.url("/headers"))).json()
+                assert echo["headers"]["accept-language"].startswith("de-DE")
+        assert given == [None], "asked once for the direct connection, then known"
+        assert origin.paths().count("/geo") == 0
+
+    run(scenario)
+
+
+def test_a_function_that_gives_nothing_or_fails_leaves_it_to_the_services(monkeypatch):
+    async def unknown(proxy):  # A coroutine function is awaited.
+        return None
+
+    def broken(proxy):
+        raise OSError("no database")
+
+    async def scenario(origin):
+        monkeypatch.setenv("LEANPAGE_GEO_URL", origin.url("/geo"))
+        for lookup in (unknown, broken):
+            async with AsyncSession(geo=lookup) as session:
+                seen = await session.get(origin.url("/"), mode="fast", evaluate=ZONE)
+                assert seen.result == "Asia/Tokyo"
+        assert origin.paths().count("/geo") == 2, "once for each function: places are its own"
+
+    run(scenario)
+    with pytest.raises(ValueError, match="geo takes"):
+        AsyncSession(geo="Europe/Berlin")
