@@ -16,6 +16,7 @@ import asyncio
 import base64
 import contextlib
 import errno
+import functools
 import ipaddress
 import logging
 import os
@@ -34,10 +35,16 @@ log = logging.getLogger(__name__)
 _CHUNK = 65536
 _TIMEOUT = 15.0  # For one connection to the next hop, its login and its answer.
 _HANDSHAKE = 10.0  # For a client to say where it wants to go; Chromium does at once.
+# How long a tunnel opened ahead waits for Chromium. A site may close a connection that
+# says nothing for long; Chromium normally comes within a fraction of a second.
+_AHEAD_KEPT = 5.0
+_HEAD_LIMIT = 1 << 18  # The longest HTTP head taken from Chromium or a proxy.
 _KEPT_NAMES = 10_000  # Names the resolver remembers; the oldest go first.
 _A, _AAAA = 1, 28
 # SOCKS5 answers to Chromium: Chromium names the failure after them.
 _FAILED, _NOT_ALLOWED, _UNREACHABLE, _REFUSED = 1, 2, 4, 5
+_ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
+_BAD_GATEWAY = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
 
 
 def needed(proxy: Proxy | None, resolver: "Resolver | None") -> bool:
@@ -50,11 +57,33 @@ def needed(proxy: Proxy | None, resolver: "Resolver | None") -> bool:
 
 
 class RelayError(Exception):
-    """A connection the relay could not make; `reply` is the SOCKS5 code for Chromium."""
+    """A connection the relay could not make; `reply` is the SOCKS5 code for Chromium.
 
-    def __init__(self, message: str, reply: int = _FAILED):
+    `reached`: whether the proxy answered at all; `login`: whether it refused the login the
+    relay gave it, the only kind it takes. From an HTTP proxy, `status` is its answer to
+    CONNECT, `answer` that answer as Chromium may read it, and `streams` the connection to it
+    when that stays open for another try. `target`: where the tunnel was to go.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        reply: int = _FAILED,
+        *,
+        reached: bool = True,
+        login: bool = False,
+        status: int = 0,
+        answer: bytes = b"",
+        streams=None,
+    ):
         super().__init__(message)
         self.reply = reply
+        self.reached = reached
+        self.login = login
+        self.status = status
+        self.answer = answer
+        self.streams = streams
+        self.target: tuple[str, int] | None = None
 
 
 # DNS.
@@ -405,29 +434,45 @@ async def _owner_uid(local, remote) -> int | None:
 
 
 class Relay:
-    """A SOCKS5 server on 127.0.0.1, without a password, for one proxy and DNS setting.
+    """A proxy server on 127.0.0.1, without a password, for one proxy and DNS setting.
 
-    `upstream` is the proxy to go through (SOCKS4, SOCKS4a or SOCKS5, with or without a
-    login), or None for direct connections; `resolver` looks names up, or None to leave that
-    to the proxy (SOCKS5, SOCKS4a) or the system (direct, SOCKS4).
+    `upstream` is the proxy to go through (HTTP, SOCKS4, SOCKS4a or SOCKS5, with or without
+    a login), or None for direct connections; `resolver` looks names up, or None to leave
+    that to the proxy (SOCKS5, SOCKS4a, HTTP) or the system (direct, SOCKS4).
+
+    Chromium speaks SOCKS5 to it, or, in front of an HTTP proxy, HTTP: then every request
+    goes on as Chromium sent it, with the login added, so the proxy never has to ask for it.
+    `ahead()` opens the tunnel for a page before Chromium asks for it.
     """
 
     def __init__(self, upstream: Proxy | None, resolver: Resolver | None = None):
         self.upstream = upstream
         self.resolver = resolver
         self.address = ""
+        # The User-Agent of a CONNECT to an HTTP proxy, as the page's requests carry it;
+        # None keeps the one Chromium sends.
+        self.agent: str | None = None
         # Names the resolver did not know, and when: Chromium reports every failed SOCKS
         # connection alike, so the session tells a missing name from a failure by these.
         self.unresolved: dict[str, float] = {}
+        # The last connection the proxy could not make, and when: Chromium's error says
+        # less, so the session names the failure after this.
+        self.failure: tuple[float, RelayError] | None = None
         self._server: asyncio.AbstractServer | None = None
         self._connections: set[asyncio.Task] = set()
+        self._ahead: dict[tuple[str, int], asyncio.Task] = {}
 
     async def start(self) -> str:
         """Listen, and return the address to give Chromium: "socks5://127.0.0.1:port"."""
-        self._server = await asyncio.start_server(self._accepted, "127.0.0.1", 0)
+        self._server = await asyncio.start_server(self._accepted, "127.0.0.1", 0, limit=_HEAD_LIMIT)
         port = self._server.sockets[0].getsockname()[1]
         self.address = f"socks5://127.0.0.1:{port}"
         return self.address
+
+    @property
+    def http_address(self) -> str:
+        """The same server as an HTTP proxy, for Chromium in front of an HTTP proxy."""
+        return self.address.replace("socks5://", "http://", 1)
 
     async def close(self) -> None:
         if self._server is not None:
@@ -435,14 +480,84 @@ class Relay:
             self._server = None
         for task in tuple(self._connections):
             task.cancel()
+        for task in self._ahead.values():
+            task.cancel()
+            _drop(task)
+        self._ahead.clear()
         await asyncio.gather(*self._connections, return_exceptions=True)
+
+    def ahead(self, host: str, port: int) -> asyncio.Task:
+        """Open the tunnel to host:port through the proxy now, for the first connection
+        Chromium makes there: a page's first request then waits for neither the proxy's
+        connection nor its answer. Its result, a failure included, is that connection's;
+        a tunnel nothing takes is closed after a few seconds."""
+        where = key(host, port)
+        task = self._ahead.get(where)
+        if task is None:
+            task = asyncio.ensure_future(self._open_ahead(where))
+            task.add_done_callback(functools.partial(self._opened_ahead, where))
+            self._ahead[where] = task
+        return task
+
+    async def _open_ahead(self, where: tuple[str, int]):
+        try:
+            async with compat.timeout(_TIMEOUT):
+                return await self._connect(*where)
+        except RelayError as error:
+            self._failed(error, where)
+            raise
+        except (*_TIMEOUTS, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
+            raise self._failed(self._silent(error), where) from None
+
+    def _opened_ahead(self, where: tuple[str, int], task: asyncio.Task) -> None:
+        if not task.cancelled():
+            task.exception()  # Retrieved: whoever takes it reads it again.
+        with contextlib.suppress(RuntimeError):
+            asyncio.get_running_loop().call_later(_AHEAD_KEPT, self._expire, where, task)
+
+    def _expire(self, where: tuple[str, int], task: asyncio.Task) -> None:
+        if self._ahead.get(where) is task:
+            del self._ahead[where]
+            _drop(task)
+
+    def discard(self, task: asyncio.Future) -> None:
+        """Forget a tunnel opened ahead, so that the next try asks the proxy again. `task`
+        is one ahead() gave, or a future that waited for one and failed with its error."""
+        failure = _failure(task)
+        for where, held in tuple(self._ahead.items()):
+            if held is task or (failure is not None and _failure(held) is failure):
+                del self._ahead[where]
+                held.cancel()
+                _drop(held)
+
+    async def _claim(self, host: str, port: int):
+        """The tunnel opened ahead to host:port, taken once; None if there is none or the
+        far side has closed it since. Its failure is raised: the proxy said so just now."""
+        task = self._ahead.pop(key(host, port), None)
+        if task is None:
+            return None
+        streams = await task
+        if streams[0].at_eof() or streams[1].is_closing():
+            streams[1].close()
+            return None
+        return streams
+
+    def _failed(self, error: "RelayError", where: tuple[str, int] | None = None) -> "RelayError":
+        if where is not None and error.target is None:
+            error.target = key(*where)
+        self.failure = (time.monotonic(), error)
+        return error
+
+    def _silent(self, error: BaseException) -> "RelayError":
+        label = self.upstream.label if self.upstream else "the site"
+        return RelayError(f"{label} did not answer: {error!r}", reached=False)
 
     async def _accepted(self, reader, writer) -> None:
         task = asyncio.current_task()
         self._connections.add(task)
         try:
             await self._serve(reader, writer)
-        except (*_TIMEOUTS, asyncio.IncompleteReadError):
+        except (*_TIMEOUTS, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
             pass
         finally:
             self._connections.discard(task)
@@ -457,9 +572,15 @@ class Relay:
             log.warning("Relay refused a connection from another user (uid %d)", owner)
             return
         async with compat.timeout(_HANDSHAKE):  # A client that says nothing is let go.
-            version, count = await _read(reader, 2)
-            if version != 5:
-                return
+            first = await _read(reader, 1)
+            if first != b"\x05":
+                head = first + await _head(reader)
+        if first != b"\x05":
+            if self.upstream is not None and self.upstream.scheme == "http":
+                await self._serve_http(head, reader, writer)
+            return
+        async with compat.timeout(_HANDSHAKE):
+            count = (await _read(reader, 1))[0]
             await _read(reader, count)
             writer.write(b"\x05\x00")
             version, command, _, kind = await _read(reader, 4)
@@ -475,26 +596,165 @@ class Relay:
             writer.write(bytes([5, 7, 0, 1, 0, 0, 0, 0, 0, 0]))
             return
         try:
-            async with compat.timeout(_TIMEOUT):
-                remote_reader, remote_writer = await self._connect(host, port)
+            remote = await self._claim(host, port)
+            if remote is None:
+                async with compat.timeout(_TIMEOUT):
+                    remote = await self._connect(host, port)
         except RelayError as error:
             log.info("Relay could not reach %s:%s: %s", host, port, error)
+            self._failed(error, (host, port))
+            if error.streams:
+                error.streams[1].close()
             writer.write(bytes([5, error.reply, 0, 1, 0, 0, 0, 0, 0, 0]))
             await writer.drain()
             return
-        except (*_TIMEOUTS, asyncio.IncompleteReadError) as error:
+        except (*_TIMEOUTS, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
             log.info("Relay could not reach %s:%s: %r", host, port, error)
+            self._failed(self._silent(error), (host, port))
             writer.write(bytes([5, _FAILED, 0, 1, 0, 0, 0, 0, 0, 0]))
             await writer.drain()
             return
         writer.write(bytes([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
         await writer.drain()
         try:
-            await asyncio.gather(
-                _pipe(reader, remote_writer), _pipe(remote_reader, writer), return_exceptions=True
-            )
+            await _tunnel((reader, writer), remote)
         finally:
+            remote[1].close()
+
+    async def _serve_http(self, head: bytes, reader, writer) -> None:
+        """Chromium's requests to an HTTP proxy, on to the real one with the login in each.
+
+        A tunnel (CONNECT) is tried again on the same connection to the proxy after a
+        refusal: a proxy that wants another way to log in than Basic asks Chromium, whose
+        answer goes on unchanged. Requests for http:// pages go on in absolute form."""
+        remote = None  # The connection to the proxy, kept from one try to the next.
+        try:
+            while head.endswith(b"\r\n\r\n"):
+                method, target, lines = _request(head)
+                if method != "CONNECT":
+                    await self._plain(head, reader, writer, remote)
+                    remote = None
+                    return
+                host, port = _target(target)
+                tunnel, remote = await self._through(host, port, lines, remote, writer)
+                if tunnel is not None:
+                    try:
+                        await _tunnel((reader, writer), tunnel)
+                    finally:
+                        tunnel[1].close()
+                    return
+                async with compat.timeout(_HANDSHAKE):  # Chromium tries again at once, if at all.
+                    head = await _head(reader)
+        finally:
+            if remote is not None:
+                remote[1].close()
+
+    async def _through(self, host: str, port: int, lines, remote, writer):
+        """A tunnel to host:port for Chromium: (the tunnel, None) once it stands, or (None,
+        the connection to the proxy for the next try, if any) after the proxy's refusal,
+        which Chromium is given to read."""
+        try:
+            if remote is None:
+                claimed = await self._claim(host, port)
+                if claimed is not None:
+                    writer.write(_ESTABLISHED)
+                    await writer.drain()
+                    return claimed, None
+                async with compat.timeout(_TIMEOUT):
+                    remote = await self._reach()
+            async with compat.timeout(_TIMEOUT):
+                await self._http(*remote, host, port, lines)
+        except RelayError as error:
+            log.info("Relay could not reach %s:%s: %s", host, port, error)
+            self._failed(error, (host, port))
+            # A refused login would only be refused again: Chromium learns at once.
+            kept = None if error.login else error.streams
+            for held in (remote, error.streams):
+                if held is not None and (kept is None or held[1] is not kept[1]):
+                    held[1].close()
+            writer.write(_BAD_GATEWAY if error.login else (error.answer or _BAD_GATEWAY))
+            await writer.drain()
+            return None, kept
+        except (*_TIMEOUTS, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
+            log.info("Relay could not reach %s:%s: %r", host, port, error)
+            self._failed(self._silent(error), (host, port))
+            if remote is not None:
+                remote[1].close()
+            writer.write(_BAD_GATEWAY)
+            await writer.drain()
+            return None, None
+        writer.write(_ESTABLISHED)
+        await writer.drain()
+        return remote, None
+
+    async def _plain(self, head: bytes, reader, writer, remote) -> None:
+        """Requests for http:// pages, each with the login in it, until either side closes.
+        A proxy that cannot be reached leaves Chromium's connection unanswered, as no proxy
+        there would."""
+        try:
+            if remote is None:
+                async with compat.timeout(_TIMEOUT):
+                    remote = await self._reach()
+        except RelayError as error:
+            self._failed(error)
+            return
+        except _TIMEOUTS as error:
+            self._failed(self._silent(error))
+            return
+        remote_reader, remote_writer = remote
+        back = asyncio.ensure_future(_pipe(remote_reader, writer))
+        try:
+            while head.endswith(b"\r\n\r\n"):
+                method, target, lines = _request(head)
+                remote_writer.write(_head_bytes(method, target, self._signed(lines, request=True)))
+                chunked, size = _body(lines)
+                if chunked:  # The rest as it comes: the proxy asks Chromium if it must.
+                    await _pipe(reader, remote_writer)
+                    break
+                while size > 0:
+                    data = await reader.read(min(size, _CHUNK))
+                    if not data:
+                        return
+                    remote_writer.write(data)
+                    size -= len(data)
+                    await remote_writer.drain()
+                await remote_writer.drain()
+                head = await _head(reader)
+            with contextlib.suppress(OSError, RuntimeError):
+                if remote_writer.can_write_eof():
+                    remote_writer.write_eof()
+            await back
+        finally:
+            back.cancel()
             remote_writer.close()
+
+    async def _reach(self):
+        """A connection to the proxy itself."""
+        upstream = self.upstream
+        try:
+            return await asyncio.open_connection(upstream.host, upstream.port, limit=_HEAD_LIMIT)
+        except OSError as error:
+            message = f"cannot connect to the proxy {upstream.label}: {error}"
+            raise RelayError(message, reached=False) from None
+
+    def _signed(self, lines: list, request: bool = False) -> list:
+        """Header lines with the proxy's login, unless Chromium put one there (its answer
+        to a proxy that asked for another kind). Where Chromium puts it: last in a CONNECT,
+        after Host and Proxy-Connection in a request for an http:// page."""
+        upstream = self.upstream
+        if upstream.username is None or any(
+            name.lower() == "proxy-authorization" for name, _ in lines
+        ):
+            return lines
+        login = f"{upstream.username}:{upstream.password or ''}".encode()
+        line = ("Proxy-Authorization", f"Basic {base64.b64encode(login).decode()}")
+        if not request:
+            return [*lines, line]
+        place = 0
+        for n, (name, _) in enumerate(lines):
+            if name.lower() in ("host", "proxy-connection"):
+                place = n + 1
+        return [*lines[:place], line, *lines[place:]]
 
     async def _addresses(self, host: str) -> list[str]:
         try:
@@ -520,7 +780,7 @@ class Relay:
                 except OSError as error:
                     problem = error
             raise RelayError(f"cannot connect to {host}:{port}: {problem}", _REFUSED)
-        reader, writer = await asyncio.open_connection(upstream.host, upstream.port)
+        reader, writer = await self._reach()
         try:
             if upstream.scheme.startswith("socks4"):
                 await self._socks4(reader, writer, host, port)
@@ -528,6 +788,10 @@ class Relay:
                 await self._http(reader, writer, host, port)
             else:
                 await self._socks5(reader, writer, host, port)
+        except RelayError as error:
+            if error.streams is None:
+                writer.close()
+            raise
         except BaseException:
             writer.close()
             raise
@@ -546,7 +810,8 @@ class Relay:
             writer.write(bytes([1, len(user)]) + user + bytes([len(password)]) + password)
             _, status = await _read(reader, 2)
             if status != 0:
-                raise RelayError(f"the proxy {upstream.label} refused the login", _NOT_ALLOWED)
+                message = f"the proxy {upstream.label} refused the login"
+                raise RelayError(message, _NOT_ALLOWED, login=True)
         if self.resolver is not None:  # The caller's DNS decides, not the proxy's.
             address = ipaddress.ip_address((await self._addresses(host))[0])
             target = bytes([1 if address.version == 4 else 4]) + address.packed
@@ -568,25 +833,70 @@ class Relay:
         if reply != 0:
             raise RelayError(f"the proxy {upstream.label} could not connect (code {reply})", reply)
 
-    async def _http(self, reader, writer, host: str, port: int) -> None:
+    async def _http(self, reader, writer, host: str, port: int, lines=None) -> None:
         """A tunnel through an HTTP proxy (CONNECT), its login sent at once: the proxy never
-        has to ask for it, which would cost a round trip to it for every new context."""
+        has to ask for it, which would cost a round trip to it for every new context.
+
+        `lines` are the header lines of Chromium's own CONNECT, which go on in their order;
+        without them the request is the one Chromium sends."""
         upstream = self.upstream
         target = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-        head = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
-        if upstream.username is not None:
-            login = f"{upstream.username}:{upstream.password or ''}".encode()
-            head += f"Proxy-Authorization: Basic {base64.b64encode(login).decode()}\r\n"
-        writer.write(head.encode("latin-1") + b"\r\n")
-        status = await reader.readline()
-        while (await reader.readline()) not in (b"\r\n", b"\n", b""):
-            pass  # The answer's headers: nothing in them matters here.
-        parts = status.split()
-        code = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+        if lines is None:
+            lines = [("Host", target), ("Proxy-Connection", "keep-alive")]
+            if self.agent:
+                lines.append(("User-Agent", self.agent))
+        elif self.agent:  # Chromium's own is the browser's, "HeadlessChrome" in it.
+            lines = [
+                (name, self.agent if name.lower() == "user-agent" else value)
+                for name, value in lines
+            ]
+        signed = self._signed(lines)
+        ours = signed is not lines  # Chromium's own answer to the proxy is not ours.
+        writer.write(_head_bytes("CONNECT", target, signed))
+        head = await _head(reader)
+        code, headers = _answer(head)
+        if code == 200:
+            return
+        # Read to its end, so that Chromium may try again on the same connection.
+        chunked, size = _body(headers)
+        body = b""
+        if not chunked and 0 < size <= _HEAD_LIMIT:
+            body = await reader.readexactly(size)
+        closing = (
+            chunked
+            or size > _HEAD_LIMIT
+            or any(
+                name.lower() in ("connection", "proxy-connection") and value.lower() == "close"
+                for name, value in headers
+            )
+        )
+        kept = [
+            (name, value)
+            for name, value in headers
+            if name.lower() not in ("content-length", "transfer-encoding")
+        ]
+        kept.append(("Content-Length", str(len(body))))
+        status_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+        lines_out = "".join(f"{name}: {value}\r\n" for name, value in kept)
+        answer = (status_line + "\r\n" + lines_out).encode("latin-1") + b"\r\n" + body
+        # Refused, and the proxy takes Basic alone: Chromium would send the same again.
+        schemes = [value for name, value in headers if name.lower() == "proxy-authenticate"]
+        refused = code == 407 and ours and all(s.lower().startswith("basic") for s in schemes)
         if code == 407:
-            raise RelayError(f"the proxy {upstream.label} refused the login", _NOT_ALLOWED)
-        if code != 200:
-            raise RelayError(f"the proxy {upstream.label} could not connect ({code})", _REFUSED)
+            message, reply = f"the proxy {upstream.label} refused the login", _NOT_ALLOWED
+        elif code:
+            message, reply = f"the proxy {upstream.label} could not connect ({code})", _REFUSED
+        else:
+            message, reply = f"the proxy {upstream.label} gave no answer to CONNECT", _FAILED
+        raise RelayError(
+            message,
+            reply,
+            reached=bool(code),
+            login=refused,
+            status=code,
+            answer=answer if code else b"",
+            streams=None if closing or not code else (reader, writer),
+        )
 
     async def _socks4(self, reader, writer, host: str, port: int) -> None:
         upstream = self.upstream
@@ -608,6 +918,153 @@ class Relay:
         _, reply = struct.unpack(">BB", (await _read(reader, 8))[:2])
         if reply != 90:
             raise RelayError(f"the proxy {upstream.label} refused (code {reply})", _NOT_ALLOWED)
+
+
+def key(host: str, port: int) -> tuple[str, int]:
+    """A tunnel's destination as Chromium names it: lower case, punycode, no brackets."""
+    name = host.strip("[]").lower()
+    with contextlib.suppress(UnicodeError):
+        name = _ascii(name).decode("ascii")
+    return name, port
+
+
+def _failure(task: asyncio.Future) -> BaseException | None:
+    """What a finished task failed with; None while it runs, once cancelled or when it worked."""
+    if not task.done() or task.cancelled():
+        return None
+    return task.exception()
+
+
+def _drop(task: asyncio.Task) -> None:
+    """Close the connection a tunnel opened ahead holds, if it holds one."""
+    if not task.done() or task.cancelled():
+        return
+    error = task.exception()
+    streams = getattr(error, "streams", None) if error is not None else task.result()
+    if streams:
+        streams[1].close()
+
+
+async def _head(reader: asyncio.StreamReader) -> bytes:
+    """One HTTP head, its blank line included; b"" when the other side has closed."""
+    try:
+        return await reader.readuntil(b"\r\n\r\n")
+    except asyncio.IncompleteReadError as error:
+        if error.partial.strip():
+            raise
+        return b""
+
+
+def _lines(head: bytes) -> tuple[str, list[tuple[str, str]]]:
+    first, *rest = head.decode("latin-1").split("\r\n")
+    lines = []
+    for raw in rest:
+        if raw:
+            name, _, value = raw.partition(":")
+            lines.append((name.strip(), value.strip()))
+    return first, lines
+
+
+def _request(head: bytes) -> tuple[str, str, list[tuple[str, str]]]:
+    first, lines = _lines(head)
+    method, target, _ = (first.split(" ", 2) + ["", ""])[:3]
+    return method, target, lines
+
+
+def _answer(head: bytes) -> tuple[int, list[tuple[str, str]]]:
+    first, lines = _lines(head)
+    parts = first.split()
+    return (int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0), lines
+
+
+def _target(target: str) -> tuple[str, int]:
+    host, _, port = target.rpartition(":")
+    return host.strip("[]"), int(port) if port.isdigit() else 443
+
+
+def _head_bytes(method: str, target: str, lines: list[tuple[str, str]]) -> bytes:
+    text = f"{method} {target} HTTP/1.1\r\n" + "".join(
+        f"{name}: {value}\r\n" for name, value in lines
+    )
+    return text.encode("latin-1") + b"\r\n"
+
+
+def _body(lines: list[tuple[str, str]]) -> tuple[bool, int]:
+    """(chunked, length) of the body after a head."""
+    chunked, size = False, 0
+    for name, value in lines:
+        if name.lower() == "transfer-encoding" and "chunked" in value.lower():
+            chunked = True
+        elif name.lower() == "content-length" and value.strip().isdigit():
+            size = int(value)
+    return chunked, size
+
+
+async def _tunnel(one, other) -> None:
+    """Bytes both ways between two connections, (reader, writer) each, until both have
+    ended: at the transports, as they arrive, with no task switch for each piece."""
+    if not all(
+        isinstance(getattr(reader, "_buffer", None), bytearray) for reader, _ in (one, other)
+    ):
+        # A stream that does not keep its bytes where CPython does: read it as a stream.
+        await asyncio.gather(
+            _pipe(one[0], other[1]), _pipe(other[0], one[1]), return_exceptions=True
+        )
+        return
+    loop = asyncio.get_running_loop()
+    ends = [loop.create_future(), loop.create_future()]
+    first, second = one[1].transport, other[1].transport
+    # Each side's protocol writes to the other side; the other side's protocol slows it down.
+    sides = ((one[0], first, _Splice(second, ends[0])), (other[0], second, _Splice(first, ends[1])))
+    for reader, transport, splice in sides:
+        held = bytes(reader._buffer)  # What the stream had read already goes first.
+        reader._buffer.clear()
+        transport.set_protocol(splice)
+        if held:
+            splice.peer.write(held)
+        if reader.at_eof() or getattr(reader, "_eof", False):
+            splice.eof_received()
+        elif transport.is_closing() or reader.exception() is not None:
+            splice.connection_lost(None)  # Gone already: its stream heard it, not this.
+        elif not transport.is_reading():
+            transport.resume_reading()
+    await asyncio.gather(*ends)
+
+
+class _Splice(asyncio.Protocol):
+    """One way of a tunnel: what one connection receives, written to the other at once."""
+
+    def __init__(self, peer: asyncio.Transport, ended: asyncio.Future):
+        self.peer = peer
+        self.ended = ended
+
+    def data_received(self, data: bytes) -> None:
+        self.peer.write(data)
+
+    def eof_received(self) -> bool:
+        with contextlib.suppress(OSError, RuntimeError):
+            if self.peer.can_write_eof():
+                self.peer.write_eof()
+            else:
+                self.peer.close()
+        self._end()
+        return True  # The other way may still be under way.
+
+    def connection_lost(self, error) -> None:
+        self.peer.close()
+        self._end()
+
+    def pause_writing(self) -> None:  # The peer sends faster than this side takes.
+        with contextlib.suppress(OSError, RuntimeError):
+            self.peer.pause_reading()
+
+    def resume_writing(self) -> None:
+        with contextlib.suppress(OSError, RuntimeError):
+            self.peer.resume_reading()
+
+    def _end(self) -> None:
+        if not self.ended.done():
+            self.ended.set_result(None)
 
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

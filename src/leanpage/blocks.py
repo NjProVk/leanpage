@@ -29,12 +29,57 @@ _CAPTCHAS = (
 )
 _CAPTCHA_TITLES = ("captcha", "robot", "verify", "human", "security check", "are you")
 _TITLE = re.compile(r"<title[^>]*>(.*?)</title", re.IGNORECASE | re.DOTALL)
+# Every mark detect() looks for in the start of a page. A page read without its HTML
+# (html=False) looks for these in itself and reports the ones it holds (see Seen).
+MARKS = (
+    "_cf_chl_opt",
+    "challenge-platform",
+    "cf-error-details",
+    "just a moment",
+    "| cloudflare",
+    "awswaf",
+    "aws-waf-token",
+    "captcha-delivery.com",
+    "px-captcha",
+    "_pxappid",
+    "incapsula incident id",
+    "_incapsula_resource",
+    "vercel security checkpoint",
+    "sucuri website firewall",
+    "errors.edgesuite.net",
+    "/_sec/cp_challenge/",
+    "detected unusual traffic from your computer network",
+    *_CAPTCHAS,
+)
+_MARK_SET = frozenset(MARKS)
 
 
-def detect(status: int, headers: Mapping[str, str], text: str = "", url: str = "") -> str | None:
-    """What answered instead of the site, or None. See the module's description."""
+class Seen:
+    """What a page found of MARKS in the start of its own HTML, lower-cased, as detect()
+    reads a text: the marks it holds, its first <title> there and the HTML's length."""
+
+    def __init__(self, found, title: str = "", size: int = 0):
+        self.found = frozenset(found)
+        self.title = title
+        self.size = size
+
+    def __contains__(self, mark: str) -> bool:
+        if mark not in _MARK_SET:
+            raise KeyError(f"{mark!r} is not one of blocks.MARKS")
+        return mark in self.found
+
+
+def detect(
+    status: int,
+    headers: Mapping[str, str],
+    text: str = "",
+    url: str = "",
+    seen: Seen | None = None,
+) -> str | None:
+    """What answered instead of the site, or None. See the module's description. `seen`
+    stands for the text: what a page found in itself."""
     names = {str(key).lower(): str(value).lower() for key, value in headers.items()}
-    page = text[:_READ].lower()
+    page = seen if seen is not None else text[:_READ].lower()
     refused = status in _REFUSING
     server = names.get("server", "")
     if names.get("cf-mitigated") == "challenge" or "_cf_chl_opt" in page:
@@ -72,9 +117,12 @@ def detect(status: int, headers: Mapping[str, str], text: str = "", url: str = "
     ):
         return "google"
     if any(mark in page for mark in _CAPTCHAS):
-        found = _TITLE.search(page)
-        title = found.group(1) if found else ""
-        small = len(text) < 20_000
+        if seen is not None:
+            title, small = seen.title, seen.size < 20_000
+        else:
+            found = _TITLE.search(page)
+            title = found.group(1) if found else ""
+            small = len(text) < 20_000
         if refused or (small and any(word in title for word in _CAPTCHA_TITLES)):
             return "captcha"
     if status == 429:

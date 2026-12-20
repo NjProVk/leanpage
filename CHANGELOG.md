@@ -4,6 +4,16 @@
 
 ### Added
 
+- `html=False` (a request option, and `Session(html=False)` for every request): a page in
+  fast or full mode comes back without its HTML. Status, url, headers, `title`, `extract`,
+  `evaluate` and `detect_blocks` are read inside the page; `detect_blocks` gives the same
+  verdicts, the page looking for the same marks in the start of its own HTML. Reading a
+  loaded 0.83 MB page shaped like a search result took 12.3 and 11.5 ms (6.5 to 7 ms of the
+  renderer's CPU, 1.1 to 1.3 ms of Python's) with its HTML, 0.5 ms without, 3.5 and 3.7 ms
+  with `detect_blocks`. A whole check of that page gained 1.3 and 1.9 ms of Python's CPU in
+  two runs; the page itself costs 160 to 170 ms of the renderer's CPU, and the latency did not
+  move beyond the noise. With `stop_when` as well, no further gain there (that page has no
+  files to stop). `response.text` is empty.
 - `configure(imageless=True)` (or `LEANPAGE_IMAGELESS=1`): a session whose first request is
   in fast mode, which blocks images and web fonts anyway, gets a browser where pages never
   request them, instead of stopping each one in Fetch with a pause and a round trip, about
@@ -19,15 +29,49 @@
 
 ### Changed
 
+- On Linux an HTTP proxy with a login goes through leanpage's relay
+  (`configure(proxy_relay=...)`, `LEANPAGE_PROXY_RELAY`; off by default on Windows and
+  macOS, where the relay cannot tell whose a connection is). The login goes with every
+  request, where Chromium puts it after a 407, so the proxy never has to ask: Chromium itself
+  sends it only once asked, a round trip more for every new context, two when the proxy
+  closes the connection as it asks. While the context and its tab are made, the relay
+  connects to the proxy and asks for the tunnel to the first https page; a proxy that cannot
+  be reached, refuses the login or refuses the tunnel then ends the request with
+  `ProxyError` before the page loads, and the context goes. The proxy sees the same
+  `CONNECT` as Chromium's second one, with the page's User-Agent instead of Chromium's, which
+  names a headless browser; an `http://` page stays a request in absolute form; a proxy that
+  wants Digest or NTLM is answered by Chromium through the relay. A checker with its proxy
+  150 ms away, 30 checks in flight (two rounds, keeping and closing the connection after the
+  407): 9.8, 9.3, 9.1 and 8.5 checks a second before, 10.7, 10.6, 10.4 and 9.9 after; the
+  median check 2.99, 3.17, 3.23 and 3.45 s before, 2.72, 2.76, 2.78 and 2.85 s after (another
+  run of 90 checks: 8.8 and 10.8 a second, 3.29 and 2.68 s). 50 ms away, where one browser's
+  core was the limit: 14.2, 14.6, 14.3 and 13.5 before, 14.9, 15.2, 14.6 and 14.6 after. With
+  four checks in flight, 150 ms away, the navigation took 1217 ms before, 1079 ms with the
+  login sent at once and 767 ms with the tunnel opened ahead too. A dead proxy without
+  `timezone="auto"`: 135.9 and 131.9 ms of CPU and 1.19 and 1.25 s per check before, 6.1 and
+  6.2 ms and 72 and 74 ms after; with it 13.7 ms before and 4.9 ms after. A refused login:
+  95.3 and 96.9 ms, 1.17 and 1.35 s before; 74.0 and 73.5 ms, 0.97 and 1.04 s after. The relay
+  costs Python CPU: 3 to 5 ms more a check (12.2 to 14.5 ms against 7.8 to 9.6), about 3 ms
+  once its tunnels were joined at the transports (11.5 and 11.7 ms), most of it for each
+  connection: through it a 0.83 MB page cost 2.1 ms more.
+- The relay joins a tunnel's two connections at their transports: what one receives is
+  written to the other as it arrives, with no task switch for each piece. On the checker
+  above, 50 ms away, 13.0 and 13.4 ms of Python's CPU a check before, 11.7 and 11.5 after.
+- A proxy's place, for `timezone`, `locale` and `geo` set to `"auto"`, is kept for 5 minutes
+  (`LEANPAGE_PLACE_TTL`, in seconds; 0 asks every time) instead of for the life of the
+  process, and a lookup that found no place for a minute: a gateway that moves to another
+  exit address under one URL gets the new place. Sessions that ask about the same proxy at
+  once share one lookup, which goes on when one of them is cancelled; before, each session
+  asked on its own.
 - Fewer DevTools commands per page. The first page of a context where nothing has loaded yet
   runs without the Network domain: no service worker can answer there, and the page's events
   for every request are not sent; addresses to block stop in Fetch, only when the page asks
   for one. Its `transferred` is then the page's own count (each file's body plus 300 bytes of
   headers, 0 for a file of another site that does not allow timing); a session with
-  `max_bytes` still counts exactly. No empty list of blocked addresses is sent, disposing a
-  context closes its tabs without a command each, and `wait_for` reads the page in the same
-  call. On the proxy checker of docs/scaling.md a check took 3 to 6.5% less CPU over three
-  runs (about 138 to 132 ms).
+  `max_bytes` or a static cache still counts exactly. No empty list of blocked addresses is
+  sent, disposing a context closes its tabs without a command each, and `wait_for` reads the
+  page in the same call. On the proxy checker of docs/scaling.md a check took 3 to 6.5% less
+  CPU over three runs (about 138 to 132 ms).
 - `timezone`, `locale` and `geo` set to `"auto"`: the location service is asked while the
   context and the tab are made, when free tabs outnumber the requests about to want one;
   otherwise first, as before. It is asked without the session's browser context, so the

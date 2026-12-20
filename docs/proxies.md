@@ -28,8 +28,9 @@ Things to know:
 - Chromium cannot log in to a SOCKS proxy and does not speak SOCKS4a. For those, leanpage
   runs a small SOCKS5 relay on 127.0.0.1 for the session: Chromium connects to it without a
   password, the relay logs in to your proxy and passes the bytes on. TLS still runs between
-  Chromium and the site, so the site sees the same browser. Other proxies go to Chromium as
-  they are.
+  Chromium and the site, so the site sees the same browser. On Linux an HTTP proxy with a
+  login goes through the relay too, which saves round trips to it (see
+  [A proxy far away](#a-proxy-far-away)). Other proxies go to Chromium as they are.
 - An address leanpage cannot use, such as `ftp://...`, is rejected with a `ValueError` when
   the session is created, not later at the first request.
 - Many accounts on one gateway address work side by side: sessions do not share credentials.
@@ -38,9 +39,47 @@ Things to know:
   off. A test checks that a proxied session sends nothing but the pages you asked for.
 - WebRTC is restricted so that it cannot reveal the server's address around the proxy.
 
-Authentication needs no extension and no local helper. leanpage answers the proxy's challenge
-for the page request; Chromium then remembers the credentials for that session, so the page's
-other requests need no further handling.
+Authentication needs no extension. Through the relay, the login goes with every request
+before the proxy asks for it; without it (`configure(proxy_relay=False)`, and by default on
+Windows and macOS), leanpage answers the proxy's challenge for the page request and Chromium
+then remembers the credentials for that session, so the page's other requests need no
+further handling.
+
+## A proxy far away
+
+A proxy 50 to 200 ms away costs a round trip to it for every step a new browser context
+takes: the connection, the tunnel (`CONNECT`), TLS with the site, the request. Chromium sends
+an HTTP proxy's login only once the proxy has asked for it with a 407, a round trip more for
+every new context, and two when the proxy closes the connection as it asks, as many do. A
+proxy checker opens a context for every proxy, so it pays this on every check.
+
+`leanpage.configure(proxy_relay=True)`, the default on Linux, sends HTTP proxies with a login
+through the relay on 127.0.0.1. Chromium speaks HTTP to it, and every request goes on as
+Chromium sent it, with the login added where Chromium puts it after a 407: the proxy never
+has to ask. While the context and its tab are made (and the proxy's place is looked up, with
+`timezone="auto"`), the relay already connects to the proxy and asks it for the tunnel to the
+first page's site, so that page waits for neither; TLS is still Chromium's own. A proxy that
+cannot be reached, refuses the login or refuses the tunnel is known then: the request raises
+`ProxyError` before the page loads, and the context goes, instead of Chromium making a page
+of the error.
+
+What the proxy sees: one `CONNECT` instead of a refused one and a second, with the same
+headers in the same order, and with the User-Agent of the page instead of Chromium's own,
+which names a headless browser. A request for an `http://` page stays one in absolute form,
+as Chromium sends it. A proxy that wants another kind of login than Basic (Digest, NTLM) is
+answered by Chromium through the relay, as without it. The site sees nothing different; its
+connection opens a moment before Chromium's TLS starts in it, at most 5 seconds, after which a
+tunnel nobody took is closed. The relay costs Python CPU, about 3 ms a check on the checker in
+[scaling.md](scaling.md), most of it for each connection it makes, and on Windows and macOS it
+cannot tell whose a connection is: there any program on the machine could use the proxy's
+login through it while the session is open, which is why it is off there by default.
+`LEANPAGE_PROXY_RELAY=0` or `1` sets it for the process.
+
+On that checker, with the proxy 150 ms away and 30 checks in flight, the median check went
+from 2.99 to 3.45 s down to 2.72 to 2.85 s, and checks a second from 8.5 to 9.8 up to 9.9 to
+10.7, over four runs each; 50 ms away, where the one browser's core was the limit, from 13.5
+to 14.6 to 14.6 to 15.2. A dead proxy took 6 ms of CPU and 73 ms instead of 132 to 136 ms and
+1.2 s; a refused login 74 ms of CPU and 1.0 s instead of 95 to 97 ms and 1.2 to 1.4 s.
 
 ## DNS servers of your own
 

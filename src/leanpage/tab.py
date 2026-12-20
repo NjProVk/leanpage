@@ -132,19 +132,34 @@ _SNAPSHOT = """(() => {
     return copy.documentElement.outerHTML;
   };
   const d = document, type = d.contentType || '';
-  const xml = d.getElementById('webkit-xml-viewer-source-xml');
-  let text;
-  if (xml) text = xml.innerHTML;
-  else if (!/html|xml/.test(type))
-    text = (d.querySelector('pre') || d.body || d.documentElement || {}).textContent || '';
-  else text = (d.doctype ? new XMLSerializer().serializeToString(d.doctype) + '\\n' : '')
-    + (d.documentElement ? (SHADOW ? flat(d) : d.documentElement.outerHTML) : '');
+  const read = () => {
+    const xml = d.getElementById('webkit-xml-viewer-source-xml');
+    if (xml) return xml.innerHTML;
+    if (!/html|xml/.test(type))
+      return (d.querySelector('pre') || d.body || d.documentElement || {}).textContent || '';
+    return (d.doctype ? new XMLSerializer().serializeToString(d.doctype) + '\\n' : '')
+      + (d.documentElement ? (SHADOW ? flat(d) : d.documentElement.outerHTML) : '');
+  };
   const entry = performance.getEntriesByType('navigation')[0];
   // What came over the network, as the page counts it: the document and every file. A file
   // of another site that does not allow timing (Timing-Allow-Origin) counts 0.
   let bytes = entry ? entry.transferSize : 0;
   for (const file of performance.getEntriesByType('resource')) bytes += file.transferSize;
-  return {url: location.href, text, protocol: (entry && entry.nextHopProtocol) || '', bytes};
+  const page = {url: location.href, protocol: (entry && entry.nextHopProtocol) || '', bytes};
+  const marks = MARKS;
+  if (!marks) page.text = read();
+  else {
+    // Without the HTML: the title, and which of the block marks the start of it holds.
+    page.text = '';
+    page.title = d.title;
+    if (marks.length) {
+      const text = read(), start = text.slice(0, 200000).toLowerCase();
+      page.found = marks.filter(mark => start.includes(mark));
+      page.heading = (start.match(/<title[^>]*>([\\s\\S]*?)<\\/title/i) || [])[1] || '';
+      page.size = text.length;
+    }
+  }
+  return page;
 })()"""
 
 
@@ -279,6 +294,8 @@ class Plan:
     save_to: Any = None  # A Path: raw mode writes the body there instead of keeping it.
     init_scripts: tuple[str, ...] = ()  # Run in every document before the page's own.
     visible: bool = False  # Also read the HTML of what a visitor sees (visible.py).
+    html: bool = True  # False: a rendered page is not serialized and sent back.
+    marks: tuple[str, ...] = ()  # Without the HTML: block marks the page looks for itself.
     # A document answering with another status is read at its response, as raw mode reads
     # it: nothing rendered, nothing waited for. None: every status is rendered.
     expect_status: frozenset[int] | None = None
@@ -360,6 +377,7 @@ class Tab:
         self.protocol = ""  # What Chrome spoke to the site, once the page is read.
         self.early = False  # `stop_when` matched before the page was done.
         self.read_ahead: dict | None = None  # The page, read with `wait_for` (see `_present`).
+        self.glimpse: dict | None = None  # What a page read without its HTML saw of itself.
         self.page_bytes = 0  # What the page counts it received, when Network events are off.
         self._bytes: dict[str, int] = {}  # Network bytes per request of this page load.
         self._served: set[str] = set()  # Requests answered from the static cache.
@@ -1247,14 +1265,22 @@ class Tab:
         return reply.get("result", {}).get("value")
 
     def _snapshot_script(self) -> str:
-        return _SNAPSHOT.replace("SHADOW", "true" if self.plan.shadow_dom else "false")
+        marks = "null" if self.plan.html else json.dumps(list(self.plan.marks))
+        script = _SNAPSHOT.replace("SHADOW", "true" if self.plan.shadow_dom else "false")
+        return script.replace("MARKS", marks)
+
+    def _took(self, value: dict) -> tuple[str, str]:
+        """(url, text) of what the snapshot script answered; what it saw of the page itself,
+        when it brought no HTML, in `glimpse`."""
+        self.protocol = value.get("protocol") or ""  # "h2", "http/1.1", "h3"
+        self.page_bytes = value.get("bytes") or 0
+        self.glimpse = None if self.plan.html else value
+        return value["url"], value["text"]
 
     async def snapshot(self) -> tuple[str, str]:
         value, self.read_ahead = self.read_ahead, None
         if value is not None:  # Read already, the moment `wait_for` matched.
-            self.protocol = value.get("protocol") or ""
-            self.page_bytes = value.get("bytes") or 0
-            return value["url"], value["text"]
+            return self._took(value)
         for attempt in range(3):
             self._alive()
             try:
@@ -1267,9 +1293,7 @@ class Tab:
                 reply = {}
             value = reply.get("result", {}).get("value")
             if isinstance(value, dict):
-                self.protocol = value.get("protocol") or ""  # "h2", "http/1.1", "h3"
-                self.page_bytes = value.get("bytes") or 0
-                return value["url"], value["text"]
+                return self._took(value)
             if attempt < 2:
                 await asyncio.sleep(0.1)  # Mid-navigation; the next document is a moment away.
         raise NavigationError("The page was replaced while its content was being read")

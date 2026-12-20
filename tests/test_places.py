@@ -1,0 +1,92 @@
+"""Where a proxy sends from: kept for a while, asked once at a time by all sessions."""
+
+import asyncio
+import time
+
+import pytest
+
+import leanpage.persona as persona
+import leanpage.session as session_module
+from helpers import run
+from leanpage import AsyncSession
+
+ZONE = "Intl.DateTimeFormat().resolvedOptions().timeZone"
+
+
+def kept(service: str) -> tuple[float, dict]:
+    """(seconds left, place) of the entry asked of `service`."""
+    ((expires, place),) = [
+        held for key, held in session_module._PLACES.items() if service in key[1]
+    ]
+    return expires - time.monotonic(), place
+
+
+def test_a_place_is_kept_for_minutes_and_asked_again_after(monkeypatch):
+    monkeypatch.delenv("LEANPAGE_PLACE_TTL", raising=False)
+
+    async def scenario(origin):
+        service = origin.url("/geo")
+        monkeypatch.setenv("LEANPAGE_GEO_URL", service)
+        for _ in range(2):
+            async with AsyncSession(timezone="auto") as session:
+                seen = await session.get(origin.url("/"), mode="fast", evaluate=ZONE)
+                assert seen.result == "Asia/Tokyo"
+        assert origin.paths().count("/geo") == 1
+        left, place = kept(service)
+        assert 250 < left <= 300 and place["timezone"] == "Asia/Tokyo"
+        # A rotating gateway's next address is asked about once the place has expired.
+        for key, (_, known) in tuple(session_module._PLACES.items()):
+            if service in key[1]:
+                session_module._PLACES[key] = (time.monotonic() - 1, known)
+        async with AsyncSession(timezone="auto") as session:
+            await session.get(origin.url("/"), mode="fast", evaluate=ZONE)
+        assert origin.paths().count("/geo") == 2
+
+    run(scenario)
+
+
+def test_a_lookup_that_found_nothing_is_asked_again_sooner(monkeypatch):
+    monkeypatch.setattr(persona, "GEO_SERVICES", ())  # Only the stand-in: nothing outside.
+
+    async def scenario(origin):
+        service = origin.url("/headers")  # It answers, without a place.
+        monkeypatch.setenv("LEANPAGE_GEO_URL", service)
+        async with AsyncSession(timezone="auto") as session:
+            assert (await session.get(origin.url("/"), mode="fast")).status_code == 200
+        left, place = kept(service)
+        assert place == {} and 50 < left <= 60
+
+    run(scenario)
+
+
+def test_sessions_asking_at_once_share_one_lookup_that_a_cancel_does_not_stop(monkeypatch):
+    async def scenario(origin):
+        monkeypatch.setenv("LEANPAGE_GEO_URL", origin.url("/delay/1500/geo"))
+        async with AsyncSession() as keeper:
+            await keeper.start()  # The browser is up: the lookup is what takes the time.
+            sessions = [AsyncSession(timezone="auto") for _ in range(3)]
+            try:
+                first = asyncio.ensure_future(
+                    sessions[0].get(origin.url("/"), mode="fast", evaluate=ZONE)
+                )
+                for _ in range(300):
+                    if session_module._LOOKUPS:
+                        break
+                    await asyncio.sleep(0.01)
+                assert session_module._LOOKUPS, "the first session's lookup is under way"
+                others = [
+                    asyncio.ensure_future(s.get(origin.url("/"), mode="fast", evaluate=ZONE))
+                    for s in sessions[1:]
+                ]
+                await asyncio.sleep(0.2)
+                first.cancel()  # The session that started the lookup gives up.
+                seen = await asyncio.gather(*others)
+                assert [response.result for response in seen] == ["Asia/Tokyo"] * 2
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            finally:
+                for session in sessions:
+                    await session.close()
+        assert origin.paths().count("/delay/1500/geo") == 1
+
+    run(scenario)

@@ -118,8 +118,8 @@ class Response:
     headers      its response headers, names in lower case
     title        the document's <title>, or None (also for JSON and in status mode)
     text         fast and full mode: the document after its scripts ran (JSON and plain text
-                 as they were sent). Raw mode: the body the server sent, decoded.
-                 Status mode: empty.
+                 as they were sent); empty with html=False. Raw mode: the body the server
+                 sent, decoded. Status mode: empty.
     content      raw mode: the exact bytes the server sent; status mode: empty.
                  Otherwise `text` as UTF-8.
     encoding     the encoding of `content`
@@ -154,6 +154,8 @@ class Response:
     __slots__ = (
         "_body",
         "_reason",
+        "_seen",
+        "_title",
         "_tree",
         "_visible",
         "attempts",
@@ -215,6 +217,8 @@ class Response:
         self.blocked: str | None = None
         self._body = body
         self._reason = reason
+        self._title: str | None = None  # The page's own, when it came without its HTML.
+        self._seen = None  # What such a page found of the block marks (blocks.Seen).
         self._tree = None
         self.visible_html: str | None = None
         self._visible = False  # The request asked for visible=True: markdown() follows it.
@@ -262,6 +266,8 @@ class Response:
     @property
     def title(self) -> str | None:
         """The page's <title>, as a browser tab shows it; None when there is none."""
+        if self._title is not None:
+            return self._title
         return title_of(self.text, self.content_type)
 
     @property

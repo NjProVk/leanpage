@@ -114,7 +114,7 @@ Session(
 | `seed` | Makes the generated profile reproducible. |
 | `timezone` | The timezone pages report, such as `"Europe/Berlin"`. `"auto"`: the timezone of the address the proxy sends from. See [Privacy](#privacy). |
 | `locale` | The language pages report and ask for, such as `"de-DE"`. `"auto"`: the language of the country the proxy sends from. |
-| `geo` | `"auto"`: timezone, language and `navigator.geolocation` of where each proxy sends from, asked once per proxy. Options given explicitly win. See [Privacy](#privacy). |
+| `geo` | `"auto"`: timezone, language and `navigator.geolocation` of where each proxy sends from, asked once per proxy for 5 minutes. Options given explicitly win. See [Privacy](#privacy). |
 | `state` | A JSON file for cookies and the localStorage of the sites the session read: read when the session starts, written when it closes (and by `save_state()`). A login survives restarts of your program. See [Keeping a login](#keeping-a-login). |
 | `debug_dir` | A folder for evidence of what went wrong. See [Evidence of failures](#evidence-of-failures). Environment: `LEANPAGE_DEBUG_DIR`. |
 | `dev_cache`, `dev_cache_ttl` | A folder that keeps GET responses while you write a parser. See [A cache for development](#a-cache-for-development). |
@@ -125,6 +125,7 @@ Session(
 | `humanize` | `True`: pages from `open()` get a person's mouse paths and typing (see [pages.md](pages.md#like-a-person-humanize)), and every page `get()` renders is looked around with the mouse and the wheel before it is read. See [Looking around first](#looking-around-first). |
 | `shadow_dom` | `True`: every rendered page is read with its open shadow roots. See [Shadow DOM, scrolling, phones](#shadow-dom-scrolling-phones). |
 | `visible` | `True`: every request also reads only what a visitor sees. See [What a visitor sees](#what-a-visitor-sees). |
+| `html` | `False`: rendered pages come back without their HTML. See [Checks without the HTML](#checks-without-the-html). |
 | `expect_status` | A status code, or several, for every request: an answer with another one is read at once, unrendered. See [Waiting](#waiting). |
 | `mobile` | `True`: Chrome on an Android phone: its screen, touch, User-Agent and client hints. Not with `mode="http"`. |
 | `geolocation` | `(latitude, longitude)` that `navigator.geolocation` answers with, the permission given. `"auto"`: where the proxy sends from. |
@@ -164,6 +165,7 @@ response = session.request("GET", url, ...)
 | `humanize` | Look around the page with the mouse and the wheel before reading it, or not, whatever the session says. See [Looking around first](#looking-around-first). |
 | `shadow_dom` | `True`: open shadow roots go into the HTML in their hosts' place, slots filled. See [Shadow DOM, scrolling, phones](#shadow-dom-scrolling-phones). |
 | `visible` | `True`: `markdown()` gives only what a visitor sees, and in fast and full mode `response.visible_html` holds it. See [What a visitor sees](#what-a-visitor-sees). |
+| `html` | `False`: in fast and full mode the page comes back without its HTML (`text` is empty). Status, url, headers, title, `extract`, `evaluate` and `detect_blocks` are read inside the page. See [Checks without the HTML](#checks-without-the-html). |
 | `scroll` | `"end"`, or a number of screens to scroll down before the page is read. |
 | `collect` | A CSS selector: the HTML of what it matches at every screen, once each, in `response.collected`. |
 
@@ -389,7 +391,27 @@ Only marks a protection puts on its own answers count, or marks together with a 
 status: sites behind DataDome or Imperva carry their scripts on every page, and a login form
 may have a captcha. Detection can still miss a block or take an odd page for one, which is
 why it is off by default. `leanpage.blocks.detect(status, headers, text, url)` is the check
-itself, for your own responses.
+itself, for your own responses. With `html=False` the page looks for the same marks in
+itself and the verdict is the same.
+
+### Checks without the HTML
+
+```python
+response = session.get(url, wait_for="#search", html=False, extract={"title": "title"})
+response.status_code, response.url, response.title, response.blocked, response.data
+```
+
+A check that needs the status, the final address, the headers, the title, what `extract` and
+`evaluate` read and whether a protection answered does not need the page's HTML. With
+`html=False` it is not serialized in the page, sent over DevTools and decoded here: on a
+0.83 MB page shaped like a search result, reading it back took 11.5 to 12.3 ms, 6.5 to 7 ms
+of the renderer's CPU and 1.1 to 1.3 ms of Python's; without the HTML 0.5 ms, and 3.5 to
+3.7 ms when `detect_blocks` has the page look for its marks, which needs its HTML in the page.
+The page itself costs far more (160 to 170 ms of the renderer's CPU there), so a whole check
+gained little: 1.3 and 1.9 ms of Python's CPU in two runs. `response.text` is empty and the
+parsing helpers find nothing; a function given as `detect_blocks` gets the response without
+its text. Raw, status and http mode bring the body as always. `Session(html=False)` for every
+request.
 
 A function instead of `True` keeps those checks and adds your own, for a refusal only your
 site shows, such as a page that answers 200 and says "Access denied":
@@ -753,8 +775,12 @@ mode asks. `LEANPAGE_GEO_URL` puts a service of your own first, asked alone; it 
 JSON with a `timezone` field, and may add a `country` (two letters) and `loc`
 (`"52.52,13.40"`) or `latitude` and `longitude`.
 
-The answer is kept for the whole process: a session opened later for the same proxy does not
-ask again. Still, a program that opens a new session for every proxy, as a proxy checker
+The answer is kept for the whole process for 5 minutes (`LEANPAGE_PLACE_TTL`, in seconds; 0
+asks every time), a minute when no service named a place: a session opened meanwhile for
+the same proxy does not ask again, and a gateway that moves to another exit address under
+one URL, as rotating ones do every few minutes, gets its new place within that time. Sessions
+that ask about the same proxy at once share one question, which goes on when one of them is
+cancelled. Still, a program that opens a new session for every proxy, as a proxy checker
 does, pays for one question per proxy before its first page. When every service failed
 because of the proxy itself (it refused, or could not be reached), the request raises
 `ProxyError` at once. If none answers otherwise, pages keep the browser's own values and a
