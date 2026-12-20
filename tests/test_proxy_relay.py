@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import os
 import socket
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -212,6 +213,23 @@ def test_a_tunnel_passes_bytes_both_ways_and_what_came_before_it():
         await asyncio.wait_for(tunnel, 5)
         assert await asyncio.wait_for(client[0].read(), 5) == b""
         client[1].close()
+        # A far side that ended, or was reset, before the tunnel stood.
+        for reset in (False, True):
+            client = await asyncio.open_connection("127.0.0.1", port)
+            near = await accepted.get()
+            far = await asyncio.open_connection("127.0.0.1", port)
+            site = await accepted.get()
+            if reset:
+                linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
+                site[1].get_extra_info("socket").setsockopt(
+                    socket.SOL_SOCKET, socket.SO_LINGER, linger
+                )
+            site[1].transport.abort()
+            await asyncio.sleep(0.1)
+            tunnel = asyncio.ensure_future(relay_module._tunnel(near, far))
+            assert await asyncio.wait_for(client[0].read(), 5) == b""
+            client[1].close()  # An end passes on and waits for the other one; a reset does not.
+            await asyncio.wait_for(tunnel, 5)
         server.close()
 
     asyncio.run(scenario())

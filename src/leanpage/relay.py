@@ -1012,7 +1012,9 @@ async def _tunnel(one, other) -> None:
             splice.peer.write(held)
         if reader.at_eof() or getattr(reader, "_eof", False):
             splice.eof_received()
-        elif not transport.is_closing() and not transport.is_reading():
+        elif transport.is_closing() or reader.exception() is not None:
+            splice.connection_lost(None)  # Gone already: its stream heard it, not this.
+        elif not transport.is_reading():
             transport.resume_reading()
     await asyncio.gather(*ends)
 
