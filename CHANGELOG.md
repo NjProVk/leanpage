@@ -121,6 +121,9 @@
 
 ### Fixed
 
+- A raw or status read's tab, which has no window, kept running with its renderer process
+  after its session closed: disposing a context closes only the tabs in a window. Such tabs
+  are closed with their session again.
 - spare_contexts made their tab with the Network domain on, which a fresh context does not
   need.
 - A page whose site asks for a login (401 with `WWW-Authenticate`) failed in fast and full
