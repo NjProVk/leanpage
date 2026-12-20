@@ -4,6 +4,18 @@
 
 ### Added
 
+- `geo` takes a function of the proxy (a `leanpage.proxy.Proxy`, None for a direct
+  connection) that gives its place, a dict with `timezone`, `country` and `latitude` and
+  `longitude`, from a database of your own (GeoLite2 City, DB-IP's City Lite through the
+  optional `maxminddb`; a recipe in docs/sessions.md). None, or an answer without a timezone,
+  leaves it to the services. A plain function runs in a thread, a coroutine function is
+  awaited; answers are kept as the services' are. It holds only for proxies that send from
+  their own address, not for gateways and residential proxies. On the checker of
+  docs/scaling.md, 150 ms from its proxy, over HTTP/2: with 4 checks in flight the median
+  check went from 1.42 to 1.08 s, 2.8 to 3.7 checks a second, 164 to 145 ms of CPU each (a
+  tunnel and a TLS handshake fewer); with 30 in flight 13.6 and 13.4 checks a second with
+  the services, 14.5 and 14.3 with a function; with 8 tabs, where they were the limit, 8.0
+  and 8.3.
 - `response.timings` has `place`, the seconds a request waited for its proxy's place
   (`timezone`, `locale` or `geo` set to `"auto"`), and `context`, those it took to get its
   browser context. `tab` no longer counts the wait for the place.
@@ -32,6 +44,16 @@
 
 ### Changed
 
+- The relay opens the tunnel to a new context's first page earlier: beside the proxy's place
+  lookup when a tab is free, and, when the request waits for a tab, about a second before
+  its turn, judged by how fast tabs came free lately; before, only once the request had its
+  tab. With 8 tabs and 30 checks in flight 150 ms from the proxy, where the place is looked up
+  before the tab: over HTTP/2 7.1, 7.3 and 7.1 checks a second before, 7.6, 8.3 and 8.3 after,
+  the median check 3.91, 3.84 and 3.92 s before, 3.58, 3.32 and 3.27 s after, the navigation
+  548, 550 and 542 ms before, 328, 321 and 319 ms after; over HTTP/1.1 5.9 and 5.9 before,
+  5.7 and 6.2 after. With tabs to spare, where the tunnel already opened beside the lookup,
+  no difference (HTTP/2: 13.7 and 13.7 before, 14.6 and 12.8 after). No tunnel was left
+  unused: 2.00 tunnels a check over HTTP/2 before and after.
 - On Linux an HTTP proxy with a login goes through leanpage's relay
   (`configure(proxy_relay=...)`, `LEANPAGE_PROXY_RELAY`; off by default on Windows and
   macOS, where the relay cannot tell whose a connection is). The login goes with every
@@ -56,7 +78,15 @@
   95.3 and 96.9 ms, 1.17 and 1.35 s before; 74.0 and 73.5 ms, 0.97 and 1.04 s after. The relay
   costs Python CPU: 3 to 5 ms more a check (12.2 to 14.5 ms against 7.8 to 9.6), about 3 ms
   once its tunnels were joined at the transports (11.5 and 11.7 ms), most of it for each
-  connection: through it a 0.83 MB page cost 2.1 ms more.
+  connection: through it a 0.83 MB page cost 2.1 ms more. Those runs used a stand-in site
+  whose certificate Chromium did not trust: it gave up every first TLS handshake and made
+  a new tunnel for a second one, which also used up the tunnel opened ahead. With the
+  certificate trusted, as a real site's is, 30 in flight, 150 ms away, two rounds, keeping
+  and closing the connection after the 407: over HTTP/1.1 11.4, 10.3, 10.4 and 9.6 checks a
+  second before, 13.9, 13.8, 12.4 and 11.2 after, the median check 2.58, 2.89, 2.84 and
+  3.08 s before, 2.11, 2.13, 2.41 and 2.76 s after; over HTTP/2 11.4, 11.0, 11.5 and 9.9
+  before, 15.4, 14.1, 13.6 and 12.9 after, 2.56, 2.71, 2.60 and 2.99 s before, 1.89, 2.15,
+  2.21 and 2.25 s after. The navigation took 818 to 1019 ms before and 361 to 407 ms after.
 - The relay joins a tunnel's two connections at their transports: what one receives is
   written to the other as it arrives, with no task switch for each piece. On the checker
   above, 50 ms away, 13.0 and 13.4 ms of Python's CPU a check before, 11.7 and 11.5 after.
