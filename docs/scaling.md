@@ -228,6 +228,25 @@ event, where a blocked one fails. A session that later needs images (full mode, 
 a PDF, `visible`, `scroll`, `open()`) moves once to an ordinary browser, its cookies carried
 over; with such sessions there are two browsers.
 
+A proxy far from the server costs a round trip for each step of a check: at a fixed number
+of checks in flight, every round trip saved is throughput. On Linux an HTTP proxy's login
+goes through leanpage's relay, which sends it before the proxy asks and opens the tunnel to
+the page while the context and the tab are made (`proxy_relay`, see
+[proxies.md](proxies.md#a-proxy-far-away)). The checker above with the proxy 150 ms away
+instead of the page, 30 in flight:
+
+| Version | Checks per second | Median check |
+| --- | --- | --- |
+| without the relay | 8.5 to 9.8 | 2.99 to 3.45 s |
+| with it | 9.9 to 10.7 | 2.72 to 2.85 s |
+| curl_cffi | 46.4 | 0.61 s |
+
+Four runs each, half of them with a proxy that closes the connection after asking for the
+login. A check still costs about 15 round trips there: the location lookup, the tunnel, TLS,
+the page, and its files over more connections. `html=False` leaves out reading the page's HTML
+back, for checks that need its status, title, `extract`, `evaluate` or `detect_blocks` only
+(see [sessions.md](sessions.md#checks-without-the-html)).
+
 `LEANPAGE_EXPERIMENTAL_SPREAD=1` turns on `browsers="auto"`, `linger=5` and `imageless`
 together, to try on a server; whatever is set explicitly wins.
 
