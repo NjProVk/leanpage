@@ -408,9 +408,9 @@ A check that needs the status, the final address, the headers, the title, what `
 of the renderer's CPU and 1.1 to 1.3 ms of Python's; without the HTML 0.5 ms, and 3.5 to
 3.7 ms when `detect_blocks` has the page look for its marks, which needs its HTML in the page.
 The page itself costs far more (160 to 170 ms of the renderer's CPU there), so a whole check
-gained little: 1.3 and 1.9 ms of Python's CPU in two runs. `response.text` is empty and the parsing
-helpers find nothing; a function given as `detect_blocks` gets the response without its
-text. Raw, status and http mode bring the body as always. `Session(html=False)` for every
+gained little: 1.3 and 1.9 ms of Python's CPU in two runs. `response.text` is empty and the
+parsing helpers find nothing; a function given as `detect_blocks` gets the response without
+its text. Raw, status and http mode bring the body as always. `Session(html=False)` for every
 request.
 
 A function instead of `True` keeps those checks and adds your own, for a refusal only your

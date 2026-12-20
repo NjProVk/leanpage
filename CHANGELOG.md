@@ -68,10 +68,10 @@
   for every request are not sent; addresses to block stop in Fetch, only when the page asks
   for one. Its `transferred` is then the page's own count (each file's body plus 300 bytes of
   headers, 0 for a file of another site that does not allow timing); a session with
-  `max_bytes` or a static cache still counts exactly. No empty list of blocked addresses is sent, disposing a
-  context closes its tabs without a command each, and `wait_for` reads the page in the same
-  call. On the proxy checker of docs/scaling.md a check took 3 to 6.5% less CPU over three
-  runs (about 138 to 132 ms).
+  `max_bytes` or a static cache still counts exactly. No empty list of blocked addresses is
+  sent, disposing a context closes its tabs without a command each, and `wait_for` reads the
+  page in the same call. On the proxy checker of docs/scaling.md a check took 3 to 6.5% less
+  CPU over three runs (about 138 to 132 ms).
 - `timezone`, `locale` and `geo` set to `"auto"`: the location service is asked while the
   context and the tab are made, when free tabs outnumber the requests about to want one;
   otherwise first, as before. It is asked without the session's browser context, so the
