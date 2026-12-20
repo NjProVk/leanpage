@@ -4,8 +4,10 @@ import asyncio
 
 import pytest
 
+import leanpage
 from helpers import TEMP, Served, run
 from leanpage import AsyncSession, LeanpageError, Session
+from leanpage import engine as engine_module
 from servers import AuthProxy
 
 
@@ -133,17 +135,31 @@ def test_session_pages_show_what_a_site_that_asks_for_a_login_sent():
                 shown = await page.snapshot()
                 assert shown.status_code == 401 and "Sign in first" in shown.text
                 assert origin.paths().count("/login") == 3, "now shown the first time"
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("relay", [False, True])
+def test_a_proxy_login_is_given_and_a_sites_is_not(relay):
+    async def scenario(origin):
         proxy = await AuthProxy({"anna": "pw"}).start()
         try:  # The proxy's request for a login gets its credentials, the site's does not.
             async with AsyncSession(proxy=proxy.url("anna")) as session:
                 async with await session.open(origin.url("/login")) as page:
                     shown = await page.snapshot()
                     assert shown.status_code == 401 and "Sign in first" in shown.text
-            assert proxy.challenges and proxy.served
+            assert proxy.served
+            # Chromium answers the proxy when it asks; the relay logs in before it can.
+            assert bool(proxy.challenges) is not relay
         finally:
             await proxy.close()
 
-    run(scenario)
+    saved = engine_module.options()
+    leanpage.configure(proxy_relay=relay)
+    try:
+        run(scenario)
+    finally:
+        engine_module._options = saved
 
 
 def test_browser_pages_show_what_a_site_that_asks_for_a_login_sent():

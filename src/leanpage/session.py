@@ -16,6 +16,7 @@ session closes.
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import itertools
 import json as json_module
@@ -57,7 +58,8 @@ from .picture import pdf as pdf_params
 from .picture import shot
 from .proxy import Proxy
 from .proxypool import ProxyPool
-from .relay import Relay, Resolver
+from .relay import Relay, RelayError, Resolver
+from .relay import key as relay_key
 from .relay import needed as relay_needed
 from .response import Response, decode
 from .retry import RateLimit, Retry, is_transient
@@ -305,6 +307,43 @@ def _retrieved(future: asyncio.Future) -> None:
     """Take a background future's error: it is raised to whoever awaits it, if anyone."""
     if not future.cancelled():
         future.exception()
+
+
+def _connect_agent(plan: Plan, identity: dict | None) -> str | None:
+    """The User-Agent the page's requests carry, for a CONNECT the relay sends: Chromium's
+    own names the headless browser."""
+    given = plan.headers.get("user-agent") if plan.headers else None
+    if given:
+        return given[1]
+    if identity and plan.mobile:
+        identity = as_phone(identity) or identity
+    return (identity or {}).get("userAgent") or None
+
+
+def _target_of(url: str) -> tuple[str, int] | None:
+    parts = urlsplit(url)
+    try:
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return None
+    return relay_key(parts.hostname or "", port)
+
+
+def _proxy_failure(error, url: str) -> ProxyError | None:
+    """The ProxyError for a connection the relay could not make, named as Chromium names
+    the same failure without the relay; None for a proxy that asks for a login other than
+    Basic, which Chromium answers itself."""
+    if not isinstance(error, RelayError):
+        return ProxyError(f"net::ERR_PROXY_CONNECTION_FAILED for {url}: {error!r}")
+    if not error.reached:
+        return ProxyError(f"net::ERR_PROXY_CONNECTION_FAILED for {url}: {error}")
+    if error.status == 407:
+        if not error.login:
+            return None
+        return ProxyError(f"The proxy rejected the credentials (407) for {url}")
+    if error.status:
+        return ProxyError(f"net::ERR_TUNNEL_CONNECTION_FAILED for {url}: {error}")
+    return ProxyError(f"net::ERR_SOCKS_CONNECTION_FAILED for {url}: {error}")
 
 
 def _relayable(proxy: Proxy | None) -> bool:
@@ -635,6 +674,9 @@ class AsyncSession:
         self._resolver = Resolver(dns) if dns else None
         # Relays on 127.0.0.1 for what Chromium cannot do with a proxy itself, per proxy.
         self._relays: dict[Proxy | None, Relay] = {}
+        # Tunnels opened ahead for a new context's first page, by context, until that page
+        # is under way: a refusal found there ends the request before Chromium tries.
+        self._aheads: dict[str, asyncio.Future] = {}
         # Responses and the bytes they brought: in all, per mode and per proxy.
         self._traffic: dict = {"requests": 0, "received": 0, "modes": Counter(), "proxies": {}}
         self._auto_zone = any(self._auto_place.values())  # Something is asked per proxy.
@@ -679,19 +721,74 @@ class AsyncSession:
 
     def _relayed(self, proxy: Proxy | None, since: float, error, url: str):
         """The error Chromium would give without the relay, for a failure through it: a
-        name the session's DNS servers do not know, or a direct connection that failed."""
+        name the session's DNS servers do not know, a direct connection that failed, or
+        what the proxy refused."""
         relay = self._relays.get(proxy)
-        if relay is None or "SOCKS" not in str(error).upper():
+        if relay is None:
             return None
-        names = [name for name, when in relay.unresolved.items() if when >= since]
-        if names:
-            return NavigationError(
-                f"net::ERR_NAME_NOT_RESOLVED for {url}: the DNS servers given do not know "
-                f"{names[-1]}"
-            )
-        if proxy is None:
-            return NavigationError(f"net::ERR_CONNECTION_FAILED for {url}")
-        return None
+        if "SOCKS" in str(error).upper():
+            names = [name for name, when in relay.unresolved.items() if when >= since]
+            if names:
+                return NavigationError(
+                    f"net::ERR_NAME_NOT_RESOLVED for {url}: the DNS servers given do not "
+                    f"know {names[-1]}"
+                )
+            if proxy is None:
+                return NavigationError(f"net::ERR_CONNECTION_FAILED for {url}")
+        failure = relay.failure
+        if proxy is None or failure is None or failure[0] < since:
+            return None
+        refusal = failure[1]
+        if refusal.reached and not refusal.login and refusal.target != _target_of(url):
+            return None  # Another site's connection, not this page's.
+        return _proxy_failure(refusal, url)
+
+    def _refused_ahead(self, engine: Engine, cdp, proxy: Proxy | None, context: str, url: str):
+        """Raise the proxy's refusal of the tunnel opened ahead for this page, if it has
+        come: the context goes, and Chromium never tries what the proxy has just refused."""
+        ahead = self._aheads.get(context)
+        if ahead is None or not ahead.done():
+            return
+        failure = None if ahead.cancelled() else ahead.exception()
+        error = _proxy_failure(failure, url) if failure is not None else None
+        if error is None:  # Open; or another kind of login, which Chromium gives when asked.
+            return
+        del self._aheads[context]
+        relay = self._relays.get(proxy)
+        if relay is not None:
+            relay.discard(ahead)  # A retry asks the proxy again.
+        if self._contexts.get(proxy) == context:
+            del self._contexts[proxy]
+            self._dispose(engine, cdp, context)
+        raise error
+
+    def _ahead(self, engine: Engine, proxy: Proxy | None, plan: Plan | None):
+        """The tunnel to `plan`'s site through the relay of `proxy`, opened now for a new
+        context's first page; None where there is none to open."""
+        relay = self._relays.get(proxy)
+        if proxy is None or plan is None or relay is None or relay.upstream is None:
+            return None
+        if not engine.options.proxy_relay:
+            return None
+        parts = urlsplit(plan.url)
+        try:
+            host, port = parts.hostname, parts.port or 443
+        except ValueError:
+            return None
+        if parts.scheme != "https" or not host:
+            return None  # An http:// address may turn into https:// on the way.
+        known = engine._identity
+        if known is not None and known.done() and not known.cancelled() and not known.exception():
+            relay.agent = _connect_agent(plan, known.result())
+            return relay.ahead(host, port)
+
+        async def opened():  # The browser is still starting: its User-Agent first.
+            relay.agent = _connect_agent(plan, await engine.identity())
+            return await relay.ahead(host, port)
+
+        task = asyncio.ensure_future(opened())
+        task.add_done_callback(_retrieved)
+        return task
 
     async def _relay(self, proxy: Proxy | None) -> Relay:
         relay = self._relays.get(proxy)
@@ -703,7 +800,8 @@ class AsyncSession:
 
     async def _server_for(self, proxy: Proxy | None) -> str | None:
         """The proxy Chromium is given: the real one, or the relay that does for it what
-        Chromium cannot (a SOCKS login, SOCKS4a, the caller's DNS)."""
+        Chromium cannot (a SOCKS login, SOCKS4a, the caller's DNS) or does a round trip
+        later (an HTTP proxy's login, which Chromium sends only once the proxy asks)."""
         if relay_needed(proxy, self._resolver):
             if self._attach().options.browser_url:
                 raise LeanpageError(
@@ -711,6 +809,15 @@ class AsyncSession:
                     "machine, which a browser elsewhere (browser_url) cannot reach"
                 )
             return (await self._relay(proxy)).address
+        options = self._attach().options
+        if (
+            options.proxy_relay
+            and proxy is not None
+            and proxy.scheme == "http"
+            and proxy.username is not None
+            and not options.browser_url
+        ):
+            return (await self._relay(proxy)).http_address
         return proxy.server if proxy else None
 
     async def _curl_route(self, proxy: Proxy | None) -> str | None:
@@ -720,9 +827,12 @@ class AsyncSession:
             return (await self._relay(proxy)).address.replace("socks5://", "socks5h://", 1)
         return proxy.curl if proxy else None
 
-    async def _context(self, engine: Engine, cdp, proxy: Proxy | None, spare=False) -> str:
+    async def _context(
+        self, engine: Engine, cdp, proxy: Proxy | None, spare=False, plan: Plan | None = None
+    ) -> str:
         """The browser context of `proxy`; a new one is taken from the engine's spares when
-        `spare` allows (a rendered page: a status or raw read is cheaper without a window)."""
+        `spare` allows (a rendered page: a status or raw read is cheaper without a window).
+        The tunnel to `plan`'s site opens while a new one is made."""
         if self._bound != engine.generation:
             self._contexts.clear()  # They died with the Chromium that held them.
             self._bound = engine.generation
@@ -742,6 +852,9 @@ class AsyncSession:
                 relay, context, tab = ready_made
                 relay.upstream, relay.resolver = proxy, self._resolver
                 self._relays[proxy] = relay
+                ahead = self._ahead(engine, proxy, plan)
+                if ahead is not None:
+                    self._aheads[context] = ahead
                 self._ready_made.add(context)
                 tab.owner, tab.proxy, tab.key, tab.relayed = self, proxy, (id(self), proxy), True
                 engine.adopt(tab)
@@ -750,6 +863,7 @@ class AsyncSession:
                 server = await self._server_for(proxy)
                 if server:
                     params |= {"proxyServer": server, "proxyBypassList": "<-loopback>"}
+                ahead = self._ahead(engine, proxy, plan)
                 created = await create(
                     cdp,
                     "Target.createBrowserContext",
@@ -760,6 +874,8 @@ class AsyncSession:
                     ),
                 )
                 context = created["browserContextId"]
+                if ahead is not None:
+                    self._aheads[context] = ahead
                 setup.append(
                     cdp.send(
                         "Browser.setDownloadBehavior",
@@ -829,6 +945,7 @@ class AsyncSession:
                 self._dispose(engine, cdp, self._contexts.pop(proxy))
 
     def _dispose(self, engine: Engine, cdp, context: str) -> None:
+        self._aheads.pop(context, None)
         self._seeded = {seeded for seeded in self._seeded if seeded[0] != context}
         self._used.discard(context)
         self._ready_made.discard(context)
@@ -1257,9 +1374,12 @@ class AsyncSession:
         self._busy[proxy] += 1
         try:
             cdp = await engine.connect()
-            context = await self._context(engine, cdp, proxy, spare=plan.mode not in EARLY)
+            context = await self._context(
+                engine, cdp, proxy, spare=plan.mode not in EARLY, plan=plan
+            )
             self._http.hold(context)
             held = context
+            self._refused_ahead(engine, cdp, proxy, context, plan.url)
             cookies = self._cookies_for(plan, context)
             if cookies:
                 await cdp.send(
@@ -1293,6 +1413,9 @@ class AsyncSession:
                     loop_clock = asyncio.get_running_loop().time
                     before = loop_clock()
                     identity = await engine.identity()
+                    relay = self._relays.get(proxy)
+                    if relay is not None:
+                        relay.agent = _connect_agent(plan, identity)
                     if placing is not None:  # As before, the lookup uses no request time.
                         plan = await placing
                     budget.reschedule(budget.when() + (loop_clock() - before))
@@ -1301,6 +1424,7 @@ class AsyncSession:
                         await self._dress_workers(engine, tab.session, tab.target, plan.persona)
                         tab.workers_dressed = True
                     await self._context_ready(engine, cdp, proxy, context)
+                    self._refused_ahead(engine, cdp, proxy, context, plan.url)
                     timings["tab"], mark = clock() - mark, clock()
                     await tab.navigate()
                     timings["navigate"], mark = clock() - mark, clock()
@@ -1417,6 +1541,7 @@ class AsyncSession:
             self._busy[proxy] -= 1
             if held is not None:
                 self._http.release(held)
+                self._aheads.pop(held, None)
             if tab is None:
                 engine.slots.release()
             else:

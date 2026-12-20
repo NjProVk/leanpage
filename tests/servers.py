@@ -4,7 +4,9 @@ import asyncio
 import base64
 import contextlib
 import gzip
+import hashlib
 import json
+import re
 import shutil
 import ssl
 import subprocess
@@ -740,11 +742,66 @@ fetch('/api/meta', {method: 'POST', body: '{}'})
         return _response(404, b"<html><body>no such sitemap</body></html>", [])
 
 
-class AuthProxy:
-    """HTTP proxy with Basic auth; tags plain-HTTP requests with the authenticated user."""
+class _Late:
+    """A writer whose bytes arrive `delay` seconds late and in order: latency, as of a proxy
+    far away, not a narrow link. The first bytes come one more `delay` later, for the TCP
+    handshake a real connection would have needed first."""
 
-    def __init__(self, users: dict[str, str]):
+    def __init__(self, writer, delay: float):
+        self.writer = writer
+        self.delay = delay
+        self._extra = delay
+        self._queue: asyncio.Queue = asyncio.Queue()
+        self._task = asyncio.ensure_future(self._send())
+
+    def write(self, data: bytes) -> None:
+        due = asyncio.get_running_loop().time() + self.delay + self._extra
+        self._extra = 0.0
+        self._queue.put_nowait((due, data))
+
+    async def drain(self) -> None:
+        pass  # Queued: the latency is the only limit.
+
+    async def _send(self) -> None:
+        loop = asyncio.get_running_loop()
+        while (item := await self._queue.get())[1] is not None:
+            due, data = item
+            if due > loop.time():
+                await asyncio.sleep(due - loop.time())
+            self.writer.write(data)
+            with contextlib.suppress(ConnectionError, OSError):
+                await self.writer.drain()
+
+    async def close(self) -> None:
+        """Deliver what is queued, then close."""
+        self._queue.put_nowait((0.0, None))
+        with contextlib.suppress(Exception):
+            await self._task
+        self.writer.close()
+
+
+class AuthProxy:
+    """HTTP proxy with Basic auth; tags plain-HTTP requests with the authenticated user.
+
+    `delay`: seconds every answer takes to reach the client, as from a proxy that far away
+    (one round trip each). `close_after_challenge`: the connection closes after a 407, as
+    many proxies do, so the client logs in on a new one. `digest`: the login is Digest
+    (RFC 7616, MD5) instead. `heads` notes (loop time, method, target, header lines) of
+    every request, as it came."""
+
+    def __init__(
+        self,
+        users: dict[str, str],
+        delay: float = 0.0,
+        close_after_challenge: bool = False,
+        digest: bool = False,
+    ):
         self.users = users
+        self.delay = delay
+        self.close_after_challenge = close_after_challenge
+        self.digest = digest
+        self.heads: list[tuple[float, str, str, list[tuple[str, str]]]] = []
+        self.connections = 0
         self.challenges = 0
         self.served: list[tuple[str, str, str]] = []  # user, method, target
         self.port = 0
@@ -769,8 +826,10 @@ class AuthProxy:
             async with compat.timeout(2):
                 await self._server.wait_closed()
 
-    def _user(self, headers) -> str | None:
+    def _user(self, method: str, headers) -> str | None:
         kind, _, token = headers.get("proxy-authorization", "").partition(" ")
+        if self.digest:
+            return self._digest_user(method, kind, token)
         if kind.lower() != "basic":
             return None
         with contextlib.suppress(Exception):
@@ -779,17 +838,47 @@ class AuthProxy:
                 return user
         return None
 
-    async def _client(self, reader, writer):
+    def _digest_user(self, method: str, kind: str, token: str) -> str | None:
+        if kind.lower() != "digest":
+            return None
+        fields = {
+            name: quoted or bare
+            for name, quoted, bare in re.findall(r'(\w+)=(?:"([^"]*)"|([^\s,]*))', token)
+        }
+        user = fields.get("username", "")
+        if user not in self.users or fields.get("nonce") != "n0nce":
+            return None
+        md5 = lambda text: hashlib.md5(text.encode()).hexdigest()  # noqa: E731
+        first = md5(f"{user}:t:{self.users[user]}")
+        second = md5(f"{method}:{fields.get('uri', '')}")
+        expected = md5(
+            f"{first}:n0nce:{fields.get('nc', '')}:{fields.get('cnonce', '')}:auth:{second}"
+        )
+        return user if fields.get("response") == expected else None
+
+    def _challenge(self) -> bytes:
+        if self.digest:
+            ask = 'Digest realm="t", nonce="n0nce", qop="auth", algorithm=MD5'
+        else:
+            ask = 'Basic realm="t"'
+        return _response(407, b"", [("Proxy-Authenticate", ask)])
+
+    async def _client(self, reader, plain):
         task = asyncio.current_task()
         self._tasks.add(task)
+        self.connections += 1
+        writer = _Late(plain, self.delay) if self.delay else plain
         try:
             while request := await _read_request(reader):
                 method, target, headers, body = request
-                user = self._user(headers)
+                self.heads.append((asyncio.get_running_loop().time(), method, target, headers.lines))
+                user = self._user(method, headers)
                 if user is None:
                     self.challenges += 1
-                    writer.write(_response(407, b"", [("Proxy-Authenticate", 'Basic realm="t"')]))
+                    writer.write(self._challenge())
                     await writer.drain()
+                    if self.close_after_challenge:
+                        return
                     continue
                 self.served.append((user, method, target))
                 if method == "CONNECT":
@@ -821,7 +910,10 @@ class AuthProxy:
             pass
         finally:
             self._tasks.discard(task)
-            writer.close()
+            if writer is plain:
+                writer.close()
+            else:
+                await writer.close()
 
     @staticmethod
     def _host(name: str) -> str:
@@ -837,7 +929,9 @@ class AuthProxy:
         except (ConnectionError, OSError):
             pass
         finally:
-            writer.close()
+            closed = writer.close()  # A late writer delivers what it holds first.
+            if asyncio.iscoroutine(closed):
+                await closed
 
 
 def self_signed_certificate(directory: Path) -> tuple[str, str] | None:

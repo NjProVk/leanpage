@@ -112,6 +112,13 @@ def _env_flag(name: str) -> bool | None:
     return value not in {"0", "false", "no", "off"}
 
 
+def _default_proxy_relay() -> bool:
+    """On where the relay can tell whose a connection is (Linux): elsewhere any program on
+    the machine could use the proxy's login through it."""
+    flag = _env_flag("LEANPAGE_PROXY_RELAY")
+    return sys.platform.startswith("linux") if flag is None else flag
+
+
 def _default_ttl() -> float:
     try:
         return max(0.0, float(os.environ["LEANPAGE_TAB_TTL"]))
@@ -221,6 +228,9 @@ class Options:
     # Fast-mode sessions get a browser that never requests images or web fonts (see
     # IMAGELESS_ARGS); a session that needs them later moves to an ordinary one.
     imageless: bool = field(default_factory=lambda: _default_imageless())
+    # HTTP proxies with a login go through leanpage's relay, which logs in at once, and the
+    # relay opens the tunnel to a new context's first page ahead.
+    proxy_relay: bool = field(default_factory=_default_proxy_relay)
 
 
 _options: Options | None = None
@@ -281,6 +291,16 @@ def configure(**changes) -> None:
                 context, a window and a renderer to start. Each is used by one session only,
                 then disposed. Its traffic goes through leanpage's relay on this machine.
                 Default 0. Environment: LEANPAGE_SPARE_CONTEXTS.
+    proxy_relay True: an HTTP proxy with a login goes through leanpage's relay on this
+                machine, which sends the login with the first request (Chromium sends it
+                only once the proxy asks: a round trip more for every new context, two when
+                the proxy closes the connection as it asks), and the relay opens the tunnel
+                to a new context's first https:// page while the context and its tab are
+                made. A proxy that cannot be reached or refuses the login then ends the
+                request before the page loads. False: Chromium logs in to HTTP proxies
+                itself, and the relay (still used for a SOCKS login, SOCKS4a and dns=) opens
+                nothing ahead. Default True on Linux, where the relay turns away other
+                users' connections; False elsewhere. Environment: LEANPAGE_PROXY_RELAY.
     recycle_after   page loads after which a browser is replaced by a new one, at a moment
                 when none of its tabs is in use. Cookies are carried over. Default None: never.
                 Environment: LEANPAGE_RECYCLE_AFTER.
