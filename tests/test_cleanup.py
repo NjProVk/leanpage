@@ -25,7 +25,14 @@ from helpers import (
     settle,
     tree_alive,
 )
-from leanpage import AsyncSession, BrowserClosedError, RequestTimeout, Retry, storage
+from leanpage import (
+    AsyncSession,
+    BrowserClosedError,
+    ProtocolError,
+    RequestTimeout,
+    Retry,
+    storage,
+)
 from leanpage import engine as engine_module
 from servers import AuthProxy
 
@@ -251,6 +258,53 @@ def test_a_closed_session_leaves_no_profile_of_its_workers():
             await settle(keeper._engine)
             workers = keeper._engine.chromium.workers
             assert not workers._profiles and not workers._pages
+
+    run(scenario)
+
+
+def test_a_browser_being_stopped_is_gone_for_everyone_else():
+    # What ends while its last tab is closed must not be kept for it: a spare context would
+    # leave its relay listening for good.
+    class Browser:
+        _closed = False
+
+        async def send(self, method, params=None, session=None, timeout=None):
+            asked.set()
+            await go_on.wait()
+            return {}
+
+    asked, go_on = asyncio.Event(), asyncio.Event()
+
+    async def scenario():
+        engine = engine_module.Engine(asyncio.get_running_loop())
+        engine.cdp, engine._anchor = Browser(), "anchor"
+        stopping = asyncio.ensure_future(engine._stop())
+        await asked.wait()
+        assert engine.cdp is None and not engine.alive
+        go_on.set()
+        await stopping
+
+    asyncio.run(scenario())
+
+
+def test_a_tab_that_could_not_be_attached_to_leaves_no_target_behind(monkeypatch):
+    async def scenario(origin):
+        async with AsyncSession() as session:
+            await session.start()
+            cdp = session._engine.cdp
+            send, refused = cdp.send, []
+
+            async def once(method, params=None, session=None, timeout=None):
+                if method == "Target.attachToTarget" and not refused:
+                    refused.append(params["targetId"])
+                    raise ProtocolError(method, {"code": -32000, "message": "refused"})
+                return await send(method, params, session, timeout=timeout)
+
+            monkeypatch.setattr(cdp, "send", once)
+            assert (await session.get(origin.url("/status/200"), mode="status")).ok
+            await settle(session._engine)
+            targets = (await send("Target.getTargets"))["targetInfos"]
+            assert refused and refused[0] not in {target["targetId"] for target in targets}
 
     run(scenario)
 

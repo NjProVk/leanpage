@@ -761,6 +761,10 @@ class Engine:
             raise
 
     async def _stop(self) -> None:
+        # Gone for everyone else from here on: what ends meanwhile (a spare context made, a
+        # tab closed) finds no browser to put anything into.
+        chromium, self.chromium = self.chromium, None
+        cdp, self.cdp = self.cdp, None
         if self._reaper:
             self._reaper.cancel()
             self._reaper = None
@@ -787,16 +791,15 @@ class Engine:
             await relay.close()
         self._hidden.clear()
         anchor, self._anchor = self._anchor, None
-        if anchor is not None and self.cdp is not None and not self.cdp._closed:
+        if anchor is not None and cdp is not None and not cdp._closed:
             # A browser that runs elsewhere keeps its tabs when we go: this one is ours.
             with contextlib.suppress(LeanpageError, TimeoutError):
-                await self.cdp.send("Target.closeTarget", {"targetId": anchor}, timeout=2)
+                await cdp.send("Target.closeTarget", {"targetId": anchor}, timeout=2)
         self.memory = None
         identity, self._identity = self._identity, None
         if identity is not None and not identity.done():
             identity.cancel()  # It talks to the browser that is about to go.
             await asyncio.gather(identity, return_exceptions=True)
-        chromium, self.chromium, self.cdp = self.chromium, None, None
         if chromium:
             try:
                 await chromium.close()

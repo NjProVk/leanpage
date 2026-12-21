@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import compat, human
-from .engine import create
+from .engine import create, spawn
 from .errors import (
     BrowserClosedError,
     JavaScriptError,
@@ -485,6 +485,17 @@ class Tab:
             lambda result: ("Target.closeTarget", {"targetId": result["targetId"]}),
         )
         self.target = self.frame = created["targetId"]  # A page's main frame shares its id.
+        try:
+            await self._attach(cdp)
+        except BaseException:  # Another try makes a target of its own.
+            for remove in self._removers:
+                remove()
+            self._removers.clear()
+            if not cdp._closed:
+                spawn(cdp.send("Target.closeTarget", {"targetId": self.target}, timeout=5))
+            raise
+
+    async def _attach(self, cdp) -> None:
         attached = await cdp.send(
             "Target.attachToTarget", {"targetId": self.target, "flatten": True}
         )
