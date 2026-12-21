@@ -41,6 +41,7 @@ QUIET_ARGS = (
     "CertificateTransparencyComponentUpdater,InterestFeedContentSuggestions",
 )
 STARTUP_TIMEOUT = 60.0  # Seconds a cold Chromium start may take.
+_LONGEST_LOG = 1 << 20  # Bytes of a running browser's log.
 
 
 def _diagnosis(profile: Path) -> str:
@@ -489,7 +490,7 @@ class Chromium:
             }
             if self.font_preferences:
                 environment.update(self.font_preferences.environment(profile))
-            self._stderr = (profile / "browser.log").open("wb")
+            self._stderr = (profile / "browser.log").open("ab")  # Appended to: see _trim_log.
             self._tree = ProcessTree()
             # Popen only spawns; wait() is offloaded below. Keeping spawn atomic
             # avoids leaking a process if cancellation races a to_thread launch.
@@ -619,8 +620,16 @@ class Chromium:
 
         Blocking (it reads every member's accounts): call it off the event loop.
         """
+        self._trim_log()  # Asked for every so often while pages load: a moment for this too.
         tree = self._tree
         return tree.memory() if tree else None
+
+    def _trim_log(self) -> None:
+        """Chromium's log is read when it fails to start; after that it only grows, by a line
+        for every failed TLS handshake, and a browser may run for days."""
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            if os.fstat(self._stderr.fileno()).st_size > _LONGEST_LOG:
+                self._stderr.truncate(0)
 
     def _release_watchdog(self) -> None:
         watchdog, self._watchdog = self._watchdog, None

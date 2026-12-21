@@ -48,7 +48,7 @@ from .errors import (
 )
 from .extract import compile_spec, extract_html, typed
 from .fingerprint import Fingerprint
-from .httpmode import HttpClients
+from .httpmode import HttpClients, Store
 from .integrations.otel import traced
 from .keep import DevCache, keep_evidence, load_local, load_state, save_state
 from .mobile import PHONE_SCALE, PHONE_SIZE, as_phone, geolocation_of
@@ -838,8 +838,7 @@ class AsyncSession:
         if relay is not None:
             relay.discard(ahead)  # A retry asks the proxy again.
         if self._busy[proxy] <= 1 and self._contexts.get(proxy) == context:
-            del self._contexts[proxy]
-            self._dispose(engine, cdp, context)
+            self._drop(engine, cdp, proxy)
         raise error
 
     async def _early_tunnel(self, engine: Engine, plan: Plan, proxy: Proxy | None):
@@ -1023,7 +1022,7 @@ class AsyncSession:
                 if len(self._contexts) <= _MAX_CONTEXTS:
                     break
                 if old != proxy and not self._busy[old]:
-                    self._dispose(engine, cdp, self._contexts.pop(old))
+                    self._drop(engine, cdp, old)
             return context
 
     async def _context_ready(self, engine: Engine, cdp, proxy: Proxy | None, context: str) -> None:
@@ -1038,8 +1037,7 @@ class AsyncSession:
         error = ready.exception()
         if error is not None:
             if self._contexts.get(proxy) == context:
-                del self._contexts[proxy]
-                self._dispose(engine, cdp, context)
+                self._drop(engine, cdp, proxy)
             raise error
 
     async def _setup_done(self, context: str) -> None:
@@ -1064,7 +1062,15 @@ class AsyncSession:
         cdp = engine.cdp
         for proxy in gone:
             if proxy in self._contexts and not self._busy[proxy] and cdp is not None:
-                self._dispose(engine, cdp, self._contexts.pop(proxy))
+                self._drop(engine, cdp, proxy)
+
+    def _drop(self, engine: Engine, cdp, proxy: Proxy | None) -> None:
+        """The session is through with this proxy's context: it goes, its relay as well. A
+        request that comes back to the proxy gets new ones."""
+        self._dispose(engine, cdp, self._contexts.pop(proxy))
+        relay = self._relays.pop(proxy, None)
+        if relay is not None:
+            spawn(relay.close())
 
     def _dispose(self, engine: Engine, cdp, context: str) -> None:
         self._forget_setup(context)
@@ -1397,6 +1403,7 @@ class AsyncSession:
             if self._rate:
                 await self._rate.wait(host)
             began = time.monotonic()
+            generation = engine.generation
             try:
                 if plan.mode == "http":  # Its Accept-Language, with locale="auto".
                     located = await self._located(engine, plan, proxy)
@@ -1417,7 +1424,10 @@ class AsyncSession:
             except BrowserClosedError:
                 # Chromium itself died (crash, OOM kill). The next connect() starts a new
                 # one; a GET is safe to repeat there, anything else is the caller's call.
-                if self._closed or engine.alive or plan.method != "GET" or revived:
+                # Another request may have started it already, while this one still waited
+                # for its proxy's place, say.
+                died = not engine.alive or engine.generation != generation
+                if self._closed or not died or plan.method != "GET" or revived:
                     raise
                 revived = True
                 attempt -= 1
@@ -2193,7 +2203,8 @@ class AsyncSession:
                     self._http.forget(context)
             route = await self._curl_route(proxy)
             self._check_open()
-            response = await self._http.send(cdp, context, engine, plan, proxy, route)
+            store = Store(cdp, context, functools.partial(self._moved, engine, proxy))
+            response = await self._http.send(store, engine, plan, proxy, route)
         except (LeanpageError, TimeoutError) as error:
             if self._debug_dir:
                 await keep_evidence(self._debug_dir, plan.url, plan.mode, None, error)
@@ -2205,6 +2216,18 @@ class AsyncSession:
         if self._debug_dir and response.status_code >= 400:
             await keep_evidence(self._debug_dir, plan.url, plan.mode, None, None, response)
         return response
+
+    async def _moved(self, engine: Engine, proxy: Proxy | None, gone) -> tuple | None:
+        """The browser that came after `gone`, and this session's context for `proxy` there;
+        None when the session has closed. For a request without a tab: see httpmode.Store."""
+        if self._closed:
+            return None
+        cdp = await engine.connect()
+        if cdp is gone:
+            return None
+        context = await self._context(engine, cdp, proxy)
+        await self._context_ready(engine, cdp, proxy, context)
+        return cdp, context
 
     def _cookies_for(self, plan: Plan, context: str) -> list[dict]:
         """Cookies to set before this navigation: the session's plain ones the first time a
@@ -2593,8 +2616,11 @@ class AsyncSession:
         if engine is None:
             return
         contexts = tuple(self._contexts.values())
+        workers = engine.chromium.workers if engine.chromium is not None else None
         for context in contexts:
             self._forget_setup(context)
+            if workers is not None:
+                workers.remove_context(context)
         self._contexts.clear()
         self._seeded.clear()
         try:

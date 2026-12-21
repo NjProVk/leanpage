@@ -2,8 +2,10 @@
 
 import pytest
 
+import leanpage
 from helpers import Served, closed_port, run
 from leanpage import AsyncSession, ProxyError, ProxyPool, Session
+from leanpage import engine as engine_module
 from leanpage import session as session_module
 from leanpage.proxy import Proxy
 from servers import AuthProxy
@@ -255,3 +257,32 @@ def test_sessions_drop_the_cookies_of_replaced_identities():
             await proxy.close()
 
     run(scenario)
+
+
+def test_a_session_keeps_no_relay_of_a_proxy_it_is_through_with(monkeypatch):
+    # An HTTP proxy with a login goes through a relay, which listens on a port of its own.
+    monkeypatch.setattr(session_module, "_MAX_CONTEXTS", 2)
+    saved = engine_module.options()
+    leanpage.configure(proxy_relay=True)
+    users = {f"u{n}": "pw" for n in range(6)}
+
+    async def scenario(origin):
+        proxy = await AuthProxy(users).start()
+        try:
+            async with AsyncSession(proxy=[proxy.url(user) for user in users]) as session:
+                for _ in range(8):
+                    await session.get(origin.url("/status/200"), mode="status")
+                assert len(session._contexts) == len(session._relays) == 2
+            proxy.users = _Anyone()  # A gateway takes every identity.
+            gateway = f"http://user-{{id}}:pw@127.0.0.1:{proxy.port}"
+            async with AsyncSession(proxy=ProxyPool.sticky(gateway, size=2)) as session:
+                for _ in range(6):  # Turned away each time: a new identity takes over.
+                    await session.get(origin.url("/status/403"), mode="status")
+                assert len(session._relays) <= 2
+        finally:
+            await proxy.close()
+
+    try:
+        run(scenario)
+    finally:
+        engine_module._options = saved

@@ -237,6 +237,11 @@ def test_decoding_raw_bodies():
     russian = '<html><head><meta charset="windows-1251"></head>привет'.encode("cp1251")
     assert decode(russian, "text/html").endswith("привет")
     assert decode(b"plain", "text/html; charset=no-such-charset") == "plain"
+    # As browsers read them: Latin-1 is Windows-1252, GB2312 all of GB18030, and a byte order
+    # mark weighs more than the header.
+    assert decode("“10 €”".encode("cp1252"), "text/html; charset=ISO-8859-1") == "“10 €”"
+    assert decode("朱镕基".encode("gbk"), "text/html; charset=gb2312") == "朱镕基"
+    assert decode(b"\xef\xbb\xbf{}", "application/json; charset=utf-8") == "{}"
     assert decode(b"\xff\xfe\xfd", "application/octet-stream")  # Never raises.
 
 

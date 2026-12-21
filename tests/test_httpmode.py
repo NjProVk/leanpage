@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
+import leanpage
 from helpers import Served, closed_port, run
-from leanpage import AsyncSession, NavigationError, Session
+from leanpage import AsyncSession, NavigationError, Session, httpmode
+from leanpage import engine as engine_module
 from leanpage.httpmode import (
     _cookie_line,
     _referrer,
@@ -355,3 +357,49 @@ def test_http_mode_ignores_proxies_the_environment_names(monkeypatch):
         assert answer.status_code == 200
 
     run(scenario)
+
+
+@needs_curl
+def test_a_session_keeps_a_bounded_number_of_clients(monkeypatch):
+    monkeypatch.setattr(httpmode, "_CLIENTS_KEPT", 3)
+    users = {f"u{n}": "pw" for n in range(6)}
+
+    with Served(users=users) as (origin, proxy):
+
+        async def scenario():
+            async with AsyncSession(proxy=[proxy.url(user) for user in users]) as session:
+                for _ in range(8):  # Each proxy in turn, the first ones once more.
+                    page = await session.get(origin.url("/headers"), mode="http")
+                    assert page.status_code == 200
+                assert len(session._http._clients) == 3 and not session._http._working
+
+        asyncio.run(scenario())
+        asked = [user for user, _, target in proxy.served if target.endswith("/headers")]
+        assert len(asked) == 8 and set(asked) == set(users)
+
+
+@needs_curl
+def test_a_request_that_outlives_its_browser_keeps_its_cookies_in_the_next(monkeypatch):
+    # It holds no tab, so a browser due for replacement does not wait for it.
+    saved = engine_module.options()
+    leanpage.configure(recycle_after=2)
+
+    async def scenario(origin):
+        async with AsyncSession(retry=0) as session:
+            await session.get(origin.url("/headers"), mode="http")  # Its headers are learnt.
+            engine = session._engine
+            first = engine.generation
+            asking = asyncio.ensure_future(
+                session.get(origin.url("/delay/1500/cookie"), mode="http")
+            )
+            while engine.generation == first:
+                await session.get(origin.url("/status/200"), mode="status")
+            assert not asking.done()
+            assert (await asking).status_code == 200
+            assert [cookie["name"] for cookie in await session.get_cookies()] == ["sid"]
+        assert origin.paths().count("/delay/1500/cookie") == 1, "the site was asked once"
+
+    try:
+        run(scenario)
+    finally:
+        engine_module._options = saved

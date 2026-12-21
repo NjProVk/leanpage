@@ -25,6 +25,7 @@ import warnings
 from urllib.parse import urljoin, urlsplit
 
 from . import compat
+from .engine import spawn
 from .errors import (
     BrowserClosedError,
     LeanpageError,
@@ -39,6 +40,7 @@ log = logging.getLogger(__name__)
 NEEDED = (0, 17)  # curl_cffi with Chrome 150+ profiles: their TLS matches current Chrome's.
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _MAX_HOPS = 20  # Chrome's limit.
+_CLIENTS_KEPT = 64  # Per session, one for each proxy, as its browser contexts are.
 # The client hints a site can ask for with Accept-CH, beyond the three Chrome always sends.
 _HINTS = (
     "Sec-CH-UA-Arch",
@@ -510,12 +512,33 @@ def _names(header: str) -> set[str]:
 _REMEMBERED = 10_000  # Sites, hints and preflights remembered, the oldest forgotten.
 
 
+class Store:
+    """The browser context whose cookies a request sends and adds to; `context` is None for
+    a request without any. Such a request holds no tab, so its browser may be replaced, or
+    die, while the site answers: `moved(cdp)` then gives the browser that came after `cdp` and
+    the session's context there, or None."""
+
+    def __init__(self, cdp, context: str | None, moved):
+        self.cdp, self.context, self.moved = cdp, context, moved
+
+    async def send(self, method: str, **params) -> dict:
+        try:
+            return await self.cdp.send(method, {**params, "browserContextId": self.context})
+        except BrowserClosedError:
+            now = await self.moved(self.cdp)
+            if now is None:
+                raise
+            self.cdp, self.context = now
+            return await self.cdp.send(method, {**params, "browserContextId": self.context})
+
+
 class HttpClients:
     """A session's mode="http" state: a curl_cffi client per proxy, and what sites told it
     (which speak HTTP/1.1 only, which client hints they want, which preflights passed)."""
 
     def __init__(self):
-        self._clients: dict = {}
+        self._clients: dict = {}  # The latest used last; at most _CLIENTS_KEPT idle ones.
+        self._working: dict[tuple, int] = {}  # Requests under way, per client.
         self._target: str | None = None
         # What sites told it, each with a bound, oldest forgotten first, for long crawls.
         self._h1: dict[str, None] = {}  # HTTPS origins that answered over HTTP/1.1.
@@ -549,16 +572,15 @@ class HttpClients:
         else:
             self._jars.pop(context, None)
 
-    async def _jar(self, cdp, context: str | None) -> list:
-        if context is None:  # A request made without the session's cookies.
+    async def _jar(self, store: "Store") -> list:
+        if store.context is None:  # A request made without the session's cookies.
             return []
-        jar = self._jars.get(context)
+        jar = self._jars.get(store.context)
         if jar is None:
             changes = self._changes
-            reply = await cdp.send("Storage.getCookies", {"browserContextId": context})
-            jar = reply["cookies"]
-            if changes == self._changes and context not in self._held:
-                self._jars[context] = jar
+            jar = (await store.send("Storage.getCookies"))["cookies"]
+            if changes == self._changes and store.context not in self._held:
+                self._jars[store.context] = jar
         return jar
 
     def _learnt(self, table: dict, key, value) -> None:
@@ -572,7 +594,7 @@ class HttpClients:
         if self._closed:  # Nobody would close a client made now.
             raise BrowserClosedError("Session was closed during the request")
         key = (route, verify)
-        client = self._clients.get(key)
+        client = self._clients.pop(key, None)
         if client is None:
             curl_requests = _curl()
             address = route
@@ -592,7 +614,12 @@ class HttpClients:
                 trust_env=False,
                 curl_options=route,
             )
-            self._clients[key] = client
+        self._clients[key] = client
+        for old in tuple(self._clients):  # A session may go through proxies without end.
+            if len(self._clients) <= _CLIENTS_KEPT:
+                break
+            if old != key and old not in self._working:
+                spawn(self._clients.pop(old).close())
         return client
 
     async def close(self) -> None:
@@ -616,13 +643,24 @@ class HttpClients:
         if asked is not None and _secure(url):
             self._learnt(self._hints, (proxy, _origin(url)), frozenset(_names(asked) & _HINT_NAMES))
 
-    async def send(self, cdp, context: str, engine, plan, proxy, route=None) -> Response:
+    async def send(self, store: "Store", engine, plan, proxy, route=None) -> Response:
+        """`store`: the browser context that keeps the session's cookies."""
         navigations = await templates(engine)
         if self._target is None:
             agent = dict((name.lower(), value) for name, value in navigations["navigate"])
             found = re.search(r"Chrome/(\d+)", agent.get("user-agent", ""))
             self._target = impersonation(int(found.group(1)) if found else 999)
-        client = self._client(route, plan.verify)
+        key = (route, plan.verify)
+        client = self._client(*key)
+        self._working[key] = self._working.get(key, 0) + 1
+        try:
+            return await self._sent(client, navigations, store, engine, plan, proxy)
+        finally:
+            self._working[key] -= 1
+            if not self._working[key]:
+                del self._working[key]
+
+    async def _sent(self, client, navigations, store: "Store", engine, plan, proxy) -> Response:
         own = {key: value for key, (_, value) in plan.headers.items()}
         values: dict[str, str | None] = {}
         language = own.pop("accept-language", None) or (
@@ -686,7 +724,7 @@ class HttpClients:
                             template = navigations["navigate-from" if page else "navigate"]
                         same = relation in (None, "same-origin", "same-site")
                         allowed = "all" if same else "lax" if method == "GET" else "none"
-                    jar = await self._jar(cdp, context)
+                    jar = await self._jar(store)
                     line = own_cookie or _cookie_line(jar, url, allowed)
                     values["cookie"] = line or None  # No cookies: no Cookie header at all.
                     values["content-type"] = None
@@ -714,7 +752,7 @@ class HttpClients:
                         client, method, url, headers, order, body, plan.timeout
                     )
                     received += _size(answer)
-                    await self._keep_cookies(cdp, context, answer, url)
+                    await self._keep_cookies(store, answer, url)
                     folded = _fold(answer)
                     if not script:
                         before = self._hints.get((proxy, _origin(url)), frozenset())
@@ -824,8 +862,8 @@ class HttpClients:
             self._learnt(self._preflights, key, now + seconds)
         return _size(answer)
 
-    async def _keep_cookies(self, cdp, context: str | None, answer, url: str) -> None:
-        if context is None:
+    async def _keep_cookies(self, store: "Store", answer, url: str) -> None:
+        if store.context is None:
             return  # Made without the session's cookies: what it was given is not kept.
         cookies = [
             cookie
@@ -833,9 +871,9 @@ class HttpClients:
             if (cookie := _set_cookie(header, url)) is not None
         ]
         if cookies:
-            self.forget(context)
-            await cdp.send("Storage.setCookies", {"cookies": cookies, "browserContextId": context})
-            self.forget(context)
+            self.forget(store.context)
+            await store.send("Storage.setCookies", cookies=cookies)
+            self.forget(store.context)
 
 
 def _size(answer) -> int:

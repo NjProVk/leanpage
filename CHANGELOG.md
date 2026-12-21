@@ -148,6 +148,17 @@
   parsed was waited for until the timeout: Chromium parses such a page no further and never
   says that it is done. Nor did its status and headers stay its own.
 - `transferred` and `max_bytes` left out some documents loaded in a tab used before.
+- After a crash of Chromium, a GET that waited for its proxy's place (`timezone`, `locale` or
+  `geo` set to `"auto"`) was not repeated when another request had started the next browser
+  already.
+- A replacement of the browser (`recycle_after`, `max_memory_mb`) failed `mode="http"`
+  requests under way whose answer set a cookie: they hold no tab, and it does not wait for
+  them. The cookie goes to the new browser now.
+- Long runs: `privacy` kept the profile of every closed session until the browser stopped; a
+  session that goes through many proxies kept an HTTP client, and a relay where one is used,
+  for each of them; Chromium's log grew by a line for every failed TLS handshake.
+- Raw bodies are decoded as browsers do: a page that says ISO-8859-1 is Windows-1252, GB2312
+  is GB18030, and a byte order mark weighs more than the header.
 - A page whose site asks for a login (401 with `WWW-Authenticate`) failed in fast and full
   mode and on live pages with `NavigationError: net::ERR_INVALID_AUTH_CREDENTIALS`, unless
   the session used an HTTP proxy with a login: Chrome answers such a request itself and,

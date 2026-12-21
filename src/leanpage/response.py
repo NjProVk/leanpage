@@ -9,6 +9,19 @@ from .errors import HTTPError
 
 _HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
 _META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
+# What browsers read these encodings as: the larger one each is a part of.
+_READ_AS = {
+    "ascii": "cp1252",
+    "iso8859-1": "cp1252",
+    "iso8859-9": "cp1254",
+    "iso8859-11": "cp874",
+    "tis-620": "cp874",
+    "gb2312": "gb18030",
+    "gbk": "gb18030",
+    "shift_jis": "cp932",
+    "euc_kr": "cp949",
+    "big5": "big5hkscs",
+}
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _HEAD_END = re.compile(r"</head\s*>", re.IGNORECASE)
 _TITLE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
@@ -52,24 +65,26 @@ class Headers(dict):
 
 
 def charset_of(body: bytes, content_type: str = "") -> str:
-    """The encoding of a raw body: the header's charset, a byte order mark, a <meta>, UTF-8.
+    """The encoding of a raw body, as a browser finds it: a byte order mark, the header's
+    charset, a <meta>, UTF-8.
 
     Returned as Python's name for it; a charset Python does not know counts as UTF-8.
     """
+    if body.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    if body.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return "utf-16"
     declared = _HEADER_CHARSET.search(content_type)
     if declared:
         charset = declared.group(1)
-    elif body.startswith(b"\xef\xbb\xbf"):
-        charset = "utf-8-sig"
-    elif body.startswith((b"\xff\xfe", b"\xfe\xff")):
-        charset = "utf-16"
     else:
         meta = _META_CHARSET.search(body[:4096])
         charset = meta.group(1).decode("ascii") if meta else "utf-8"
     try:
-        return codecs.lookup(charset).name
+        name = codecs.lookup(charset).name
     except LookupError:
         return "utf-8"
+    return _READ_AS.get(name, name)
 
 
 def title_of(text: str, content_type: str = "") -> str | None:

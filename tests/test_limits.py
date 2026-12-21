@@ -222,3 +222,30 @@ def test_the_cpu_in_use_counts_only_the_cores_this_process_may_use():
     assert busy == every, "its one core is busy all the time"
     busy, every = limits._machine_cpu(stat, allowed={0, 1})
     assert busy / every == pytest.approx(0.8)
+
+
+def test_a_tab_taken_away_as_the_last_busy_one_lets_a_replacement_begin():
+    import asyncio
+
+    from leanpage import engine as engine_module
+
+    async def scenario():
+        engine = engine_module.Engine(asyncio.get_running_loop())
+        engine._capacity = 2
+        engine.slots = engine_module._Slots(2, engine._returned)
+        await engine.slots.acquire()
+        await engine.slots.acquire()
+        engine.slots.release()
+        engine._shrink()
+        await asyncio.sleep(0)  # The free one goes.
+        engine._shrink()  # And the busy one, once it is back.
+        engine._drained = asyncio.Event()  # A replacement waits for it as well.
+        for _ in range(3):
+            await asyncio.sleep(0)
+        engine._shrink()
+        await asyncio.sleep(0)
+        engine.slots.release()
+        await asyncio.wait_for(engine._drained.wait(), 1)
+        assert engine.in_use == 0
+
+    asyncio.run(scenario())

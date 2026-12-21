@@ -374,15 +374,21 @@ def settled() -> bool:
     return not _background
 
 
+# A reply to create() is waited for this long (seconds), if only to undo what it brings.
+_LATEST_REPLY = 600.0
+
+
 async def create(cdp, method: str, params: dict, undo) -> dict:
-    """Create a browser object. If we are cancelled before the reply, undo it on arrival.
+    """Create a browser object. If we are cancelled before the reply, or it takes longer than
+    a command may, undo it on arrival.
 
     Without this a cancelled request could leave a tab nobody knows the id of.
     """
-    task = asyncio.ensure_future(cdp.send(method, params))
+    task = asyncio.ensure_future(cdp.send(method, params, timeout=_LATEST_REPLY))
     try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
+        async with compat.timeout(cdp.timeout):
+            return await asyncio.shield(task)
+    except (asyncio.CancelledError, TimeoutError):
 
         def late(done: asyncio.Task) -> None:
             if not done.cancelled() and done.exception() is None and not cdp._closed:
@@ -524,6 +530,8 @@ class Engine:
         async def take() -> None:
             await asyncio.Semaphore.acquire(self.slots)
             self._capacity -= 1
+            if self._drained is not None and not self.in_use:
+                self._drained.set()  # It was the last busy one, which a replacement awaits.
 
         self._shrinking = asyncio.ensure_future(take())
         self._shrinking.add_done_callback(self._shrunk)

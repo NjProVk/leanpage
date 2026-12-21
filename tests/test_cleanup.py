@@ -26,6 +26,7 @@ from helpers import (
     tree_alive,
 )
 from leanpage import AsyncSession, BrowserClosedError, RequestTimeout, Retry, storage
+from leanpage import engine as engine_module
 from servers import AuthProxy
 
 
@@ -205,6 +206,93 @@ def test_recovers_after_chromium_dies(caplog):
         run(scenario)
     assert_gone(*seen["chromium"])
     assert "Chromium exited by itself" in caplog.text, "the crash leaves a trace in the log"
+
+
+def test_a_get_is_repeated_though_another_one_noticed_the_crash_first():
+    # It waits, its tab ready, for its proxy's place while Chromium dies and another request
+    # starts the next one.
+    async def scenario(origin):
+        looking, found = asyncio.Event(), asyncio.Event()
+
+        async def place(_proxy):
+            looking.set()
+            await found.wait()
+            return {"timezone": "Europe/Paris"}
+
+        async with AsyncSession() as keeper, AsyncSession(geo=place, retry=0) as session:
+            await keeper.start()
+            engine = keeper._engine
+            engine.http_templates = {}  # Known: a tab is taken during the lookup.
+            loading = asyncio.ensure_future(session.get(origin.url("/status/200")))
+            await looking.wait()
+            for _ in range(200):
+                await asyncio.sleep(0.02)
+                if session._tabs:
+                    break
+            if sys.platform == "win32":
+                engine.chromium.process.kill()
+            else:
+                os.killpg(engine.chromium.process.pid, signal.SIGKILL)
+            assert (await keeper.get(origin.url("/"))).status_code == 200
+            assert engine.generation == 2
+            found.set()
+            assert (await loading).status_code == 200
+
+    run(scenario)
+
+
+def test_a_closed_session_leaves_no_profile_of_its_workers():
+    async def scenario(origin):
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            for _ in range(3):
+                async with AsyncSession(privacy=True) as session:
+                    await session.get(origin.url("/status/200"))
+            await settle(keeper._engine)
+            workers = keeper._engine.chromium.workers
+            assert not workers._profiles and not workers._pages
+
+    run(scenario)
+
+
+def test_what_a_browser_makes_too_late_is_undone():
+    class Browser:
+        timeout, _closed = 0.05, False
+        sent: list = []
+
+        async def send(self, method, params=None, session=None, timeout=None):
+            self.sent.append((method, params))
+            await asyncio.sleep(0.2 if method == "Target.createTarget" else 0)
+            return {"targetId": "late"}
+
+    async def scenario():
+        browser = Browser()
+        with pytest.raises(TimeoutError):
+            await engine_module.create(
+                browser,
+                "Target.createTarget",
+                {},
+                lambda made: ("Target.closeTarget", {"targetId": made["targetId"]}),
+            )
+        await asyncio.sleep(0.3)
+        assert browser.sent[-1] == ("Target.closeTarget", {"targetId": "late"})
+
+    asyncio.run(scenario())
+
+
+def test_a_long_running_browser_s_log_is_kept_short():
+    async def scenario(_origin):
+        async with AsyncSession() as session:
+            await session.start()
+            chromium = session._engine.chromium
+            log = chromium.profile_path / "browser.log"
+            chromium._stderr.write(b"handshake failed\n" * 100_000)
+            chromium._stderr.flush()
+            assert log.stat().st_size > 1 << 20
+            await asyncio.to_thread(chromium.memory)
+            assert log.stat().st_size < 10_000
+
+    run(scenario)
 
 
 def test_stopping_right_after_the_start_is_quiet(caplog):
