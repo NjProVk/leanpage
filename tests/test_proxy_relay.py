@@ -139,7 +139,7 @@ def test_a_dead_proxy_or_a_refused_login_ends_the_request_before_the_page_loads(
     navigated: list[str] = []
 
     async def slow(self, plan, identity):  # The proxy's answer comes first.
-        ahead = self.owner._aheads.get(self.context)
+        _, ahead = self.owner._aheads.get(self.context, (None, None))
         if ahead is not None:  # Windows tries a refused connection again for 2 s.
             await asyncio.wait([ahead], timeout=10)
         return await prepare(self, plan, identity)
@@ -197,6 +197,40 @@ def test_a_refusal_later_than_the_tab_ends_the_request_before_the_page_loads(mon
 
     with relay_setting(True):
         scenario_with(test, delay=0.5)
+
+
+def test_a_page_does_not_wait_for_the_tunnel_to_another_site():
+    # Two requests of a new session at once: the proxy never answers for the first one's site.
+    async def silent(_reader, _writer):
+        await asyncio.sleep(60)
+
+    async def test(secure, plain, proxy):
+        nowhere = await asyncio.start_server(silent, "127.0.0.1", 0)
+        port = nowhere.sockets[0].getsockname()[1]
+        opened = proxy._host
+
+        async def connect(host, wanted):
+            if int(wanted) == port:  # The proxy goes on trying.
+                await asyncio.sleep(60)
+            return await asyncio.open_connection(opened(host), wanted)
+
+        proxy.connect = connect
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            async with AsyncSession(proxy=proxy.url("anna"), verify=False) as session:
+                first = asyncio.ensure_future(session.get(f"https://127.0.0.1:{port}/"))
+                await asyncio.sleep(0)
+                started = asyncio.get_running_loop().time()
+                pages = [session.get(secure.url("/headers")), session.get(plain.url("/headers"))]
+                for page in await asyncio.gather(*pages):
+                    assert page.status_code == 200
+                assert asyncio.get_running_loop().time() - started < 6
+                first.cancel()
+                await asyncio.gather(first, return_exceptions=True)
+        nowhere.close()
+
+    with relay_setting(True):
+        scenario_with(test)
 
 
 def test_the_relay_is_on_where_it_can_tell_whose_a_connection_is(monkeypatch):

@@ -59,11 +59,12 @@ def needed(proxy: Proxy | None, resolver: "Resolver | None") -> bool:
 class RelayError(Exception):
     """A connection the relay could not make; `reply` is the SOCKS5 code for Chromium.
 
-    `reached`: whether the proxy answered at all; `local`: it was not even asked, as this
-    machine had no file or memory left for a connection. `login`: whether it refused the login
-    the relay gave it, the only kind it takes. From an HTTP proxy, `status` is its answer to
-    CONNECT, `answer` that answer as Chromium may read it, and `streams` the connection to it
-    when that stays open for another try. `target`: where the tunnel was to go.
+    `reached`: whether the proxy answered at all; `dead`: it cannot even be connected to;
+    `local`: it was not asked, as this machine had no file or memory left for a connection.
+    `login`: whether it refused the login the relay gave it, the only kind it takes. From an
+    HTTP proxy, `status` is its answer to CONNECT, `answer` that answer as Chromium may read
+    it, and `streams` the connection to it when that stays open for another try. `target`:
+    where the connection was to go.
     """
 
     def __init__(
@@ -72,6 +73,7 @@ class RelayError(Exception):
         reply: int = _FAILED,
         *,
         reached: bool = True,
+        dead: bool = False,
         local: bool = False,
         login: bool = False,
         status: int = 0,
@@ -81,6 +83,7 @@ class RelayError(Exception):
         super().__init__(message)
         self.reply = reply
         self.reached = reached
+        self.dead = dead
         self.local = local
         self.login = login
         self.status = status
@@ -709,19 +712,19 @@ class Relay:
                 async with compat.timeout(_TIMEOUT):
                     held.append(await self._reach())
         except RelayError as error:
-            self._failed(error)
+            self._failed(error, _site_of_request(_request(head)[1]))
             return
         except _TIMEOUTS as error:
-            self._failed(self._silent(error))
+            self._failed(self._silent(error), _site_of_request(_request(head)[1]))
             return
         remote_reader, remote_writer = held[0]
 
-        async def answers() -> None:
+        async def answers(where: tuple[str, int] | None) -> None:
             if not await _pipe(remote_reader, writer):  # Noted before Chromium can say so.
                 closed = f"the proxy {self.upstream.label} closed the connection unanswered"
-                self._failed(RelayError(closed, reached=False))
+                self._failed(RelayError(closed, reached=False), where)
 
-        back = asyncio.ensure_future(answers())
+        back = asyncio.ensure_future(answers(_site_of_request(_request(head)[1])))
         try:
             while head.endswith(b"\r\n\r\n"):
                 method, target, lines = _request(head)
@@ -755,7 +758,7 @@ class Relay:
         except OSError as error:
             message = f"cannot connect to the proxy {upstream.label}: {error}"
             local = error.errno in _PASSING
-            raise RelayError(message, reached=False, local=local) from None
+            raise RelayError(message, reached=False, dead=not local, local=local) from None
 
     def _signed(self, lines: list, request: bool = False) -> list:
         """Header lines with the proxy's login, unless Chromium put one there (its answer
@@ -1000,6 +1003,18 @@ def _answer(head: bytes) -> tuple[int, list[tuple[str, str]]]:
 def _target(target: str) -> tuple[str, int]:
     host, _, port = target.rpartition(":")
     return host.strip("[]"), int(port) if port.isdigit() else 443
+
+
+def _site_of_request(target: str) -> tuple[str, int] | None:
+    """(host, port) of an absolute-form request for an http:// page; None for another."""
+    parts = urlsplit(target)
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.hostname:
+        return None
+    return parts.hostname, port or (443 if parts.scheme == "https" else 80)
 
 
 def _head_bytes(method: str, target: str, lines: list[tuple[str, str]]) -> bytes:

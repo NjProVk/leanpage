@@ -394,13 +394,11 @@ def _proxy_failure(error, url: str) -> LeanpageError | None:
 
 
 def _of_another(failure, url: str) -> bool:
-    """Whether the proxy refused another site's connection, which says nothing of `url`."""
-    return (
-        isinstance(failure, RelayError)
-        and failure.reached
-        and not failure.login
-        and failure.target != _target_of(url)
-    )
+    """Whether it was another site's connection that failed, by the site's fault maybe, which
+    says nothing of `url`. A proxy that is dead or refuses the login fails them all."""
+    if not isinstance(failure, RelayError) or failure.dead or failure.local or failure.login:
+        return False
+    return failure.target is not None and failure.target != _target_of(url)
 
 
 def _relayable(proxy: Proxy | None) -> bool:
@@ -748,8 +746,9 @@ class AsyncSession:
         self._relays: dict[Proxy | None, Relay] = {}
         self._relaying = asyncio.Lock()  # Starting one.
         # Tunnels opened ahead for a new context's first page, by context, until that page
-        # is under way: a refusal found there ends the request before Chromium tries.
-        self._aheads: dict[str, asyncio.Future] = {}
+        # is under way: (host and port, the tunnel). A refusal found there ends the request
+        # before Chromium tries.
+        self._aheads: dict[str, tuple[tuple[str, int], asyncio.Future]] = {}
         # Responses and the bytes they brought: in all, per mode and per proxy.
         self._traffic: dict = {"requests": 0, "received": 0, "modes": Counter(), "proxies": {}}
         self._auto_zone = any(self._auto_place.values())  # Something is asked per proxy.
@@ -862,7 +861,7 @@ class AsyncSession:
 
     def _ahead(self, engine: Engine, proxy: Proxy | None, plan: Plan | None):
         """The tunnel to `plan`'s site through the relay of `proxy`, opened now for a new
-        context's first page; None where there is none to open."""
+        context's first page, as `_aheads` has it; None where there is none to open."""
         relay = self._relays.get(proxy)
         if proxy is None or plan is None or relay is None or relay.upstream is None:
             return None
@@ -878,7 +877,7 @@ class AsyncSession:
         known = engine._identity
         if known is not None and known.done() and not known.cancelled() and not known.exception():
             relay.agent = _connect_agent(plan, known.result())
-            return relay.ahead(host, port)
+            return relay_key(host, port), relay.ahead(host, port)
 
         async def opened():  # The browser is still starting: its User-Agent first.
             relay.agent = _connect_agent(plan, await engine.identity())
@@ -886,7 +885,7 @@ class AsyncSession:
 
         task = asyncio.ensure_future(opened())
         task.add_done_callback(_retrieved)
-        return task
+        return relay_key(host, port), task
 
     async def _relay(self, proxy: Proxy | None) -> Relay:
         # One request at a time: two of a new session come here at once, and with a relay
@@ -1536,7 +1535,7 @@ class AsyncSession:
             timings["context"] = clock() - mark
             self._http.hold(context)
             held = context
-            ahead = self._aheads.get(context)
+            where, ahead = self._aheads.get(context, (None, None))
             self._refused_ahead(engine, cdp, proxy, context, plan.url, ahead)
             cookies = self._cookies_for(plan, context)
             if cookies:
@@ -1595,7 +1594,7 @@ class AsyncSession:
                         tab.workers_dressed = True
                     await self._context_ready(engine, cdp, proxy, context)
                     timings["tab"], mark = clock() - mark - inside, clock()
-                    if ahead is not None and not ahead.done():
+                    if ahead is not None and not ahead.done() and where == _target_of(plan.url):
                         # Chromium would wait for this tunnel as well, and show a page of its
                         # own, in a renderer started for it, should the proxy refuse it.
                         await asyncio.wait({ahead})

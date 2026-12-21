@@ -939,9 +939,7 @@ class AuthProxy:
                         writer.write(_response(403, b"not there"))
                         await writer.drain()
                         continue
-                    up_reader, up_writer = await asyncio.open_connection(
-                        self._host(host), int(port)
-                    )
+                    up_reader, up_writer = await self.connect(host, int(port))
                     writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
                     await writer.drain()
                     await asyncio.gather(
@@ -970,6 +968,10 @@ class AuthProxy:
                 writer.close()
             else:
                 await writer.close()
+
+    async def connect(self, host: str, port: int):
+        """To the site of a tunnel; a test may put its own in place."""
+        return await asyncio.open_connection(self._host(host), port)
 
     @staticmethod
     def _host(name: str) -> str:
