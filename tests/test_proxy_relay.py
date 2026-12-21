@@ -510,6 +510,24 @@ def test_a_dead_proxy_is_a_proxy_error_to_every_request_at_once(scheme):
         asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("scheme", ["https", "http"])
+def test_a_proxy_that_closes_in_place_of_an_answer_is_a_proxy_error(scheme):
+    async def closes(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.close()
+
+    async def scenario():
+        proxy = await asyncio.start_server(closes, "127.0.0.1", 0)
+        address = f"http://anna:pw@127.0.0.1:{proxy.sockets[0].getsockname()[1]}"
+        async with AsyncSession(proxy=address, retry=0) as session:
+            with pytest.raises(ProxyError):
+                await session.get(f"{scheme}://site.test/")
+        proxy.close()
+
+    with relay_setting(True):
+        asyncio.run(scenario())
+
+
 def test_a_site_the_proxy_refuses_does_not_end_the_request_to_another(monkeypatch):
     # Both are the first of their session: they share its context, whose tunnel opened ahead
     # is the first one's.

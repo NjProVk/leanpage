@@ -702,7 +702,8 @@ class Relay:
     async def _plain(self, head: bytes, reader, writer, held: list) -> None:
         """Requests for http:// pages, each with the login in it, until either side closes,
         over the connection to the proxy in `held` if there is one. A proxy that cannot be
-        reached leaves Chromium's connection unanswered, as no proxy there would."""
+        reached, or closes the connection in place of an answer, leaves Chromium's unanswered,
+        as no proxy there would."""
         try:
             if not held:
                 async with compat.timeout(_TIMEOUT):
@@ -714,7 +715,13 @@ class Relay:
             self._failed(self._silent(error))
             return
         remote_reader, remote_writer = held[0]
-        back = asyncio.ensure_future(_pipe(remote_reader, writer))
+
+        async def answers() -> None:
+            if not await _pipe(remote_reader, writer):  # Noted before Chromium can say so.
+                closed = f"the proxy {self.upstream.label} closed the connection unanswered"
+                self._failed(RelayError(closed, reached=False))
+
+        back = asyncio.ensure_future(answers())
         try:
             while head.endswith(b"\r\n\r\n"):
                 method, target, lines = _request(head)
@@ -1080,11 +1087,15 @@ class _Splice(asyncio.Protocol):
             self.ended.set_result(None)
 
 
-async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
+    """One way of a connection passed on until it ends; whether anything came at all."""
+    any_came = False
     try:
         while data := await reader.read(_CHUNK):
+            any_came = True
             writer.write(data)
             await writer.drain()
+        return any_came
     finally:
         with contextlib.suppress(OSError, RuntimeError):
             if writer.can_write_eof():
