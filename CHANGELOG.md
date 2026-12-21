@@ -62,7 +62,9 @@
   closes the connection as it asks. While the context and its tab are made, the relay
   connects to the proxy and asks for the tunnel to the first https page; a proxy that cannot
   be reached, refuses the login or refuses the tunnel then ends the request with
-  `ProxyError` before the page loads, and the context goes. The proxy sees the same
+  `ProxyError` before the page loads, and the context goes (the page waits for the tunnel's
+  answer: with half of the proxies refusing, 24.1 and 23.8 checks a second without that
+  wait, 26.1 and 28.0 with it). The proxy sees the same
   `CONNECT` as Chromium's second one, with the page's User-Agent instead of Chromium's, which
   names a headless browser; an `http://` page stays a request in absolute form; a proxy that
   wants Digest or NTLM is answered by Chromium through the relay. A checker with its proxy

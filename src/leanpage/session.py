@@ -1582,9 +1582,13 @@ class AsyncSession:
                         await self._dress_workers(engine, tab.session, tab.target, plan.persona)
                         tab.workers_dressed = True
                     await self._context_ready(engine, cdp, proxy, context)
+                    timings["tab"], mark = clock() - mark - inside, clock()
+                    if ahead is not None and not ahead.done():
+                        # Chromium would wait for this tunnel as well, and show a page of its
+                        # own, in a renderer started for it, should the proxy refuse it.
+                        await asyncio.wait({ahead})
                     self._refused_ahead(engine, cdp, proxy, context, plan.url, ahead)
                     self._check_open()
-                    timings["tab"], mark = clock() - mark - inside, clock()
                     await tab.navigate()
                     timings["navigate"], mark = clock() - mark, clock()
                     await tab.wait()

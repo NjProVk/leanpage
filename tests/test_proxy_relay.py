@@ -169,6 +169,34 @@ def test_a_dead_proxy_or_a_refused_login_ends_the_request_before_the_page_loads(
         scenario_with(test)
 
 
+def test_a_refusal_later_than_the_tab_ends_the_request_before_the_page_loads(monkeypatch):
+    navigated: list[str] = []
+    navigate = Tab.navigate
+
+    async def noted(self):
+        navigated.append(self.plan.url)
+        return await navigate(self)
+
+    monkeypatch.setattr(Tab, "navigate", noted)
+
+    async def test(secure, plain, proxy):
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            await keeper.get(plain.url("/headers"))
+            navigated.clear()
+            wrong = proxy.url("anna").replace(":pw@", ":nope@")
+            async with AsyncSession(proxy=wrong, verify=False, retry=0) as session:
+                with pytest.raises(ProxyError, match=r"rejected the credentials \(407\)"):
+                    await session.get(secure.url("/headers"))
+            assert navigated == [], "Chromium showed no page of its own for it"
+            async with AsyncSession(proxy=proxy.url("anna"), verify=False) as session:
+                page = await session.get(secure.url("/headers"))
+        assert page.status_code == 200 and page.timings["navigate"] >= 0.2
+
+    with relay_setting(True):
+        scenario_with(test, delay=0.5)
+
+
 def test_the_relay_is_on_where_it_can_tell_whose_a_connection_is(monkeypatch):
     monkeypatch.delenv("LEANPAGE_PROXY_RELAY", raising=False)
     assert engine_module.Options().proxy_relay is sys.platform.startswith("linux")
