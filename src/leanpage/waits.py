@@ -8,9 +8,9 @@ from . import compat
 from .errors import BrowserClosedError
 
 SETTLE = 0.5
-# Resolves once nothing is added, removed or rewritten in the document for SETTLE seconds.
+# Resolves once nothing is added, removed or rewritten in the document for QUIET ms.
 # Attribute changes do not count: animations make them all the time.
-SETTLED = """new Promise(resolve => {
+_SETTLED = """new Promise(resolve => {
   let timer = 0;
   const quiet = () => { observer.disconnect(); resolve(true); };
   const observer = new MutationObserver(() => {
@@ -19,7 +19,15 @@ SETTLED = """new Promise(resolve => {
   });
   observer.observe(document, {childList: true, subtree: true, characterData: true});
   timer = setTimeout(quiet, QUIET);
-})""".replace("QUIET", str(int(SETTLE * 1000)))
+})"""
+
+
+def settled(quiet: float) -> str:
+    """The script that waits until the document has not changed for `quiet` seconds."""
+    return _SETTLED.replace("QUIET", str(int(quiet * 1000)))
+
+
+SETTLED = settled(SETTLE)
 
 
 def _idle_options(idle_time: float, max_inflight: int) -> None:

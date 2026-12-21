@@ -229,6 +229,36 @@ def test_a_page_that_stops_itself_as_it_is_parsed_is_not_waited_for_in_vain():
     asyncio.run(scenario())
 
 
+def test_a_page_the_network_breaks_off_is_read_as_far_as_it_came():
+    # Chromium shows what came of it, and never says DOMContentLoaded.
+    half = b"<title>half</title><p id=p>text</p><script>window.ran = true</script><p>and"
+    length = b"Content-Length: 5000\r\n\r\n" + half
+    chunked = b"Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n" % (len(half), half)
+
+    def broken_off(rest: bytes):
+        async def answer(writer) -> None:
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n" + rest)
+            await writer.drain()
+            await asyncio.sleep(0.2)  # At once, and Chromium may show nothing of it.
+            writer.close()
+
+        return answer
+
+    async def scenario() -> None:
+        pages = {"/length": broken_off(length), "/chunked": broken_off(chunked)}
+        async with Pages(pages) as site, AsyncSession(timeout=20) as session:
+            await session.start()
+            for path in pages:
+                for options, most in (({}, 2), ({"wait_for": "#p"}, 2), ({"wait_for": "#q"}, 6)):
+                    started = time.perf_counter()
+                    page = await session.get(site.url(path), **options)
+                    assert time.perf_counter() - started < most, (path, options)
+                    assert page.status_code == 200 and "text" in page.text
+                    assert not page.complete, "it is not all of the page"
+
+    asyncio.run(scenario())
+
+
 def test_the_page_before_goes_nowhere_while_the_next_is_asked_for():
     # As its request is cut off it goes to /error. Taken for the next request's navigation,
     # that one had the POST's body and headers, and the POST went out as a GET.

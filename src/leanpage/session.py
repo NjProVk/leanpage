@@ -1604,6 +1604,7 @@ class AsyncSession:
                     await tab.navigate()
                     timings["navigate"], mark = clock() - mark, clock()
                     await tab.wait()
+                    complete = not tab.broken
                     if tab.early:
                         await tab.stop()  # What was asked for is there: the rest can go.
                     timings["wait"], mark = clock() - mark, clock()

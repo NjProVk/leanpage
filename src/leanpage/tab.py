@@ -32,7 +32,7 @@ from .proxy import Proxy
 from .staticcache import KINDS as CACHED
 from .staticcache import LARGEST_KEPT, keepable
 from .visible import SCRIPT as VISIBLE
-from .waits import SETTLED
+from .waits import SETTLE, settled
 
 LIFECYCLE = {
     "commit": None,
@@ -393,8 +393,10 @@ class Tab:
         self.reached: dict[str | None, set[str]] = {}
         # The document that has stopped loading. One whose script goes elsewhere as it is
         # parsed is parsed no further, even when it then stays (a 204, a download, tg://),
-        # nor after window.stop(): it never comes to DOMContentLoaded.
+        # nor after window.stop(), nor when the network breaks it off: it never comes to
+        # DOMContentLoaded.
         self.halted: str | None = None
+        self.broken = False  # The network broke it off: what is there is not all of it.
         self.status = 0
         self.reason = ""
         self.response_headers: dict[str, str] = {}
@@ -1175,6 +1177,9 @@ class Tab:
             if name in self.reached.get(self.loader, ()):
                 break
             if self.halted == self.loader and name != LIFECYCLE["networkidle"]:
+                self.broken = await self._broke_off()
+                if self.broken:  # What came of it may still be on its way through the parser.
+                    await self._settled(0.1)
                 break  # All there will be of it.
             await self.changed.wait()
         if self.plan.wait_until == "settled":
@@ -1227,19 +1232,28 @@ class Tab:
                 answer.cancel()
                 await asyncio.gather(answer, return_exceptions=True)
 
+    async def _broke_off(self) -> bool:
+        """Whether the network broke off the document shown: it has stopped loading, and says
+        for ever that it is loading. One stopped by its own script says it is complete."""
+        if self.halted is None or self.halted != self.loader:
+            return False
+        return await self._value("document.readyState") == "loading"
+
     async def _present(
         self, selector: str, interval: float, read: bool = False, moment: str = ""
     ) -> None:
         """Until an element matches, in a document that has come to `moment` (_MOMENTS). The
         page watches its own DOM and answers the moment one appears, or after a second. With
         `read`, the answer is the page itself, read as `snapshot` reads it."""
-        expression = _APPEARS.replace("MOMENT", json.dumps(moment))
-        expression = expression.replace("SELECTOR", json.dumps(selector))
+        appears = _APPEARS.replace("SELECTOR", json.dumps(selector))
         if read:
-            expression = f"{expression}.then(found => found ? {self._snapshot_script()} : false)"
-        params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
+            appears = f"{appears}.then(found => found ? {self._snapshot_script()} : false)"
+        params = {"awaitPromise": True, "returnByValue": True}
+        broken = 0  # Seconds waited in vain in a document the network broke off.
         while True:
             self._waiting()
+            come = moment if self.halted is None or self.halted != self.loader else ""
+            params["expression"] = appears.replace("MOMENT", json.dumps(come))
             try:
                 reply = await self._ask(params, check=self._waiting)
             except ProtocolError:
@@ -1253,11 +1267,15 @@ class Tab:
                 return
             if "SyntaxError" in str(reply.get("exceptionDetails", "")):
                 raise ValueError(f"Invalid CSS selector: {selector!r}")
+            if value is False and moment and await self._broke_off():
+                self.broken, broken = True, broken + 1
+                if broken > 1:  # Its scripts have had their time; the rest will not come.
+                    raise TimeoutError(f"{self.plan.url} was broken off without {selector!r}")
             if not reply:
                 await asyncio.sleep(interval)
 
-    async def _settled(self) -> None:
-        params = {"expression": SETTLED, "awaitPromise": True, "returnByValue": True}
+    async def _settled(self, quiet: float = SETTLE) -> None:
+        params = {"expression": settled(quiet), "awaitPromise": True, "returnByValue": True}
         while True:
             self._waiting()
             try:
