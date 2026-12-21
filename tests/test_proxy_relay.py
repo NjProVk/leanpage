@@ -4,6 +4,7 @@ opened ahead, a refusal known before the page loads."""
 import asyncio
 import base64
 import contextlib
+import errno
 import gc
 import os
 import socket
@@ -19,6 +20,7 @@ from helpers import closed_port
 from leanpage import AsyncSession, ProxyError
 from leanpage import engine as engine_module
 from leanpage import relay as relay_module
+from leanpage import session as session_module
 from leanpage.proxy import Proxy
 from leanpage.relay import Relay, key
 from leanpage.tab import Tab
@@ -294,6 +296,67 @@ def test_a_tunnel_passes_bytes_both_ways_and_what_came_before_it():
             client[1].close()  # An end passes on and waits for the other one; a reset does not.
             await asyncio.wait_for(tunnel, 5)
         server.close()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("spoken", ["http", "socks"])
+def test_a_connection_to_a_proxy_that_never_answers_goes_with_its_relay(spoken):
+    # A session closes while a script of its page still waits for the proxy: each such
+    # connection left open would bring a checker of thousands of proxies to its limit of files.
+    async def scenario():
+        open_: list[asyncio.StreamWriter] = []
+
+        async def silent(reader, writer):
+            open_.append(writer)
+            with contextlib.suppress(ConnectionError):
+                while await reader.read(65536):
+                    pass
+            open_.remove(writer)
+            writer.close()
+
+        proxy = await asyncio.start_server(silent, "127.0.0.1", 0)
+        port = proxy.sockets[0].getsockname()[1]
+        relay = Relay(Proxy.parse(f"http://anna:pw@127.0.0.1:{port}"))
+        ours = int((await relay.start()).rsplit(":", 1)[1])
+        clients = []
+        for n in range(3):
+            reader, writer = await asyncio.open_connection("127.0.0.1", ours)
+            clients.append(writer)
+            if spoken == "http":
+                writer.write(f"CONNECT site{n}.test:443 HTTP/1.1\r\n\r\n".encode())
+            else:
+                writer.write(b"\x05\x01\x00")
+                await reader.readexactly(2)
+                name = f"site{n}.test".encode()
+                writer.write(b"\x05\x01\x00\x03" + bytes([len(name)]) + name + b"\x01\xbb")
+        while len(open_) < 3:
+            await asyncio.sleep(0.01)
+        await relay.close()
+        for _ in range(100):
+            if not open_:
+                break
+            await asyncio.sleep(0.01)
+        assert not open_, f"{len(open_)} connection(s) to the proxy left open"
+        for writer in clients:
+            writer.close()
+        proxy.close()
+
+    asyncio.run(scenario())
+
+
+def test_a_machine_out_of_files_does_not_make_a_proxy_a_dead_one(monkeypatch):
+    async def none_left(*_, **__):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    async def scenario():
+        relay = Relay(Proxy.parse("http://anna:pw@127.0.0.1:9"))
+        monkeypatch.setattr(relay_module.asyncio, "open_connection", none_left)
+        with pytest.raises(relay_module.RelayError) as failed:
+            await relay.ahead("site.test", 443)
+        error = session_module._proxy_failure(failed.value, "https://site.test/")
+        assert not isinstance(error, ProxyError) and "Too many open files" in str(error)
+        await relay.close()
 
     asyncio.run(scenario())
 

@@ -374,12 +374,14 @@ def _target_of(url: str) -> tuple[str, int] | None:
     return relay_key(parts.hostname or "", port)
 
 
-def _proxy_failure(error, url: str) -> ProxyError | None:
+def _proxy_failure(error, url: str) -> LeanpageError | None:
     """The ProxyError for a connection the relay could not make, named as Chromium names
     the same failure without the relay; None for a proxy that asks for a login other than
-    Basic, which Chromium answers itself."""
+    Basic, which Chromium answers itself. No ProxyError when this machine is at its limits."""
     if not isinstance(error, RelayError):
         return ProxyError(f"net::ERR_PROXY_CONNECTION_FAILED for {url}: {error!r}")
+    if error.local:
+        return LeanpageError(f"This machine could open no connection for {url}: {error}")
     if not error.reached:
         return ProxyError(f"net::ERR_PROXY_CONNECTION_FAILED for {url}: {error}")
     if error.status == 407:
