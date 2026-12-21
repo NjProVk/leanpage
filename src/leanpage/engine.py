@@ -448,6 +448,7 @@ class Engine:
         self.chromium: Chromium | None = None
         self.cdp = None
         self.generation = 0  # Counts Chromium starts; contexts of an older one are gone.
+        self.released = False  # Its last session has closed: it starts no Chromium again.
         self.pages = 0  # Page loads started, for stats().
         self.waiting = 0  # Requests queued for a tab.
         self._joined = 0  # Requests that joined that queue, ever; and that left it:
@@ -606,6 +607,8 @@ class Engine:
         async with self.lock:
             if self.alive:
                 return self.cdp
+            if self.released:  # Nobody is left to stop the browser this would start.
+                raise BrowserClosedError("Session was closed during the request")
             await self._stop()  # A crashed Chromium still owns a process tree and a profile.
             chosen = self.options
             if chosen.browser_url:
@@ -1229,6 +1232,7 @@ class Engine:
         engines = _engines.get(self.loop, [])
         if not self.sessions and self in engines:
             engines.remove(self)
+            self.released = True
             if not engines:
                 del _engines[self.loop]
 

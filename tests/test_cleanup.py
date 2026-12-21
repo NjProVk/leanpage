@@ -12,10 +12,12 @@ from pathlib import Path
 
 import pytest
 
+import leanpage.session as session_module
 from helpers import (
     TEMP,
     Served,
     assert_gone,
+    closed_port,
     profiles,
     python,
     run,
@@ -23,7 +25,7 @@ from helpers import (
     settle,
     tree_alive,
 )
-from leanpage import AsyncSession, RequestTimeout, storage
+from leanpage import AsyncSession, BrowserClosedError, RequestTimeout, Retry, storage
 from servers import AuthProxy
 
 
@@ -88,6 +90,94 @@ def test_tabs_outside_any_window_go_with_their_session():
                     break
                 await asyncio.sleep(0.05)
             assert not left, f"{len(left)} renderer(s) outlived their sessions"
+
+    run(scenario)
+
+
+def test_a_request_left_behind_by_its_session_starts_no_browser():
+    # gather() raises what failed first and leaves the rest running, and `async with` closes
+    # the session under them: one that waits to try again must not start a browser anew,
+    # which nobody would stop.
+    async def scenario(origin):
+        session = AsyncSession(retry=Retry(2, backoff=0.5))
+        await session.start()
+        engine = session._engine
+        trying = asyncio.ensure_future(session.get(f"http://127.0.0.1:{closed_port()}/"))
+        for _ in range(200):
+            await asyncio.sleep(0.02)
+            if engine.pages and not engine.in_use:
+                break  # Its first attempt has failed: it waits for the second.
+        await session.close()
+        with pytest.raises(BrowserClosedError):
+            await trying
+        with pytest.raises(BrowserClosedError):
+            await engine.connect()
+        assert not engine.alive and not profiles()
+
+    run(scenario)
+
+
+def test_a_context_made_as_its_session_closes_goes_too(monkeypatch):
+    # The session closes while Chromium makes the context for its request: close() has
+    # nothing to dispose of yet, so the request does it.
+    create = session_module.create
+    asked, answer = asyncio.Event(), asyncio.Event()
+
+    async def slowly(cdp, method, params, undo):
+        made = await create(cdp, method, params, undo)
+        asked.set()
+        await answer.wait()
+        return made
+
+    async def scenario(origin):
+        proxy = await AuthProxy({"ann": "pw"}).start()
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            engine = keeper._engine
+            monkeypatch.setattr(session_module, "create", slowly)
+            session = AsyncSession(proxy=proxy.url("ann"))
+            loading = asyncio.ensure_future(session.get(origin.url("/")))
+            await asked.wait()
+            await session.close()
+            answer.set()
+            with pytest.raises(BrowserClosedError):
+                await loading
+            await settle(engine)
+            assert not session._relays and not session._contexts
+            contexts = await engine.cdp.send("Target.getBrowserContexts")
+            assert len(contexts["browserContextIds"]) == 1, "the keeper's own, and no other"
+            assert engine.slots._value == engine.options.max_pages
+        await proxy.close()
+
+    run(scenario)
+
+
+def test_a_page_is_not_asked_for_once_its_session_has_closed():
+    # Closed while the request waits, its tab ready, for its proxy's place.
+    async def scenario(origin):
+        looking, found = asyncio.Event(), asyncio.Event()
+
+        async def place(_proxy):
+            looking.set()
+            await found.wait()
+            return {"timezone": "Europe/Paris"}
+
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            keeper._engine.http_templates = {}  # Known: a tab is taken during the lookup.
+            session = AsyncSession(geo=place)
+            loading = asyncio.ensure_future(session.get(origin.url("/status/200")))
+            await looking.wait()
+            for _ in range(200):
+                await asyncio.sleep(0.02)
+                if session._tabs:
+                    break
+            await session.close()
+            found.set()
+            with pytest.raises(BrowserClosedError):
+                await loading
+            await settle(keeper._engine)
+        assert "/status/200" not in origin.paths()
 
     run(scenario)
 

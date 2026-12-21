@@ -786,8 +786,8 @@ class AuthProxy:
     `delay`: seconds every answer takes to reach the client, as from a proxy that far away
     (one round trip each). `close_after_challenge`: the connection closes after a 407, as
     many proxies do, so the client logs in on a new one. `digest`: the login is Digest
-    (RFC 7616, MD5) instead. `heads` notes (loop time, method, target, header lines) of
-    every request, as it came."""
+    (RFC 7616, MD5) instead. `blocked`: the ports it opens no tunnel to, answering 403.
+    `heads` notes (loop time, method, target, header lines) of every request, as it came."""
 
     def __init__(
         self,
@@ -795,8 +795,10 @@ class AuthProxy:
         delay: float = 0.0,
         close_after_challenge: bool = False,
         digest: bool = False,
+        blocked: tuple[int, ...] = (),
     ):
         self.users = users
+        self.blocked = blocked
         self.delay = delay
         self.close_after_challenge = close_after_challenge
         self.digest = digest
@@ -885,6 +887,10 @@ class AuthProxy:
                 self.served.append((user, method, target))
                 if method == "CONNECT":
                     host, _, port = target.rpartition(":")
+                    if int(port) in self.blocked:
+                        writer.write(_response(403, b"not there"))
+                        await writer.drain()
+                        continue
                     up_reader, up_writer = await asyncio.open_connection(
                         self._host(host), int(port)
                     )

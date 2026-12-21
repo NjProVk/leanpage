@@ -62,6 +62,22 @@ def test_the_wait_for_the_place_is_in_the_timings(monkeypatch):
     run(scenario)
 
 
+def test_a_lookup_longer_than_the_request_s_timeout_does_not_use_it_up():
+    def far(_proxy):
+        time.sleep(1.2)
+        return {"timezone": "Europe/Paris"}
+
+    async def scenario(origin):
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            keeper._engine.http_templates = {}  # Known: a tab is taken during the lookup.
+            async with AsyncSession(geo=far, timeout=1.0) as session:
+                seen = await session.get(origin.url("/"), evaluate=ZONE)
+        assert seen.result == "Europe/Paris"
+
+    run(scenario)
+
+
 def test_a_lookup_that_found_nothing_is_asked_again_sooner(monkeypatch):
     monkeypatch.setattr(persona, "GEO_SERVICES", ())  # Only the stand-in: nothing outside.
 

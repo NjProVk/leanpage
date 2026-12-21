@@ -391,6 +391,16 @@ def _proxy_failure(error, url: str) -> ProxyError | None:
     return ProxyError(f"net::ERR_SOCKS_CONNECTION_FAILED for {url}: {error}")
 
 
+def _of_another(failure, url: str) -> bool:
+    """Whether the proxy refused another site's connection, which says nothing of `url`."""
+    return (
+        isinstance(failure, RelayError)
+        and failure.reached
+        and not failure.login
+        and failure.target != _target_of(url)
+    )
+
+
 def _relayable(proxy: Proxy | None) -> bool:
     """Whether a spare context, behind leanpage's relay, can stand for this proxy."""
     return proxy is not None and proxy.scheme in ("http", "socks4", "socks4a", "socks5", "socks5h")
@@ -734,6 +744,7 @@ class AsyncSession:
         self._resolver = Resolver(dns) if dns else None
         # Relays on 127.0.0.1 for what Chromium cannot do with a proxy itself, per proxy.
         self._relays: dict[Proxy | None, Relay] = {}
+        self._relaying = asyncio.Lock()  # Starting one.
         # Tunnels opened ahead for a new context's first page, by context, until that page
         # is under way: a refusal found there ends the request before Chromium tries.
         self._aheads: dict[str, asyncio.Future] = {}
@@ -767,6 +778,13 @@ class AsyncSession:
         """The seed of the next page's or tab's mouse and keys, from the session's `seed`."""
         return None if self._seed is None else f"{self._seed}:{next(self._seeds)}"
 
+    def _check_open(self) -> None:
+        """End a request whose session was closed while it waited: for its turn, a pause
+        before another attempt, the proxy's place, its context. close() has passed, so
+        nobody would let go of what it makes from then on."""
+        if self._closed:
+            raise BrowserClosedError("Session was closed during the request")
+
     def _attach(self, imageless: bool = False) -> Engine:
         """The session's engine; the first call chooses it, `imageless` its kind."""
         if self._closed:
@@ -797,26 +815,27 @@ class AsyncSession:
         failure = relay.failure
         if proxy is None or failure is None or failure[0] < since:
             return None
-        refusal = failure[1]
-        if refusal.reached and not refusal.login and refusal.target != _target_of(url):
-            return None  # Another site's connection, not this page's.
-        return _proxy_failure(refusal, url)
+        return None if _of_another(failure[1], url) else _proxy_failure(failure[1], url)
 
-    def _refused_ahead(self, engine: Engine, cdp, proxy: Proxy | None, context: str, url: str):
-        """Raise the proxy's refusal of the tunnel opened ahead for this page, if it has
-        come: the context goes, and Chromium never tries what the proxy has just refused."""
-        ahead = self._aheads.get(context)
-        if ahead is None or not ahead.done():
+    def _refused_ahead(
+        self, engine: Engine, cdp, proxy: Proxy | None, context: str, url: str, ahead
+    ) -> None:
+        """Raise the proxy's refusal of the tunnel opened `ahead` for this context's first
+        page, if it has come and holds for this page: Chromium never tries what the proxy
+        has just refused. The context goes, unless another request works in it."""
+        if ahead is None or not ahead.done() or ahead.cancelled():
             return
-        failure = None if ahead.cancelled() else ahead.exception()
-        error = _proxy_failure(failure, url) if failure is not None else None
-        if error is None:  # Open; or another kind of login, which Chromium gives when asked.
+        failure = ahead.exception()
+        if failure is None or _of_another(failure, url):
             return
-        del self._aheads[context]
+        error = _proxy_failure(failure, url)
+        if error is None:  # Another kind of login, which Chromium gives when asked.
+            return
+        self._aheads.pop(context, None)
         relay = self._relays.get(proxy)
         if relay is not None:
             relay.discard(ahead)  # A retry asks the proxy again.
-        if self._contexts.get(proxy) == context:
+        if self._busy[proxy] <= 1 and self._contexts.get(proxy) == context:
             del self._contexts[proxy]
             self._dispose(engine, cdp, context)
         raise error
@@ -869,12 +888,20 @@ class AsyncSession:
         return task
 
     async def _relay(self, proxy: Proxy | None) -> Relay:
-        relay = self._relays.get(proxy)
-        if relay is None:
-            relay = Relay(proxy, self._resolver)
-            await relay.start()
-            self._relays[proxy] = relay
-        return relay
+        # One request at a time: two of a new session come here at once, and with a relay
+        # each, the first one's would be forgotten, to listen for as long as the process runs.
+        async with self._relaying:
+            relay = self._relays.get(proxy)
+            if relay is None:
+                relay = Relay(proxy, self._resolver)
+                try:
+                    await relay.start()
+                    self._check_open()
+                except BaseException:
+                    await relay.close()
+                    raise
+                self._relays[proxy] = relay
+            return relay
 
     async def _server_for(self, proxy: Proxy | None) -> str | None:
         """The proxy Chromium is given: the real one, or the relay that does for it what
@@ -911,6 +938,7 @@ class AsyncSession:
         """The browser context of `proxy`; a new one is taken from the engine's spares when
         `spare` allows (a rendered page: a status or raw read is cheaper without a window).
         The tunnel to `plan`'s site opens while a new one is made."""
+        self._check_open()
         if self._bound != engine.generation:
             self._contexts.clear()  # They died with the Chromium that held them.
             self._bound = engine.generation
@@ -920,6 +948,7 @@ class AsyncSession:
         async with self._lock:
             if proxy in self._contexts:
                 return self._contexts[proxy]
+            self._check_open()
             # Independent of each other: sent together, as a busy browser answers each one
             # only after its queue, and one after another they would wait in it in turn.
             setup = []
@@ -981,6 +1010,12 @@ class AsyncSession:
             ready = asyncio.ensure_future(asyncio.gather(*setup))
             ready.add_done_callback(_retrieved)
             self._ready[context] = ready
+            if self._closed:  # Meanwhile: close() did not see this one.
+                self._dispose(engine, cdp, context)
+                relay = self._relays.pop(proxy, None)
+                if relay is not None:
+                    spawn(relay.close())
+                self._check_open()
             self._contexts[proxy] = context
             for old in tuple(self._contexts):
                 if len(self._contexts) <= _MAX_CONTEXTS:
@@ -994,22 +1029,29 @@ class AsyncSession:
         ready = self._ready.get(context)
         if ready is None:
             return
-        try:
-            await asyncio.shield(ready)
-        except Exception:
+        await asyncio.wait({ready})
+        if ready.cancelled():  # The context has gone (_forget_setup), and its session closed.
+            raise BrowserClosedError("Session was closed during the request")
+        self._ready.pop(context, None)
+        error = ready.exception()
+        if error is not None:
             if self._contexts.get(proxy) == context:
                 del self._contexts[proxy]
                 self._dispose(engine, cdp, context)
-            self._ready.pop(context, None)
-            raise
-        self._ready.pop(context, None)
+            raise error
 
     async def _setup_done(self, context: str) -> None:
         """Before a context's cookies are read: its setup, which sets some, is over."""
         ready = self._ready.get(context)
         if ready is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.shield(ready)
+            await asyncio.wait({ready})
+
+    def _forget_setup(self, context: str) -> None:
+        """A context goes, maybe before its setup is done: Chromium does not answer all that
+        was asked for it then, and the wait would last until the command's timeout."""
+        ready = self._ready.pop(context, None)
+        if ready is not None:
+            ready.cancel()
 
     def _forget_retired(self, engine: Engine) -> None:
         """Drop the browser contexts, cookies with them, of identities a sticky pool has
@@ -1023,6 +1065,7 @@ class AsyncSession:
                 self._dispose(engine, cdp, self._contexts.pop(proxy))
 
     def _dispose(self, engine: Engine, cdp, context: str) -> None:
+        self._forget_setup(context)
         self._aheads.pop(context, None)
         self._seeded = {seeded for seeded in self._seeded if seeded[0] != context}
         self._used.discard(context)
@@ -1342,6 +1385,7 @@ class AsyncSession:
         revived = False
         while True:
             attempt += 1
+            self._check_open()  # After a pause, the session may be gone.
             if self._max_bytes is not None and self._traffic["received"] >= self._max_bytes:
                 raise TrafficLimitExceeded(
                     f"The session has received {self._traffic['received']} bytes, its "
@@ -1471,6 +1515,7 @@ class AsyncSession:
         held = None  # The context whose cookies this tab may change.
         self._busy[proxy] += 1
         try:
+            self._check_open()
             cdp = await engine.connect()
             mark = clock()
             context = await self._context(
@@ -1479,7 +1524,8 @@ class AsyncSession:
             timings["context"] = clock() - mark
             self._http.hold(context)
             held = context
-            self._refused_ahead(engine, cdp, proxy, context, plan.url)
+            ahead = self._aheads.get(context)
+            self._refused_ahead(engine, cdp, proxy, context, plan.url, ahead)
             cookies = self._cookies_for(plan, context)
             if cookies:
                 await cdp.send(
@@ -1501,6 +1547,7 @@ class AsyncSession:
                         engine.discard(tab)  # That page does not answer: another tab.
                         tab = None
                         tab = await engine.checkout(context, make, drawn)
+                    self._check_open()
                     self._tabs.add(tab)
                     timings["reused_tab"] = tab.loads > 0
                     # Nothing has loaded in this context yet. Exact byte counts, which need
@@ -1514,26 +1561,29 @@ class AsyncSession:
                     self._used.add(context)
                     # Reading the browser's own User-Agent is part of its start, which no
                     # timeout counts. It runs while the first tab opens; waiting for the
-                    # rest of it does not use up this request's budget.
+                    # rest of it does not use up this request's budget. Nor does the place
+                    # lookup, however long it takes: it has a timeout of its own.
                     loop_clock = asyncio.get_running_loop().time
-                    before = loop_clock()
+                    left = budget.when() - loop_clock()
+                    budget.reschedule(None)
                     identity = await engine.identity()
                     relay = self._relays.get(proxy)
                     if relay is not None:
                         relay.agent = _connect_agent(plan, identity)
                     inside = 0.0  # The place, waited for here: no request time, not the tab's.
-                    if placing is not None:  # As before, the lookup uses no request time.
+                    if placing is not None:
                         inside = clock()
                         plan = await placing
                         inside = clock() - inside
                         timings["place"] += inside
-                    budget.reschedule(budget.when() + (loop_clock() - before))
+                    budget.reschedule(loop_clock() + left)
                     await tab.prepare(plan, identity)
                     if self._profile is not None and not tab.workers_dressed:
                         await self._dress_workers(engine, tab.session, tab.target, plan.persona)
                         tab.workers_dressed = True
                     await self._context_ready(engine, cdp, proxy, context)
-                    self._refused_ahead(engine, cdp, proxy, context, plan.url)
+                    self._refused_ahead(engine, cdp, proxy, context, plan.url, ahead)
+                    self._check_open()
                     timings["tab"], mark = clock() - mark - inside, clock()
                     await tab.navigate()
                     timings["navigate"], mark = clock() - mark, clock()
@@ -1649,6 +1699,8 @@ class AsyncSession:
         except (LeanpageError, TimeoutError) as error:
             # Whatever the tab reported while dying, the cause is what ended it.
             cause = tab.failure if tab is not None and tab.failure is not None else error
+            if self._closed and not isinstance(cause, BrowserClosedError):
+                cause = BrowserClosedError("Session was closed during the request")
             if self._debug_dir:
                 await keep_evidence(self._debug_dir, plan.url, plan.mode, tab, cause)
             if cause is not error:
@@ -2118,27 +2170,29 @@ class AsyncSession:
     ) -> Response:
         """mode="http": the request Chrome would send, without a tab; see httpmode.py.
         `jar=False`: without the session's cookies, and without a browser context."""
+        self._check_open()
         cdp = await engine.connect()
         context = None
-        if jar:
-            context = await self._context(engine, cdp, proxy)
-            await self._context_ready(engine, cdp, proxy, context)  # Its cookies are sent too.
-            cookies = self._cookies_for(plan, context)
-            if cookies:
-                await cdp.send(
-                    "Storage.setCookies", {"cookies": cookies, "browserContextId": context}
-                )
-                self._http.forget(context)
-        route = await self._curl_route(proxy)
-        self._busy[proxy] += 1
+        self._busy[proxy] += jar  # Its context, from here on not another request's to drop.
         try:
+            if jar:
+                context = await self._context(engine, cdp, proxy)
+                await self._context_ready(engine, cdp, proxy, context)  # Its cookies go too.
+                cookies = self._cookies_for(plan, context)
+                if cookies:
+                    await cdp.send(
+                        "Storage.setCookies", {"cookies": cookies, "browserContextId": context}
+                    )
+                    self._http.forget(context)
+            route = await self._curl_route(proxy)
+            self._check_open()
             response = await self._http.send(cdp, context, engine, plan, proxy, route)
         except (LeanpageError, TimeoutError) as error:
             if self._debug_dir:
                 await keep_evidence(self._debug_dir, plan.url, plan.mode, None, error)
             raise
         finally:
-            self._busy[proxy] -= 1
+            self._busy[proxy] -= jar
         if plan.extract is not None:
             response.data = extract_html(response.text, plan.extract, response.url)
         if self._debug_dir and response.status_code >= 400:
@@ -2211,6 +2265,7 @@ class AsyncSession:
 
         page = None
         try:
+            self._check_open()
             cdp = await engine.connect()
             context = await self._context(engine, cdp, proxy)
             await self._context_ready(engine, cdp, proxy, context)
@@ -2281,6 +2336,7 @@ class AsyncSession:
             page._adopt = adopt
             if self._state is not None:
                 page._before_close = self._remember_page
+            self._check_open()
             self._pages.add(page)
             if url is not None:
                 site = _site(url)
@@ -2530,6 +2586,8 @@ class AsyncSession:
         if engine is None:
             return
         contexts = tuple(self._contexts.values())
+        for context in contexts:
+            self._forget_setup(context)
         self._contexts.clear()
         self._seeded.clear()
         try:

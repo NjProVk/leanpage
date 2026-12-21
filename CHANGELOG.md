@@ -126,6 +126,13 @@
   are closed with their session again.
 - spare_contexts made their tab with the Network domain on, which a fresh context does not
   need.
+- A request still running when its session was closed (`asyncio.gather()` raises the first
+  failure and leaves the others running, and `async with` then closes the session under
+  them) went on. One that was making its browser context left it in the browser; one that
+  waited to try again started a browser, which nobody stopped. Such a request now ends with
+  `BrowserClosedError`, and what it had made goes with it.
+- The relay logged a warning about a connection from "another user (uid 0)" when Chromium
+  closed a connection before using it.
 - A page whose site asks for a login (401 with `WWW-Authenticate`) failed in fast and full
   mode and on live pages with `NavigationError: net::ERR_INVALID_AUTH_CREDENTIALS`, unless
   the session used an HTTP proxy with a login: Chrome answers such a request itself and,

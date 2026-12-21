@@ -25,7 +25,13 @@ import warnings
 from urllib.parse import urljoin, urlsplit
 
 from . import compat
-from .errors import LeanpageError, NavigationError, ProxyError, RequestTimeout
+from .errors import (
+    BrowserClosedError,
+    LeanpageError,
+    NavigationError,
+    ProxyError,
+    RequestTimeout,
+)
 from .response import Response, decode
 
 log = logging.getLogger(__name__)
@@ -520,6 +526,7 @@ class HttpClients:
         self._jars: dict[str, list] = {}
         self._held: dict[str, int] = {}  # Contexts with a tab or a page at work: not kept.
         self._changes = 0  # Counts every change, for a jar read while one happened.
+        self._closed = False
 
     def hold(self, context: str) -> None:
         """A tab or a page works in `context`: its cookies may change at any time."""
@@ -562,6 +569,8 @@ class HttpClients:
 
     def _client(self, route: str | None, verify: bool):
         """A client per proxy address for curl, as `Proxy.curl` or a relay gives it."""
+        if self._closed:  # Nobody would close a client made now.
+            raise BrowserClosedError("Session was closed during the request")
         key = (route, verify)
         client = self._clients.get(key)
         if client is None:
@@ -587,6 +596,7 @@ class HttpClients:
         return client
 
     async def close(self) -> None:
+        self._closed = True
         clients, self._clients = list(self._clients.values()), {}
         for client in clients:
             with contextlib.suppress(Exception):

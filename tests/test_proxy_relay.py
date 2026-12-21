@@ -4,6 +4,7 @@ opened ahead, a refusal known before the page loads."""
 import asyncio
 import base64
 import contextlib
+import gc
 import os
 import socket
 import struct
@@ -14,6 +15,7 @@ from pathlib import Path
 import pytest
 
 import leanpage
+from helpers import closed_port
 from leanpage import AsyncSession, ProxyError
 from leanpage import engine as engine_module
 from leanpage import relay as relay_module
@@ -353,3 +355,91 @@ def test_with_tabs_taken_the_tunnel_opens_before_the_tab():
         scenario_with(test, delay=0.2)
     finally:
         engine_module._options = saved
+
+
+def test_requests_of_a_new_session_at_once_share_one_relay(monkeypatch):
+    # The tunnel to the first page opens before the request has its context, and so for both
+    # requests at once: a relay each would leave one listening with nobody to close it.
+    started: list[Relay] = []
+    start = Relay.start
+
+    async def noted(self):
+        started.append(self)
+        return await start(self)
+
+    monkeypatch.setattr(Relay, "start", noted)
+
+    async def test(secure, plain, proxy):
+        async with AsyncSession(proxy=proxy.url("anna"), verify=False) as session:
+            pages = [session.get(secure.url("/headers")), session.get(secure.url("/state"))]
+            assert [page.status_code for page in await asyncio.gather(*pages)] == [200, 200]
+        assert len(started) == 1
+        assert started[0]._server is None, "closed with its session"
+
+    with relay_setting(True):
+        scenario_with(test, delay=0.05)
+
+
+def test_a_relay_whose_request_is_cancelled_as_it_starts_does_not_go_on_listening():
+    def listening() -> list:
+        servers = [o for o in gc.get_objects() if isinstance(o, asyncio.base_events.Server)]
+        return [server for server in servers if server.is_serving()]
+
+    async def scenario():
+        before = len(listening())
+        for turns in range(8):  # At every point of its start.
+            session = AsyncSession(proxy="http://anna:pw@127.0.0.1:9")
+            starting = asyncio.ensure_future(session._relay(session._proxy))
+            for _ in range(turns):
+                await asyncio.sleep(0)
+            starting.cancel()
+            await asyncio.gather(starting, return_exceptions=True)
+            await session.close()
+            await asyncio.gather(*(relay.close() for relay in session._relays.values()))
+            assert len(listening()) == before, f"left listening when cancelled after {turns} turns"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("scheme", ["https", "http"])
+def test_a_dead_proxy_is_a_proxy_error_to_every_request_at_once(scheme):
+    async def scenario():
+        dead = f"http://anna:pw@127.0.0.1:{closed_port()}"
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            for _ in range(3):
+                async with AsyncSession(proxy=dead, verify=False, retry=0) as session:
+                    pages = [session.get(f"{scheme}://site.test/{n}") for n in range(3)]
+                    errors = await asyncio.gather(*pages, return_exceptions=True)
+                for error in errors:
+                    assert isinstance(error, ProxyError), repr(error)
+                    assert "ERR_PROXY_CONNECTION_FAILED" in str(error)
+
+    with relay_setting(True):
+        asyncio.run(scenario())
+
+
+def test_a_site_the_proxy_refuses_does_not_end_the_request_to_another(monkeypatch):
+    # Both are the first of their session: they share its context, whose tunnel opened ahead
+    # is the first one's.
+    prepare = Tab.prepare
+
+    async def slow(self, plan, identity):  # The proxy's answer comes meanwhile.
+        await prepare(self, plan, identity)
+        await asyncio.sleep(0.7 if plan.url.endswith("/headers") else 0.5)
+
+    monkeypatch.setattr(Tab, "prepare", slow)
+
+    async def test(secure, plain, proxy):
+        proxy.blocked = (443,)
+        async with AsyncSession() as keeper:
+            await keeper.start()
+            async with AsyncSession(proxy=proxy.url("anna"), verify=False, retry=0) as session:
+                pages = [session.get("https://127.0.0.1/"), session.get(secure.url("/headers"))]
+                refused, allowed = await asyncio.gather(*pages, return_exceptions=True)
+        assert isinstance(refused, ProxyError) and "403" in str(refused)
+        assert not isinstance(allowed, Exception), repr(allowed)
+        assert allowed.status_code == 200
+
+    with relay_setting(True):
+        scenario_with(test, delay=0.25)
