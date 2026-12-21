@@ -75,6 +75,54 @@ async def _listen(client, ssl=None):
         await server.wait_closed()
 
 
+class Pages:
+    """A site of the pages given: path -> (status, headers, body), a list of those for one
+    visit after another (the last one goes on), or a coroutine function of the writer that
+    answers by itself. `seen` has (method, target, headers, body) of every request."""
+
+    def __init__(self, pages: dict):
+        self.pages = pages
+        self.seen: list[tuple[str, str, dict[str, str], bytes]] = []
+        self._visits: dict[str, int] = {}
+        self._tasks: set[asyncio.Task] = set()
+
+    async def __aenter__(self) -> "Pages":
+        self._server, self.port = await _listen(self._client)
+        return self
+
+    async def __aexit__(self, *_) -> None:
+        self._server.close()
+        for task in tuple(self._tasks):
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+
+    def url(self, path: str) -> str:
+        return f"http://127.0.0.1:{self.port}{path}"
+
+    async def _client(self, reader, writer) -> None:
+        self._tasks.add(asyncio.current_task())
+        try:
+            while request := await _read_request(reader):
+                self.seen.append(request)
+                path = urlsplit(request[1]).path
+                page = self.pages.get(path, (404, {}, "no such page"))
+                if isinstance(page, list):
+                    visit = self._visits[path] = self._visits.get(path, 0) + 1
+                    page = page[min(visit, len(page)) - 1]
+                if callable(page):
+                    await page(writer)
+                else:
+                    status, headers, body = page
+                    fields = {"Content-Type": "text/html; charset=utf-8", **headers}
+                    writer.write(_response(status, body.encode(), fields.items()))
+                await writer.drain()
+        except (ConnectionError, asyncio.IncompleteReadError, ValueError):
+            pass
+        finally:
+            self._tasks.discard(asyncio.current_task())
+            writer.close()
+
+
 class Origin:
     """A tiny site: JS-rendered content, a second host name, echo, cookies, slow parts."""
 

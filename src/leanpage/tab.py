@@ -164,7 +164,9 @@ _SNAPSHOT = """(() => {
 
 
 # Resolves true once SELECTOR matches, false after a second without it; a selector that is
-# not CSS rejects with its SyntaxError.
+# not CSS rejects with its SyntaxError. A match counts once the document has come to MOMENT
+# (_MOMENTS), or stopped loading before it (`halted`): one that has replaced the first may
+# still be on its way, its list still empty.
 _APPEARS = """new Promise((resolve, reject) => {
   let observer = null, timer = 0;
   const finish = value => {
@@ -172,9 +174,16 @@ _APPEARS = """new Promise((resolve, reject) => {
     clearTimeout(timer);
     resolve(value);
   };
+  const come = () => {
+    if (!MOMENT || document.readyState === 'complete') return true;
+    const entry = performance.getEntriesByType('navigation')[0];
+    return !entry || entry[MOMENT] > 0;
+  };
   const check = () => {
     try {
-      if (document.querySelector(SELECTOR)) finish(true);
+      if (!document.querySelector(SELECTOR)) return;
+      if (come()) finish(true);
+      else setTimeout(check, 20);
     } catch (error) {
       if (observer) observer.disconnect();
       clearTimeout(timer);
@@ -188,6 +197,15 @@ _APPEARS = """new Promise((resolve, reject) => {
 })"""
 
 
+_MOMENTS = {
+    "commit": "",
+    "domcontentloaded": "domContentLoadedEventStart",
+    "settled": "domContentLoadedEventStart",
+    "load": "loadEventStart",
+    "networkidle": "loadEventStart",
+}
+
+
 # scroll="end" stops after this many screens however long the page is; on most pages the
 # request's timeout comes first, and the page is read a second before it.
 _MOST_SCREENS = 250
@@ -195,6 +213,12 @@ _MOST_SCREENS = 250
 _BOTTOM_PATIENCE = 2.0
 _MATCHES = "selector => [...document.querySelectorAll(selector)].map(e => e.outerHTML)"
 
+# The page before a request's, in the tab it goes straight on in (`refresh`), stays put: what
+# it does as its requests are cut off, such as going to /error, would pass for the request's
+# own navigation. This cancels every navigation a page starts, and none of ours.
+_STAY = """try {
+  navigation.addEventListener('navigate', event => event.preventDefault());
+} catch (error) {}"""
 # What the next page of a reused tab could read of the one before it. The tab's navigations
 # keep its browsing context group, so window.name would last across sites.
 _FORGET = "try { sessionStorage.clear() } catch (error) {} window.name = ''"
@@ -204,6 +228,10 @@ _QUIET = "try { for (let id = setTimeout(() => {}); id > 0; id--) clearTimeout(i
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 # What a new tab has before `prepare` sends anything: a setting at this value needs no call.
 _INITIAL = {"insecure": False, "bare": False, "network": False, "blocked": ()}
+
+
+class _Over(Exception):
+    """The wait for the page is over: the request's answer is one that shows no page."""
 
 
 def _address(url: str) -> tuple:
@@ -363,14 +391,24 @@ class Tab:
         self.commits: list[str] = []  # Top-level documents committed during this request.
         self.loader: str | None = None  # The document to wait for: ours, or one that replaced it.
         self.reached: dict[str | None, set[str]] = {}
+        # The document that has stopped loading. One whose script goes elsewhere as it is
+        # parsed is parsed no further, even when it then stays (a 204, a download, tg://),
+        # nor after window.stop(): it never comes to DOMContentLoaded.
+        self.halted: str | None = None
         self.status = 0
         self.reason = ""
         self.response_headers: dict[str, str] = {}
         self.final_url: str | None = None
         # Redirects followed on the way to the document: (url, status, reason, headers).
         self.hops: list[tuple[str, int, str, dict[str, str]]] = []
+        self.sent = False  # Our navigation has been asked for.
         self.stopped = False  # We ended the navigation ourselves, at the response we wanted.
         self.unexpected = False  # Stopped there for its status (expect_status, a 429).
+        self.over = False  # Stopped, and that response read: a page still there is no answer.
+        # The answer and the redirects of a document the page shown goes on to: the request's
+        # once it is shown too. A 204 or a download leaves the page where it was.
+        self._next: tuple | None = None
+        self._next_hops: list[tuple[str, int, str, dict[str, str]]] = []
         self.body: bytes | None = None
         self.first = True  # The request we were asked to send has not left yet.
         self.answered = False  # Its final, non-redirect response has arrived.
@@ -398,8 +436,11 @@ class Tab:
     def current(self) -> bool:
         """Whether what the tab's page asks for is this request's. Not while a page before
         it, which the tab went straight on from (`refresh`), runs on: until this request's
-        document is shown, nothing that page asks for is captured, kept, counted or recorded."""
-        return not self.leftover or (self.ours is not None and self.ours in self.commits)
+        document is shown, nothing that page asks for is captured, kept, counted or recorded.
+        The first document shown is this request's: the page before starts none (_STAY)."""
+        return not self.leftover or bool(
+            self.commits if self.ours is None else self.ours in self.commits
+        )
 
     def _this_request(self, event: dict) -> bool:
         """A request of this request's: any once its document is shown, and before that the
@@ -450,6 +491,7 @@ class Tab:
         self.session = session = attached["sessionId"]
         for method, callback in (
             ("Page.lifecycleEvent", self._lifecycle),
+            ("Page.frameStoppedLoading", self._stopped_loading),
             ("Page.frameNavigated", self._navigated),
             ("Network.dataReceived", self._received),
             ("Network.loadingFinished", self._received),
@@ -688,6 +730,11 @@ class Tab:
             self.reached.setdefault(event.get("loaderId"), set()).add(event.get("name"))
             self.changed.set()
 
+    def _stopped_loading(self, event: dict) -> None:
+        if event.get("frameId") == self.frame and self.commits:
+            self.halted = self.commits[-1]
+            self.changed.set()
+
     def _navigated(self, event: dict) -> None:
         frame = event["frame"]
         if "parentId" in frame:
@@ -695,11 +742,19 @@ class Tab:
         self.frame = frame["id"]
         loader = frame.get("loaderId")
         self.commits.append(loader)
+        if self._next is not None and self._next[0] in (None, loader):
+            self._take(*self._next[1:])
+            self.hops += self._next_hops
+            self._next, self._next_hops = None, []
         # Our own document, or one that replaced it: a script redirect, a challenge reload.
         # A commit from before our navigation (the tab being emptied) is not ours to follow.
         if self.ours is not None and self.ours in self.commits:
             self.loader = loader
         self.changed.set()
+
+    def _take(self, url: str, status: int, reason: str, headers: dict[str, str]) -> None:
+        self.final_url, self.status, self.reason = url, status, reason
+        self.response_headers = headers
 
     def _crashed(self, _event: dict) -> None:
         self.abort(LeanpageError("The page crashed (often: out of memory)"))
@@ -721,6 +776,10 @@ class Tab:
         try:
             kind = event.get("resourceType")
             top = kind == "Document" and event.get("frameId") == self.frame
+            if top and self.leftover and not self.sent:  # The page before's: see _STAY.
+                await self._send("Fetch.failRequest", params | {"errorReason": "Aborted"})
+                return
+            later = self.committed  # A page of this request's is there already.
             if "responseStatusCode" in event or "responseErrorReason" in event:
                 status = event.get("responseStatusCode")
                 if top and status:
@@ -741,19 +800,17 @@ class Tab:
                     if internal:
                         pass
                     elif redirect and plan.follow_redirects:
-                        self.hops.append((event["request"]["url"], status, reason, headers))
+                        hops = self._next_hops if later else self.hops
+                        hops.append((event["request"]["url"], status, reason, headers))
                     elif redirect:
                         # The redirect itself is the answer; its target is never asked for.
                         # Chromium keeps no body for a redirect, so there is none to read.
-                        self.reason = reason
-                        await self._stop_at(event, status, headers, read_body=False)
+                        await self._stop_at(event, status, reason, headers, read_body=False)
                         return
                     else:
-                        self.reason = reason
                         if plan.mode in EARLY:
-                            await self._stop_at(
-                                event, status, headers, read_body=plan.mode == "raw"
-                            )
+                            raw = plan.mode == "raw"
+                            await self._stop_at(event, status, reason, headers, read_body=raw)
                             return
                         unwanted = plan.expect_status is not None and (
                             status not in plan.expect_status
@@ -762,10 +819,13 @@ class Tab:
                             # Not the answer that was asked for: read as raw mode reads it,
                             # before anything is rendered or waited for.
                             self.unexpected = True
-                            await self._stop_at(event, status, headers, read_body=True)
+                            await self._stop_at(event, status, reason, headers, read_body=True)
                             return
-                        self.status, self.response_headers = status, headers
-                        self.final_url = event["request"]["url"]
+                        answer = (event["request"]["url"], status, reason, headers)
+                        if later:
+                            self._next = (event.get("networkId"), *answer)
+                        else:
+                            self._take(*answer)
                         self.answered = True
                         self.changed.set()
                         # A tab that answers logins has refused the site's already.
@@ -986,7 +1046,9 @@ class Tab:
             with contextlib.suppress(LeanpageError, TimeoutError):
                 await self._send("IO.close", {"handle": handle}, timeout=2)
 
-    async def _stop_at(self, event: dict, status: int, headers: dict, *, read_body: bool) -> None:
+    async def _stop_at(
+        self, event: dict, status: int, reason: str, headers: dict, *, read_body: bool
+    ) -> None:
         """End the navigation at this response, before anything is rendered.
 
         Raw mode reads the body first. Status mode does not: the response is cut off right
@@ -999,10 +1061,11 @@ class Tab:
             await self._save_body(event["requestId"], self.plan.save_to)
         elif read_body:
             self.body = await paused_body(self._send, event["requestId"], headers)
-        self.status, self.response_headers = status, headers
-        self.final_url = event["request"]["url"]
+        self._take(event["request"]["url"], status, reason, headers)
+        self.hops += self._next_hops
         self.answered = True
         await self._send("Fetch.failRequest", request | {"errorReason": "Aborted"})
+        self.over = True
         self.changed.set()
 
     async def _auth_required(self, event: dict) -> None:
@@ -1039,6 +1102,7 @@ class Tab:
             params["referrer"] = plan.referer
         # A stopped request never replaces the page: the tab keeps what it had.
         self.dirty = self.dirty or plan.mode not in EARLY
+        self.sent = True
         result = await self._send("Page.navigate", params)
         self._alive()
         error = result.get("errorText")
@@ -1061,7 +1125,20 @@ class Tab:
 
     async def wait(self) -> None:
         """Until the page is as the plan wants it; or, with `stop_when`, until that selector
-        matches, if that comes first. Then `early` says the page was not done."""
+        matches, if that comes first. Then `early` says the page was not done. A page that
+        goes on to an answer that is not to be shown, a 429 say, is waited for no longer."""
+        try:
+            await self._wait()
+        except _Over:
+            self.bodyless = True
+
+    def _waiting(self) -> None:
+        """At every turn of a wait for the page: raises what has ended it."""
+        self._alive()
+        if self.over:
+            raise _Over
+
+    async def _wait(self) -> None:
         if self.bodyless:
             return
         if self.plan.stop_when is None:
@@ -1083,9 +1160,11 @@ class Tab:
         name = LIFECYCLE[self.plan.wait_until]
         while name:
             self.changed.clear()
-            self._alive()
+            self._waiting()
             if name in self.reached.get(self.loader, ()):
                 break
+            if self.halted == self.loader and name != LIFECYCLE["networkidle"]:
+                break  # All there will be of it.
             await self.changed.wait()
         if self.plan.wait_until == "settled":
             await self._settled()
@@ -1100,7 +1179,7 @@ class Tab:
                 or plan.scroll
                 or plan.collect
             )
-            await self._present(plan.wait_for, 0.05, read)
+            await self._present(plan.wait_for, 0.05, read, _MOMENTS[plan.wait_until])
         if self.plan.wait_for_response:
             await self._answered(self.plan.wait_for_response)
 
@@ -1109,25 +1188,49 @@ class Tab:
         tests = [_url_matcher((pattern,)) for pattern in patterns]
         while True:
             self.changed.clear()
-            self._alive()
+            self._waiting()
             if self._captured_all.is_set() and all(
                 any(test.fullmatch(record["url"]) for record in self.captured) for test in tests
             ):
                 return
             await self.changed.wait()
 
-    async def _present(self, selector: str, interval: float, read: bool = False) -> None:
-        """Until an element matches. The page watches its own DOM and answers the moment
-        one appears; every second it answers anyway, so that a tab that failed is noticed.
-        With `read`, the answer is the page itself, read as `snapshot` reads it."""
-        expression = _APPEARS.replace("SELECTOR", json.dumps(selector))
+    async def _ask(self, params: dict, timeout: float | None = None, check=None) -> dict:
+        """Runtime.evaluate of a script that answers in its own time; what ends the tab's
+        request meanwhile (the session closed, a crash) is raised at once: `check` raises it,
+        by default _alive()."""
+        check = check or self._alive
+        answer = asyncio.ensure_future(self._send("Runtime.evaluate", params, timeout))
+        try:
+            while not answer.done():
+                self.changed.clear()
+                check()
+                changed = asyncio.ensure_future(self.changed.wait())
+                try:
+                    await asyncio.wait({answer, changed}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    changed.cancel()
+            return await answer
+        finally:
+            if not answer.done():
+                answer.cancel()
+                await asyncio.gather(answer, return_exceptions=True)
+
+    async def _present(
+        self, selector: str, interval: float, read: bool = False, moment: str = ""
+    ) -> None:
+        """Until an element matches, in a document that has come to `moment` (_MOMENTS). The
+        page watches its own DOM and answers the moment one appears, or after a second. With
+        `read`, the answer is the page itself, read as `snapshot` reads it."""
+        expression = _APPEARS.replace("MOMENT", json.dumps(moment))
+        expression = expression.replace("SELECTOR", json.dumps(selector))
         if read:
             expression = f"{expression}.then(found => found ? {self._snapshot_script()} : false)"
         params = {"expression": expression, "awaitPromise": True, "returnByValue": True}
         while True:
-            self._alive()
+            self._waiting()
             try:
-                reply = await self._send("Runtime.evaluate", params)
+                reply = await self._ask(params, check=self._waiting)
             except ProtocolError:
                 reply = {}  # The document is being replaced by a navigation: ask the next one.
             # A rejected promise (a selector that is not CSS) has its error as the value.
@@ -1145,9 +1248,9 @@ class Tab:
     async def _settled(self) -> None:
         params = {"expression": SETTLED, "awaitPromise": True, "returnByValue": True}
         while True:
-            self._alive()
+            self._waiting()
             try:
-                reply = await self._send("Runtime.evaluate", params)
+                reply = await self._ask(params, check=self._waiting)
             except ProtocolError:
                 reply = {}  # Replaced by a navigation before it settled: watch the next one.
             if reply.get("result", {}).get("value") is True:
@@ -1165,7 +1268,8 @@ class Tab:
             size = (view["clientWidth"], view["clientHeight"])
             await human.visit(self._send, self.input_state, size, until)
         if len(self.commits) > commits and not self.early:
-            await self._done()
+            with contextlib.suppress(_Over):
+                await self._done()
 
     async def scroll_through(self, until: float) -> list[str]:
         """Scroll down screen by screen, as `plan.scroll` says, until `until` (event loop
@@ -1247,8 +1351,7 @@ class Tab:
 
     async def evaluate(self, expression: str | None = None):
         """Run the caller's script in the page and return its JSON-serialisable value."""
-        reply = await self._send(
-            "Runtime.evaluate",
+        reply = await self._ask(
             {
                 "expression": self.plan.evaluate if expression is None else expression,
                 "awaitPromise": True,
@@ -1333,15 +1436,16 @@ class Tab:
 
     async def refresh(self, url: str) -> bool:
         """Ready a tab that still holds its last page for a request to `url`, without the
-        trip through about:blank: the page stops loading, what the next page could read of
-        it is cleared, its timers too, and the navigation replaces the rest. The same address
-        again is a new load all the same; only one with a fragment would be a jump within the
-        page, so that page is emptied first. False when the page does not answer: the tab is
-        of no use."""
-        tell = {"expression": f"{_FORGET}; {_QUIET}; location.href", "returnByValue": True}
+        trip through about:blank: the page is held where it is, what the next page could read
+        of it is cleared, its timers too, it stops loading, and the navigation replaces the
+        rest. The same address again is a new load all the same; only one with a fragment
+        would be a jump within the page, so that page is emptied first. False when the page
+        does not answer: the tab is of no use."""
+        script = f"{_STAY}; {_FORGET}; {_QUIET}; location.href"
+        tell = {"expression": script, "returnByValue": True}
         outcomes = await asyncio.gather(
-            self._send("Page.stopLoading", timeout=2),
             self._send("Runtime.evaluate", tell, timeout=2),
+            self._send("Page.stopLoading", timeout=2),
             return_exceptions=True,
         )
         for outcome in outcomes:
@@ -1351,7 +1455,7 @@ class Tab:
                 return False
             if isinstance(outcome, BaseException):
                 raise outcome
-        told = outcomes[1]
+        told = outcomes[0]
         here = told.get("result", {}).get("value") if isinstance(told, dict) else None
         if isinstance(here, str) and not ("#" in url and _address(here) == _address(url)):
             self.leftover = True

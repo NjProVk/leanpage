@@ -1,5 +1,6 @@
 """Reading a page early (stop_when) and once its DOM has settled (wait_until="settled")."""
 
+import asyncio
 import time
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from helpers import run
 from leanpage import AsyncSession
 from leanpage.tab import Tab
+from servers import Pages
 
 
 def test_stop_when_reads_the_page_as_soon_as_the_selector_matches():
@@ -116,3 +118,141 @@ def test_a_live_page_waits_for_an_element_by_watching(monkeypatch):
                     await page.wait_for("p[[", timeout=2)
 
     run(scenario)
+
+
+def goes_on_to(path: str) -> tuple:
+    """A page whose script goes on to another one, as a check for robots does."""
+    script = f"setTimeout(() => location.replace('{path}'), 50)"
+    return 200, {}, f"<title>first</title><p>wait</p><script>{script}</script>"
+
+
+def test_a_refusal_the_page_goes_on_to_ends_the_wait_at_once():
+    # Cut at its response, it leaves the first page in the tab, where nothing would match.
+    later = [
+        (200, {}, "<title>room</title><script>setTimeout(() => location.reload(), 50)</script>"),
+        (503, {"X-Visit": "2"}, "busy"),
+        (200, {"X-Visit": "3"}, "<ul id=list><li>one</li></ul>"),
+    ]
+    pages = {
+        "/first": goes_on_to("/sorry"),
+        "/sorry": (429, {"Retry-After": "7"}, "<title>sorry</title>unusual traffic"),
+        "/room": later,
+    }
+
+    async def scenario() -> None:
+        async with Pages(pages) as site, AsyncSession(expect_status=200, timeout=20) as session:
+            await session.start()
+            for options in ({"wait_for": "#list"}, {"wait_for": "#list", "stop_when": "#none"}):
+                started = time.perf_counter()
+                page = await session.get(site.url("/first"), **options)
+                assert time.perf_counter() - started < 5, "not the whole timeout"
+                assert page.status_code == 429 and page.headers["retry-after"] == "7"
+                assert "unusual traffic" in page.text and page.url == site.url("/sorry")
+            page = await session.get(site.url("/room"), wait_for="#list")
+            assert (page.status_code, page.headers["x-visit"], page.text) == (503, "2", "busy")
+
+    asyncio.run(scenario())
+
+
+def test_a_page_that_replaces_the_first_is_waited_for_as_the_first_is():
+    # Its container comes at once, what is in it half a second later.
+    async def slow(writer) -> None:
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+            b"<!doctype html><title>list</title><ul id=list>"
+        )
+        await writer.drain()
+        await asyncio.sleep(0.5)
+        writer.write(b"<li>one</li><li>two</li></ul><p id=end>end</p>")
+        writer.close()
+
+    async def scenario() -> None:
+        async with Pages({"/first": goes_on_to("/list"), "/list": slow}) as site:
+            async with AsyncSession() as session:
+                for path in ("/list", "/first"):
+                    page = await session.get(site.url(path), wait_for="#list")
+                    assert page.complete and page.title == "list"
+                    assert page.text.count("<li>") == 2 and 'id="end"' in page.text, path
+                soon = await session.get(site.url("/first"), wait_for="#list", wait_until="commit")
+                assert 'id="end"' not in soon.text, "with commit, as soon as it is there"
+
+    asyncio.run(scenario())
+
+
+def test_an_answer_that_shows_no_page_does_not_speak_for_the_one_shown():
+    # The page's script starts a download, or asks for an address with nothing to show.
+    pages = {
+        "/nothing": (204, {"X-Page": "nothing"}, ""),
+        "/file": (200, {"X-Page": "file", "Content-Disposition": "attachment"}, "PK"),
+        "/moved": (302, {"Location": "/file"}, ""),
+        "/last": (200, {"X-Page": "last"}, "<title>last</title>"),
+    }
+    first = "<title>first</title><p id=p>text</p><script>location.href = '{}'</script>"
+    for path in tuple(pages):
+        pages[f"/to{path}"] = (200, {"X-Page": "first"}, first.format(path))
+    wait = "new Promise(done => setTimeout(done, 400))"
+
+    async def scenario() -> None:
+        async with Pages(pages) as site, AsyncSession() as session:
+            for path in ("/nothing", "/file", "/moved"):
+                page = await session.get(site.url(f"/to{path}"), wait_for="#p", evaluate=wait)
+                assert (page.status_code, page.headers["x-page"]) == (200, "first"), path
+                assert page.url == site.url(f"/to{path}") and not page.history
+                assert page.title == "first"
+            page = await session.get(site.url("/to/last"), wait_until="settled")
+            assert (page.headers["x-page"], page.title) == ("last", "last"), "shown: it speaks"
+
+    asyncio.run(scenario())
+
+
+def test_a_page_that_stops_itself_as_it_is_parsed_is_not_waited_for_in_vain():
+    # Chromium parses such a page no further and never says DOMContentLoaded of it.
+    page = "<title>first</title><p id=p>text</p><script>{}</script><p id=after>after</p>"
+    ways = {
+        "/nothing": "location.href = '/empty'",
+        "/app": "location.href = 'tg://resolve?domain=x'",
+        "/stop": "window.stop()",
+    }
+    pages = {path: (200, {}, page.format(script)) for path, script in ways.items()}
+    pages["/empty"] = (204, {}, "")
+
+    async def scenario() -> None:
+        async with Pages(pages) as site, AsyncSession(timeout=20) as session:
+            await session.start()
+            for path in ways:
+                for options in ({}, {"wait_for": "#p"}, {"wait_until": "load"}):
+                    started = time.perf_counter()
+                    page = await session.get(site.url(path), **options)
+                    assert time.perf_counter() - started < 5, (path, options)
+                    assert page.complete and "text" in page.text and page.status_code == 200
+
+    asyncio.run(scenario())
+
+
+def test_the_page_before_goes_nowhere_while_the_next_is_asked_for():
+    # As its request is cut off it goes to /error. Taken for the next request's navigation,
+    # that one had the POST's body and headers, and the POST went out as a GET.
+    async def never(writer) -> None:
+        await asyncio.sleep(60)
+
+    leaves = "fetch('/never').catch(() => { location.href = '/error' })"
+    pages = {
+        "/one": (200, {}, f"<title>one</title><p id=p>x</p><script>{leaves}</script>"),
+        "/never": never,
+        "/error": (500, {}, "<title>error</title>"),
+        "/save": (200, {}, "<title>saved</title>"),
+    }
+
+    async def scenario() -> None:
+        async with Pages(pages) as site, AsyncSession(headers={"X-Api": "1"}) as session:
+            for _ in range(15):
+                await session.get(site.url("/one"), wait_for="#p")
+                page = await session.post(site.url("/save"), json={"n": 1})
+                assert (page.status_code, page.title) == (200, "saved")
+            seen = [(method, target) for method, target, _, _ in site.seen]
+            assert seen.count(("POST", "/save")) == 15 and ("GET", "/save") not in seen
+            assert not [target for _, target in seen if target == "/error"]
+            sent = [headers for _, target, headers, _ in site.seen if target == "/save"]
+            assert all(headers.get("x-api") == "1" for headers in sent)
+
+    asyncio.run(scenario())

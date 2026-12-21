@@ -135,6 +135,19 @@
   `BrowserClosedError`, and what it had made goes with it.
 - The relay logged a warning about a connection from "another user (uid 0)" when Chromium
   closed a connection before using it.
+- With `expect_status` or `detect_blocks`, a page whose script went on to a 429 or another
+  status not asked for (a check for robots that reloads itself, say) was waited for until the
+  timeout. The answer now comes at once, as when it is the first one.
+- `wait_for` matched in a page that replaced the first while that page was still arriving, and
+  returned it without the rest. It now waits for the new page as `wait_until` says, as it does
+  for the first.
+- In a session that loads several pages, a page whose script goes elsewhere as its requests
+  are cut off (to `/login`, `/error`) could have that taken for the next request: a `post()`
+  went out as a GET, headers were not sent, the other page came back.
+- A page that starts a download, or an address with nothing to show (a 204, `tg://`), as it is
+  parsed was waited for until the timeout: Chromium parses such a page no further and never
+  says that it is done. Nor did its status and headers stay its own.
+- `transferred` and `max_bytes` left out some documents loaded in a tab used before.
 - A page whose site asks for a login (401 with `WWW-Authenticate`) failed in fast and full
   mode and on live pages with `NavigationError: net::ERR_INVALID_AUTH_CREDENTIALS`, unless
   the session used an HTTP proxy with a login: Chrome answers such a request itself and,

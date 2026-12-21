@@ -1620,7 +1620,8 @@ class AsyncSession:
             status, headers = tab.status, tab.response_headers
             final = tab.final_url or plan.url
             reason = tab.reason
-            if plan.mode in EARLY or tab.unexpected:
+            cut = plan.mode in EARLY or tab.unexpected  # Ended at its response.
+            if cut:
                 body = tab.body or b""
                 text = decode(body, headers.get("content-type", "")) if body else ""
                 response = Response(
@@ -1686,8 +1687,8 @@ class AsyncSession:
             response.transferred = tab.transferred
             if tab.bodyless and not tab.counting:  # No page to count its own bytes.
                 response.transferred = _estimated("raw", headers, tab)
-            if plan.mode in EARLY or tab.unexpected:  # Ended at the response, uncounted.
-                read = "raw" if tab.unexpected else plan.mode
+            if cut:  # Uncounted.
+                read = plan.mode if plan.mode in EARLY else "raw"
                 response.transferred = max(tab.transferred, _estimated(read, headers, tab))
             if tab.har is not None:
                 tab.har.answer(response.url, tab.status, tab.reason, tab.response_headers)
