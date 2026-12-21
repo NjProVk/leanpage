@@ -363,6 +363,9 @@ _NO_COOKIE = 0xFFFFFFFF  # INET_DIAG_NOCOOKIE, in both halves: matched by addres
 # cannot be asked here (a sandbox, a kernel without netlink), and /proc/net/tcp answers.
 _PASSING = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 _diag_works = hasattr(socket, "AF_NETLINK")  # Linux
+# Instead of a user id: no program has the socket any more. Chromium closes some of the
+# connections it opens before it uses them, and the kernel gives user 0 for those.
+_NOBODY = -1
 
 
 def _diag_uid(local, remote) -> int | None:
@@ -398,7 +401,8 @@ def _diag_uid(local, remote) -> int | None:
         return None
     if reply[20:56] != asked:  # inet_diag_msg.id: the ports and addresses
         return None
-    return struct.unpack_from("=I", reply, 80)[0]  # inet_diag_msg.idiag_uid
+    uid, inode = struct.unpack_from("=II", reply, 80)  # inet_diag_msg.idiag_uid, idiag_inode
+    return uid if inode else _NOBODY
 
 
 def _proc_uid(local, remote) -> int | None:
@@ -414,8 +418,8 @@ def _proc_uid(local, remote) -> int | None:
         with open("/proc/net/tcp", encoding="ascii") as table:
             for line in table:
                 fields = line.split()
-                if len(fields) > 7 and (fields[1], fields[2]) == wanted:
-                    return int(fields[7])
+                if len(fields) > 9 and (fields[1], fields[2]) == wanted:
+                    return int(fields[7]) if int(fields[9]) else _NOBODY  # Its uid, its inode.
     except (OSError, ValueError, TypeError, IndexError):
         return None
     return None
@@ -423,7 +427,7 @@ def _proc_uid(local, remote) -> int | None:
 
 async def _owner_uid(local, remote) -> int | None:
     """The user id of the TCP socket from `local` to `remote` (address, port) on this
-    machine; None where the system does not say (not Linux)."""
+    machine; _NOBODY when it is closed; None where the system does not say (not Linux)."""
     owner = _diag_uid(local, remote)  # On the loop: one socket, asked of the kernel.
     # The kernel does not find a socket bound to a device (SO_BINDTODEVICE, which any user
     # may set since Linux 5.7), so where it says nothing the table decides, off the loop: it
@@ -464,7 +468,11 @@ class Relay:
 
     async def start(self) -> str:
         """Listen, and return the address to give Chromium: "socks5://127.0.0.1:port"."""
-        self._server = await asyncio.start_server(self._accepted, "127.0.0.1", 0, limit=_HEAD_LIMIT)
+        # Known before it listens: cancelled from here on, close() still finds it.
+        self._server = await asyncio.start_server(
+            self._accepted, "127.0.0.1", 0, limit=_HEAD_LIMIT, start_serving=False
+        )
+        await self._server.start_serving()
         port = self._server.sockets[0].getsockname()[1]
         self.address = f"socks5://127.0.0.1:{port}"
         return self.address
@@ -568,6 +576,8 @@ class Relay:
         # system says whose a connection is (Linux), another user's is turned away.
         peer, ours = writer.get_extra_info("peername"), writer.get_extra_info("sockname")
         owner = await _owner_uid(peer, ours) if hasattr(os, "getuid") else None
+        if owner == _NOBODY:
+            return  # Closed already by the program that opened it: there is no one to serve.
         if owner is not None and owner != os.getuid():
             log.warning("Relay refused a connection from another user (uid %d)", owner)
             return

@@ -250,6 +250,31 @@ def test_a_socket_the_kernel_does_not_find_is_looked_up_in_the_table():
             assert asyncio.run(relay_module._owner_uid(peer, ours)) == os.getuid()
 
 
+@pytest.mark.skipif(not LINUX, reason="Linux says whose a socket is")
+def test_a_connection_its_program_has_closed_is_nobody_s(caplog):
+    # Chromium closes some connections before it uses them. The kernel gives user 0 for a
+    # closed socket: not another user's, and nothing to warn of.
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        client = socket.create_connection(server.getsockname())
+        peer, ours = client.getsockname(), server.getsockname()
+        client.close()
+        with server.accept()[0]:
+            assert relay_module._diag_uid(peer, ours) == relay_module._NOBODY
+            assert relay_module._proc_uid(peer, ours) == relay_module._NOBODY
+
+    async def scenario():
+        relay = Relay(None)
+        port = int((await relay.start()).rsplit(":", 1)[1])
+        try:
+            socket.create_connection(("127.0.0.1", port)).close()  # Gone before it is accepted.
+            await asyncio.sleep(0.1)
+        finally:
+            await relay.close()
+
+    asyncio.run(scenario())
+    assert not caplog.records
+
+
 def test_the_table_is_read_only_when_the_kernel_says_nothing(monkeypatch):
     read = []
 
