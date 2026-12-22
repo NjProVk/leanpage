@@ -9,6 +9,7 @@ from .errors import HTTPError
 
 _HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
 _META_CHARSET = re.compile(rb"<meta[^>]+charset\s*=\s*[\"']?([\w.:-]+)", re.IGNORECASE)
+_XML_CHARSET = re.compile(rb"\s*<\?xml[^>]+encoding\s*=\s*[\"']([\w.:-]+)")
 # What browsers read these encodings as: the larger one each is a part of.
 _READ_AS = {
     "ascii": "cp1252",
@@ -22,6 +23,9 @@ _READ_AS = {
     "euc_kr": "cp949",
     "big5": "big5hkscs",
 }
+# The same in every encoding a page may be in, UTF-16 aside, and in none of what else Python
+# has under a name ("undefined", which some servers send, "hex", "utf-7", "unicode_escape").
+_ASCII = b"a\\x41+AGE-<"
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _HEAD_END = re.compile(r"</head\s*>", re.IGNORECASE)
 _TITLE = re.compile(r"<title\b[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
@@ -66,9 +70,9 @@ class Headers(dict):
 
 def charset_of(body: bytes, content_type: str = "") -> str:
     """The encoding of a raw body, as a browser finds it: a byte order mark, the header's
-    charset, a <meta>, UTF-8.
+    charset, an XML declaration, a <meta>, UTF-8.
 
-    Returned as Python's name for it; a charset Python does not know counts as UTF-8.
+    Returned as Python's name for it; a charset that is not known counts as UTF-8.
     """
     if body.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
@@ -76,15 +80,27 @@ def charset_of(body: bytes, content_type: str = "") -> str:
         return "utf-16"
     declared = _HEADER_CHARSET.search(content_type)
     if declared:
-        charset = declared.group(1)
-    else:
-        meta = _META_CHARSET.search(body[:4096])
-        charset = meta.group(1).decode("ascii") if meta else "utf-8"
-    try:
-        name = codecs.lookup(charset).name
-    except LookupError:
-        return "utf-8"
-    return _READ_AS.get(name, name)
+        return _named(declared.group(1))
+    start = body[:4096]
+    said = _XML_CHARSET.match(start) or _META_CHARSET.search(start)
+    name = _named(said.group(1).decode("ascii")) if said else "utf-8"
+    return "utf-8" if name.startswith("utf-16") else name  # It could not have been read so far.
+
+
+def _named(charset: str) -> str:
+    """Python's name for the encoding browsers read under this one; UTF-8 for an unknown."""
+    name = charset.lower()
+    # Names that browsers know and Python does not: x-cp1251, windows-949, iso-8859-8-i.
+    plain = re.sub("^(windows|dos)-", "cp", name)
+    for known in (name, name.removeprefix("x-"), plain, name.removesuffix("-i")):
+        try:
+            found = codecs.lookup(known).name
+            found = _READ_AS.get(found, found)
+            if found.startswith("utf-16") or _ASCII.decode(found, "replace") == _ASCII.decode():
+                return found
+        except (LookupError, UnicodeError):
+            continue
+    return "utf-8"
 
 
 def title_of(text: str, content_type: str = "") -> str | None:

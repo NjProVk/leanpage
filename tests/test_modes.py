@@ -242,6 +242,23 @@ def test_decoding_raw_bodies():
     assert decode("“10 €”".encode("cp1252"), "text/html; charset=ISO-8859-1") == "“10 €”"
     assert decode("朱镕基".encode("gbk"), "text/html; charset=gb2312") == "朱镕基"
     assert decode(b"\xef\xbb\xbf{}", "application/json; charset=utf-8") == "{}"
+    for named, encoding, text in (
+        ("x-sjis", "cp932", "日本語"),
+        ("x-gbk", "gbk", "中文"),
+        ("x-cp1251", "cp1251", "привет"),
+        ("windows-949", "cp949", "한국어"),
+        ("iso-8859-8-i", "iso8859-8", "שלום"),
+    ):
+        assert decode(text.encode(encoding), f"text/html; charset={named}") == text
+        assert decode(f"<meta charset={named}>{text}".encode(encoding), "text/html").endswith(text)
+    # A feed says it in its first line. A <meta> that could be read at all is not in UTF-16.
+    feed = '<?xml version="1.0" encoding="windows-1251"?><title>привет</title>'
+    assert decode(feed.encode("cp1251"), "application/rss+xml") == feed
+    assert decode("<meta charset=utf-16>привет".encode(), "text/html").endswith("привет")
+    # Python has more under a name than encodings, and one is a server's slip.
+    for named in ("undefined", "hex", "idna", "punycode", "utf-7", "unicode_escape", "cp037"):
+        text = "a\\x41 +AGE- привет"
+        assert decode(text.encode(), f"text/html; charset={named}") == text
     assert decode(b"\xff\xfe\xfd", "application/octet-stream")  # Never raises.
 
 

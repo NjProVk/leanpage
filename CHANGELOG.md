@@ -162,8 +162,11 @@
   listening on its port, for each of them, and where its browser is replaced (`recycle_after`,
   `max_memory_mb`) their cookies as well; Chromium's log grew by a line for every failed TLS
   handshake.
-- Raw bodies are decoded as browsers do: a page that says ISO-8859-1 is Windows-1252, GB2312
-  is GB18030, and a byte order mark weighs more than the header.
+- Raw and http mode decode a page as browsers do: one that says ISO-8859-1 is Windows-1252,
+  GB2312 is GB18030; names that Python does not know (`x-sjis`, `x-cp1251`, `windows-949`)
+  are known; an XML document, a feed say, names its encoding in its first line; a byte order
+  mark weighs more than the header. `charset=undefined`, which some servers send, raised
+  `UnicodeError`.
 - A page whose site asks for a login (401 with `WWW-Authenticate`) failed in fast and full
   mode and on live pages with `NavigationError: net::ERR_INVALID_AUTH_CREDENTIALS`, unless
   the session used an HTTP proxy with a login: Chrome answers such a request itself and,
