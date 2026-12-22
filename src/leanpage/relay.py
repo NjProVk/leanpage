@@ -719,12 +719,19 @@ class Relay:
             return
         remote_reader, remote_writer = held[0]
 
-        async def answers(where: tuple[str, int] | None) -> None:
-            if not await _pipe(remote_reader, writer):  # Noted before Chromium can say so.
+        where = _site_of_request(_request(head)[1])
+        begun: list[bool] = []  # That something of an answer has come.
+
+        def unanswered() -> None:  # Noted before Chromium can say so.
+            if not begun:
                 closed = f"the proxy {self.upstream.label} closed the connection unanswered"
                 self._failed(RelayError(closed, reached=False), where)
 
-        back = asyncio.ensure_future(answers(_site_of_request(_request(head)[1])))
+        async def answers() -> None:
+            await _pipe(remote_reader, writer, begun)
+            unanswered()
+
+        back = asyncio.ensure_future(answers())
         try:
             while head.endswith(b"\r\n\r\n"):
                 method, target, lines = _request(head)
@@ -746,6 +753,9 @@ class Relay:
                 if remote_writer.can_write_eof():
                     remote_writer.write_eof()
             await back
+        except OSError:  # It closed the connection before it had the request.
+            unanswered()
+            raise
         finally:
             back.cancel()
             remote_writer.close()
@@ -1102,15 +1112,17 @@ class _Splice(asyncio.Protocol):
             self.ended.set_result(None)
 
 
-async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
-    """One way of a connection passed on until it ends; whether anything came at all."""
-    any_came = False
+async def _pipe(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, begun: list | None = None
+) -> None:
+    """One way of a connection passed on until it ends; `begun` gets an item once anything
+    has come."""
     try:
         while data := await reader.read(_CHUNK):
-            any_came = True
+            if begun is not None and not begun:
+                begun.append(True)
             writer.write(data)
             await writer.drain()
-        return any_came
     finally:
         with contextlib.suppress(OSError, RuntimeError):
             if writer.can_write_eof():

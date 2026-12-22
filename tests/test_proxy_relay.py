@@ -544,18 +544,24 @@ def test_a_dead_proxy_is_a_proxy_error_to_every_request_at_once(scheme):
         asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("sooner", [False, True], ids=["after the request", "at once"])
 @pytest.mark.parametrize("scheme", ["https", "http"])
-def test_a_proxy_that_closes_in_place_of_an_answer_is_a_proxy_error(scheme):
+def test_a_proxy_that_closes_in_place_of_an_answer_is_a_proxy_error(scheme, sooner):
     async def closes(reader, writer):
-        await reader.readuntil(b"\r\n\r\n")
+        if sooner:  # And resets it: the request may still be on its way.
+            linger = struct.pack("HH" if sys.platform == "win32" else "ii", 1, 0)
+            writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+        else:
+            await reader.readuntil(b"\r\n\r\n")
         writer.close()
 
     async def scenario():
         proxy = await asyncio.start_server(closes, "127.0.0.1", 0)
         address = f"http://anna:pw@127.0.0.1:{proxy.sockets[0].getsockname()[1]}"
         async with AsyncSession(proxy=address, retry=0) as session:
-            with pytest.raises(ProxyError):
-                await session.get(f"{scheme}://site.test/")
+            for n in range(5):
+                with pytest.raises(ProxyError):
+                    await session.get(f"{scheme}://site.test/{n}")
         proxy.close()
 
     with relay_setting(True):
