@@ -44,6 +44,7 @@ _A, _AAAA = 1, 28
 # SOCKS5 answers to Chromium: Chromium names the failure after them.
 _FAILED, _NOT_ALLOWED, _UNREACHABLE, _REFUSED = 1, 2, 4, 5
 _ESTABLISHED = b"HTTP/1.1 200 Connection established\r\n\r\n"
+_ours: set[int] = set()  # The ports of 127.0.0.1 that relays of this process listen on.
 _BAD_GATEWAY = b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
 
 
@@ -469,6 +470,7 @@ class Relay:
         # less, so the session names the failure after this.
         self.failure: tuple[float, RelayError] | None = None
         self._server: asyncio.AbstractServer | None = None
+        self._port = 0
         self._connections: set[asyncio.Task] = set()
         self._ahead: dict[tuple[str, int], asyncio.Task] = {}
 
@@ -478,9 +480,10 @@ class Relay:
         self._server = await asyncio.start_server(
             self._accepted, "127.0.0.1", 0, limit=_HEAD_LIMIT, start_serving=False
         )
+        self._port = self._server.sockets[0].getsockname()[1]
+        _ours.add(self._port)
         await self._server.start_serving()
-        port = self._server.sockets[0].getsockname()[1]
-        self.address = f"socks5://127.0.0.1:{port}"
+        self.address = f"socks5://127.0.0.1:{self._port}"
         return self.address
 
     @property
@@ -492,6 +495,7 @@ class Relay:
         if self._server is not None:
             self._server.close()
             self._server = None
+            _ours.discard(self._port)
         for task in tuple(self._connections):
             task.cancel()
         for task in self._ahead.values():
@@ -764,11 +768,19 @@ class Relay:
         """A connection to the proxy itself."""
         upstream = self.upstream
         try:
-            return await asyncio.open_connection(upstream.host, upstream.port, limit=_HEAD_LIMIT)
+            streams = await asyncio.open_connection(upstream.host, upstream.port, limit=_HEAD_LIMIT)
         except OSError as error:
             message = f"cannot connect to the proxy {upstream.label}: {error}"
             local = error.errno in _PASSING
             raise RelayError(message, reached=False, dead=not local, local=local) from None
+        there = streams[1].get_extra_info("peername")
+        if there and there[0] == "127.0.0.1" and there[1] in _ours:
+            # A proxy on this machine that is down, its port given to a relay since: another
+            # session's, or this one, which would call itself until no file is left.
+            streams[1].close()
+            message = f"cannot connect to the proxy {upstream.label}: it does not listen"
+            raise RelayError(message, reached=False, dead=True)
+        return streams
 
     def _signed(self, lines: list, request: bool = False) -> list:
         """Header lines with the proxy's login, unless Chromium put one there (its answer

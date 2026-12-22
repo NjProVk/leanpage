@@ -46,6 +46,39 @@ def test_proxy_addresses_for_chromium_and_curl():
         Proxy.parse("ftp://h:1")
 
 
+@pytest.mark.parametrize("scheme", ["http", "socks5"])
+def test_a_relay_takes_no_relay_for_a_proxy(scheme):
+    # A proxy on this machine that is down: its port may be given to a relay, to the very one
+    # that asks for it even, which then called itself until the process had no file left.
+    asks = {
+        "http": b"GET http://site.test/ HTTP/1.1\r\nHost: site.test\r\n\r\n",
+        "socks5": b"\x05\x01\x00\x05\x01\x00\x03\x09site.test\x00\x50",
+    }
+
+    async def scenario() -> None:
+        relay = Relay(None)
+        port = int((await relay.start()).rsplit(":", 1)[1])
+        relay.upstream = Proxy.parse(f"{scheme}://user:pw@127.0.0.1:{port}")
+        served, serve = [], relay._serve
+
+        async def noted(reader, writer) -> None:
+            served.append(writer)
+            await serve(reader, writer)
+
+        relay._serve = noted
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(asks[scheme])
+            await asyncio.wait_for(reader.read(), 10)
+            writer.close()
+            assert relay.failure is not None and relay.failure[1].dead
+            assert len(served) <= 2, "its own call was taken for one of Chromium's"
+        finally:
+            await relay.close()
+
+    asyncio.run(scenario())
+
+
 def test_dns_servers_are_checked():
     resolver = Resolver(["1.1.1.1", "[2606:4700::1111]:53", "8.8.8.8:5353", "https://d.test/q"])
     assert resolver.servers == [

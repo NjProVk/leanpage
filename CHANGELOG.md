@@ -133,7 +133,9 @@
   waited to try again started a browser, which nobody stopped. Such a request now ends with
   `BrowserClosedError`, and what it had made goes with it.
 - The relay logged a warning about a connection from "another user (uid 0)" when Chromium
-  closed a connection before using it.
+  closed a connection before using it. And it took itself for a proxy of this machine that was
+  down when the system had given it that proxy's port: it called itself until the process had
+  no file left.
 - With `expect_status` or `detect_blocks`, a page whose script went on to a 429 or another
   status not asked for (a check for robots that reloads itself, say) was waited for until the
   timeout. The answer now comes at once, as when it is the first one.
