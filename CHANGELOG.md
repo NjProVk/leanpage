@@ -159,7 +159,9 @@
   them. The cookie goes to the new browser now.
 - Long runs: `privacy` kept the profile of every closed session until the browser stopped; a
   session that goes through many proxies kept an HTTP client, and a relay where one is used,
-  for each of them; Chromium's log grew by a line for every failed TLS handshake.
+  listening on its port, for each of them, and where its browser is replaced (`recycle_after`,
+  `max_memory_mb`) their cookies as well; Chromium's log grew by a line for every failed TLS
+  handshake.
 - Raw bodies are decoded as browsers do: a page that says ISO-8859-1 is Windows-1252, GB2312
   is GB18030, and a byte order mark weighs more than the header.
 - A page whose site asks for a login (401 with `WWW-Authenticate`) failed in fast and full

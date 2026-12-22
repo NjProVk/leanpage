@@ -1,5 +1,7 @@
 """ProxyPool: who gets picked, who has to rest, and how a session rotates through it."""
 
+import asyncio
+
 import pytest
 
 import leanpage
@@ -9,6 +11,14 @@ from leanpage import engine as engine_module
 from leanpage import session as session_module
 from leanpage.proxy import Proxy
 from servers import AuthProxy
+
+
+@pytest.fixture
+def configure():
+    """`leanpage.configure` for one test; the engine options are restored afterwards."""
+    saved = engine_module.options()
+    yield leanpage.configure
+    engine_module._options = saved
 
 
 def frozen(pool: ProxyPool) -> list[float]:
@@ -253,6 +263,54 @@ def test_sessions_drop_the_cookies_of_replaced_identities():
                 assert pool.retired_since(0)[0] == 1
             with pytest.raises(ValueError, match="detect_blocks"):
                 AsyncSession(detect_blocks="yes")
+        finally:
+            await proxy.close()
+
+    run(scenario)
+
+
+def test_a_session_keeps_nothing_of_the_proxies_of_a_browser_that_was_replaced(
+    configure, monkeypatch
+):
+    monkeypatch.setattr(session_module, "_MAX_CONTEXTS", 4)
+    configure(proxy_relay=True, recycle_after=3)  # Each relay listens on a port of its own.
+    users = {f"u{n}": "pw" for n in range(12)}
+
+    async def scenario(origin):
+        proxy = await AuthProxy(users).start()
+        try:
+            async with AsyncSession(proxy=[proxy.url(user) for user in users]) as session:
+                for _ in users:
+                    await session.get(origin.url("/cookie"))
+                assert session._engine.generation >= 3
+                assert set(session._relays) == set(session._contexts)
+                assert session._used == set(session._contexts.values())
+                assert len(session._carried) <= 4, "cookies of more proxies than it keeps"
+                assert not session._busy and not session._going
+        finally:
+            await proxy.close()
+
+    run(scenario)
+
+
+def test_a_request_cancelled_in_the_queue_leaves_no_relay(configure):
+    configure(proxy_relay=True, max_pages=1)
+    users = {"first": "pw", "second": "pw"}
+
+    async def scenario(origin):
+        proxy = await AuthProxy(users).start()
+        try:
+            async with AsyncSession(proxy=[proxy.url(user) for user in users]) as session:
+                slow = asyncio.ensure_future(session.get(origin.url("/delay/1500/headers")))
+                while not session._contexts:
+                    await asyncio.sleep(0.02)
+                queued = asyncio.ensure_future(session.get(origin.url("/headers")))
+                await asyncio.sleep(0.3)
+                assert len(session._relays) == 2, "made ahead of its turn"
+                queued.cancel()
+                await asyncio.gather(queued, return_exceptions=True)
+                assert len(session._relays) == 1
+                assert (await slow).status_code == 200
         finally:
             await proxy.close()
 

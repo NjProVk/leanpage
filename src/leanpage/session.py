@@ -401,6 +401,13 @@ def _of_another(failure, url: str) -> bool:
     return failure.target is not None and failure.target != _target_of(url)
 
 
+def _one_less(counter: Counter, key) -> None:
+    """One down; the key goes with the last, as a session may go through proxies without end."""
+    counter[key] -= 1
+    if not counter[key]:
+        del counter[key]
+
+
 def _relayable(proxy: Proxy | None) -> bool:
     """Whether a spare context, behind leanpage's relay, can stand for this proxy."""
     return proxy is not None and proxy.scheme in ("http", "socks4", "socks4a", "socks5", "socks5h")
@@ -758,7 +765,8 @@ class AsyncSession:
         self._contexts: OrderedDict[Proxy | None, str] = OrderedDict()
         # A new context's setup (downloads, cookies, permissions), until it is done.
         self._ready: dict[str, asyncio.Future] = {}
-        self._busy: Counter = Counter()
+        self._busy: Counter = Counter()  # Requests and pages at work in each proxy's context.
+        self._going: Counter = Counter()  # Attempts and lookups through each proxy.
         self._bound = 0
         self._lock = asyncio.Lock()
         self._tabs: set[Tab] = set()
@@ -940,11 +948,21 @@ class AsyncSession:
         The tunnel to `plan`'s site opens while a new one is made."""
         self._check_open()
         if self._bound != engine.generation:
-            self._contexts.clear()  # They died with the Chromium that held them.
+            for gone, context in self._contexts.items():  # Dead with the Chromium they were in.
+                self._forget(context)
+                if not self._going[gone]:
+                    self._close_relay(gone)
+            self._contexts.clear()
             self._bound = engine.generation
         if proxy in self._contexts:
             self._contexts.move_to_end(proxy)
             return self._contexts[proxy]
+        with self._through(proxy):  # A relay started for it goes again should it fail.
+            return await self._new_context(engine, cdp, proxy, spare, plan)
+
+    async def _new_context(
+        self, engine: Engine, cdp, proxy: Proxy | None, spare: bool, plan: Plan | None
+    ) -> str:
         async with self._lock:
             if proxy in self._contexts:
                 return self._contexts[proxy]
@@ -1012,9 +1030,7 @@ class AsyncSession:
             self._ready[context] = ready
             if self._closed:  # Meanwhile: close() did not see this one.
                 self._dispose(engine, cdp, context)
-                relay = self._relays.pop(proxy, None)
-                if relay is not None:
-                    spawn(relay.close())
+                self._close_relay(proxy)
                 self._check_open()
             self._contexts[proxy] = context
             for old in tuple(self._contexts):
@@ -1067,17 +1083,37 @@ class AsyncSession:
         """The session is through with this proxy's context: it goes, its relay as well. A
         request that comes back to the proxy gets new ones."""
         self._dispose(engine, cdp, self._contexts.pop(proxy))
+        self._close_relay(proxy)
+
+    def _close_relay(self, proxy: Proxy | None) -> None:
         relay = self._relays.pop(proxy, None)
         if relay is not None:
             spawn(relay.close())
 
-    def _dispose(self, engine: Engine, cdp, context: str) -> None:
+    @contextlib.contextmanager
+    def _through(self, proxy: Proxy | None):
+        """An attempt or a lookup goes through `proxy`: its relay stays for as long, context
+        or not. With the last of them goes a relay that has none: none was made in the end,
+        or the browser it was in has been replaced."""
+        self._going[proxy] += 1
+        try:
+            yield
+        finally:
+            _one_less(self._going, proxy)
+            if proxy not in self._contexts and not self._going[proxy]:
+                self._close_relay(proxy)
+
+    def _forget(self, context: str) -> None:
+        """A context of this session's goes, or has gone: so does what was noted of it."""
         self._forget_setup(context)
         self._aheads.pop(context, None)
         self._seeded = {seeded for seeded in self._seeded if seeded[0] != context}
         self._used.discard(context)
         self._ready_made.discard(context)
         self._http.forget(context)
+
+    def _dispose(self, engine: Engine, cdp, context: str) -> None:
+        self._forget(context)
         engine.forget((context,))
         if engine.chromium is not None and engine.chromium.workers is not None:
             engine.chromium.workers.remove_context(context)
@@ -1404,22 +1440,8 @@ class AsyncSession:
             began = time.monotonic()
             generation = engine.generation
             try:
-                if plan.mode == "http":  # Its Accept-Language, with locale="auto".
-                    located = await self._located(engine, plan, proxy)
-                    response = await self._load_http(engine, located, proxy)
-                elif self._auto_zone and self._looks_up_alone():
-                    # Where the proxy is, asked while the context and the tab are made:
-                    # only the tab's settings need the answer.
-                    placing = asyncio.ensure_future(self._located(engine, plan, proxy))
-                    placing.add_done_callback(_retrieved)
-                    engine.placing += 1
-                    try:
-                        response = await self._load(engine, plan, proxy, placing)
-                    finally:
-                        engine.placing -= 1
-                else:
-                    located = await self._located(engine, plan, proxy)
-                    response = await self._load(engine, located, proxy)
+                with self._through(proxy):
+                    response = await self._attempt(engine, plan, proxy)
             except BrowserClosedError:
                 # Chromium itself died (crash, OOM kill). The next connect() starts a new
                 # one; a GET is safe to repeat there, anything else is the caller's call.
@@ -1492,6 +1514,24 @@ class AsyncSession:
                 log.info("Attempt %d for %s answered %d", attempt, plan.url, response.status_code)
             tried.append(proxy)
             await asyncio.sleep(policy.pause(attempt, response.headers.get("retry-after")))
+
+    async def _attempt(self, engine: Engine, plan: Plan, proxy: Proxy | None) -> Response:
+        """`plan` loaded once, as its mode asks, with the place of `proxy` where it is needed."""
+        if plan.mode == "http":  # Its Accept-Language, with locale="auto".
+            located = await self._located(engine, plan, proxy)
+            return await self._load_http(engine, located, proxy)
+        if not (self._auto_zone and self._looks_up_alone()):
+            located = await self._located(engine, plan, proxy)
+            return await self._load(engine, located, proxy)
+        # Where the proxy is, asked while the context and the tab are made: only the tab's
+        # settings need the answer.
+        placing = asyncio.ensure_future(self._located(engine, plan, proxy))
+        placing.add_done_callback(_retrieved)
+        engine.placing += 1
+        try:
+            return await self._load(engine, plan, proxy, placing)
+        finally:
+            engine.placing -= 1
 
     async def _load(
         self, engine: Engine, plan: Plan, proxy: Proxy | None, placing=None
@@ -1724,7 +1764,7 @@ class AsyncSession:
                 raise cause from error
             raise
         finally:
-            self._busy[proxy] -= 1
+            _one_less(self._busy, proxy)
             if held is not None:
                 self._http.release(held)
                 self._aheads.pop(held, None)
@@ -1842,7 +1882,8 @@ class AsyncSession:
 
     async def _shared_lookup(self, engine: Engine, proxy: Proxy | None, key) -> tuple[dict, bool]:
         """The place, and whether it is kept: not when this session closed while asking."""
-        place = await self._look_up_place(engine, proxy)
+        with self._through(proxy):
+            place = await self._look_up_place(engine, proxy)
         if self._closed:
             return place, False
         _keep_place(key, place)
@@ -2190,7 +2231,8 @@ class AsyncSession:
         self._check_open()
         cdp = await engine.connect()
         context = None
-        self._busy[proxy] += jar  # Its context, from here on not another request's to drop.
+        if jar:  # Its context, from here on not another request's to drop.
+            self._busy[proxy] += 1
         try:
             if jar:
                 context = await self._context(engine, cdp, proxy)
@@ -2210,7 +2252,8 @@ class AsyncSession:
                 await keep_evidence(self._debug_dir, plan.url, plan.mode, None, error)
             raise
         finally:
-            self._busy[proxy] -= jar
+            if jar:
+                _one_less(self._busy, proxy)
         if plan.extract is not None:
             response.data = extract_html(response.text, plan.extract, response.url)
         if self._debug_dir and response.status_code >= 400:
@@ -2288,7 +2331,7 @@ class AsyncSession:
             if not released:
                 released = True
                 self._pages.discard(page)
-                self._busy[proxy] -= 1
+                _one_less(self._busy, proxy)
                 for context in held:
                     self._http.release(context)
                 engine.slots.release()
@@ -2535,10 +2578,13 @@ class AsyncSession:
                 result = await engine.cdp.send(
                     "Storage.getCookies", {"browserContextId": context}, timeout=5
                 )
+                self._carried.pop(proxy, None)
                 self._carried[proxy] = [
                     {key: cookie[key] for key in _CARRIED_FIELDS if cookie.get(key) is not None}
                     for cookie in result["cookies"]
                 ]
+        while len(self._carried) > _MAX_CONTEXTS:  # As their contexts would have gone.
+            del self._carried[next(iter(self._carried))]
 
     async def save_state(self, path=None) -> None:
         """Write this session's cookies to `path` (default: the session's `state` file)."""
