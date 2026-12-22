@@ -126,6 +126,17 @@ def goes_on_to(path: str) -> tuple:
     return 200, {}, f"<title>first</title><p>wait</p><script>{script}</script>"
 
 
+def test_any_selector_is_waited_for_as_it_is_written():
+    async def scenario() -> None:
+        page = "<p id=SELECTOR>one</p><p class=MOMENT>two</p><p title='MARKS SHADOW'>three</p>"
+        async with Pages({"/": (200, {}, page)}) as site, AsyncSession(timeout=10) as session:
+            for selector in ("#SELECTOR", ".MOMENT", "[title='MARKS SHADOW']"):
+                read = await session.get(site.url("/"), wait_for=selector)
+                assert "three" in read.text
+
+    asyncio.run(scenario())
+
+
 def test_a_refusal_the_page_goes_on_to_ends_the_wait_at_once():
     # Cut at its response, it leaves the first page in the tab, where nothing would match.
     later = [

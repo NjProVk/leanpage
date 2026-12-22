@@ -1245,15 +1245,14 @@ class Tab:
         """Until an element matches, in a document that has come to `moment` (_MOMENTS). The
         page watches its own DOM and answers the moment one appears, or after a second. With
         `read`, the answer is the page itself, read as `snapshot` reads it."""
-        appears = _APPEARS.replace("SELECTOR", json.dumps(selector))
-        if read:
-            appears = f"{appears}.then(found => found ? {self._snapshot_script()} : false)"
+        then = f".then(found => found ? {self._snapshot_script()} : false)" if read else ""
         params = {"awaitPromise": True, "returnByValue": True}
         broken = 0  # Seconds waited in vain in a document the network broke off.
         while True:
             self._waiting()
             come = moment if self.halted is None or self.halted != self.loader else ""
-            params["expression"] = appears.replace("MOMENT", json.dumps(come))
+            appears = _APPEARS.replace("MOMENT", json.dumps(come))  # The caller's text last.
+            params["expression"] = appears.replace("SELECTOR", json.dumps(selector)) + then
             try:
                 reply = await self._ask(params, check=self._waiting)
             except ProtocolError:
