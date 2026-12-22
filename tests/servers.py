@@ -116,6 +116,8 @@ class Pages:
                     fields = {"Content-Type": "text/html; charset=utf-8", **headers}
                     writer.write(_response(status, body.encode(), fields.items()))
                 await writer.drain()
+                if request[2].get("connection", "").lower() == "close":
+                    break  # A proxy waits for that before it takes another request.
         except (ConnectionError, asyncio.IncompleteReadError, ValueError):
             pass
         finally:
