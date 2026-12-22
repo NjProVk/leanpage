@@ -149,7 +149,8 @@
 - A page whose connection broke off in the middle was waited for until the timeout, though
   Chromium says no more of it; now it is read as far as it came, `complete` False: at once when
   `wait_for` matches in it or none is given, else after two seconds.
-- `transferred` and `max_bytes` left out some documents loaded in a tab used before.
+- `transferred` and `max_bytes` left out some documents loaded in a tab used before, and on a
+  busy machine `capture` some responses of such a page.
 - After a crash of Chromium, a GET that waited for its proxy's place (`timezone`, `locale` or
   `geo` set to `"auto"`) was not repeated when another request had started the next browser
   already.

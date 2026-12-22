@@ -15,7 +15,7 @@ from leanpage import TRACKERS, AsyncSession, RequestTimeout, Session
 from leanpage.errors import ProtocolError
 from leanpage.response import decode
 from leanpage.tab import Tab, _url_matcher
-from servers import PIXEL, AuthProxy, SocksProxy
+from servers import PIXEL, AuthProxy, Pages, SocksProxy
 
 
 def asked(origin) -> list[str]:
@@ -393,6 +393,34 @@ def test_a_tab_that_goes_straight_on_takes_nothing_from_the_page_before(tmp_path
                 assert not [e for e in entries if "data.json" in e["request"]["url"]]
 
     run(scenario)
+
+
+def test_what_a_page_asks_for_counts_before_the_reply_to_its_navigation_is_read(monkeypatch):
+    """When the loop is busy, events of the new page may be handled ahead of that reply."""
+    real = cdp_module.CDP.send
+
+    async def late(self, method, params=None, session=None, timeout=None):
+        reply = await real(self, method, params, session, timeout=timeout)
+        if method == "Page.navigate" and params["url"].startswith("http"):
+            await asyncio.sleep(0.5)
+        return reply
+
+    monkeypatch.setattr(cdp_module.CDP, "send", late)
+    show = "document.body.append(Object.assign(document.createElement('b'), {id: 'done'}))"
+    page = f"<p>page</p><script>fetch('/api').then(r => r.json()).then(() => {show})</script>"
+    api = (200, {"Content-Type": "application/json"}, '{"a": 1}')
+
+    async def scenario():
+        async with (
+            Pages({"/page": (200, {}, page), "/api": api}) as site,
+            AsyncSession() as session,
+        ):
+            for reused in (False, True, True):
+                read = await session.get(site.url("/page"), wait_for="#done", capture="*/api")
+                assert read.timings["reused_tab"] is reused
+                assert [record["json"] for record in read.captured] == [{"a": 1}]
+
+    asyncio.run(scenario())
 
 
 def test_an_anchor_lets_a_chrome_make_tabs_outside_a_window_and_goes_with_them(monkeypatch):
