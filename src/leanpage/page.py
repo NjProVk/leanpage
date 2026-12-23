@@ -1094,14 +1094,23 @@ class AsyncFrame(Actions):
 
 
 async def _frame_parents(page: AsyncPage) -> dict[str, str | None]:
-    """Every frame of the page but its own, outer ones first: id -> id of its parent."""
+    """Every frame of the page but its own, outer ones first: id -> id of its parent. What the
+    page knows of each is brought up to date: a frame that was still loading had no address yet,
+    and of one that has moved to another process the page itself hears no more."""
     parents: dict[str, str | None] = {}
+    before = dict(page._generations)
+
+    def note(frame: dict) -> None:
+        if page._generations.get(frame["id"]) == before.get(frame["id"]):
+            page._frames[frame["id"]] = frame
+        else:  # An event has told of a later document meanwhile.
+            page._frames.setdefault(frame["id"], frame)
 
     def walk(node: dict) -> None:
         for child in node.get("childFrames", ()):
             frame = child["frame"]
             parents[frame["id"]] = frame.get("parentId")
-            page._frames.setdefault(frame["id"], frame)
+            note(frame)
             walk(child)
 
     walk((await page.send("Page.getFrameTree"))["frameTree"])
@@ -1120,10 +1129,11 @@ async def _frame_parents(page: AsyncPage) -> dict[str, str | None]:
                 parents[frame_id] = parent
                 known.add(frame_id)
                 added = True
-                page._frames.setdefault(frame_id, {"id": frame_id, "url": info.get("url", "")})
+                note(page._frames.get(frame_id, {"id": frame_id}) | {"url": info.get("url", "")})
                 session = await page._remote_session(frame_id)
                 if session:
                     tree = await page._cdp.send("Page.getFrameTree", None, session)
+                    note(tree["frameTree"]["frame"])
                     walk(tree["frameTree"])
                     known.update(parents)
     return parents

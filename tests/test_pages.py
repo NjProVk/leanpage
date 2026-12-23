@@ -8,7 +8,7 @@ import leanpage
 from helpers import TEMP, Served, run
 from leanpage import AsyncSession, LeanpageError, Session
 from leanpage import engine as engine_module
-from servers import AuthProxy
+from servers import AuthProxy, Pages
 
 
 async def exercise(page, files) -> None:
@@ -107,6 +107,34 @@ def test_session_pages_click_type_fill_and_enter_frames(files):
             assert (await session.get(origin.url("/"), timeout=5)).ok
 
     run(scenario)
+
+
+def test_a_frame_is_found_by_the_address_it_comes_to():
+    # Asked for as it loads: it has no address yet, and then one of another site, which
+    # Chromium runs in a process of its own and the page itself hears nothing of.
+    pytest.importorskip("curl_cffi", reason='needs pip install "leanpage[full]"')
+    from leanpage import AsyncBrowser
+
+    async def scenario() -> None:
+        asked = asyncio.Event()
+
+        async def inner(writer) -> None:
+            await asked.wait()
+            body = b"<p id=in>inside</p>"
+            head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+            writer.write(f"{head}{len(body)}\r\n\r\n".encode() + body)
+
+        async with Pages({"/inner": inner}) as site, AsyncBrowser(temp_dir=TEMP) as browser:
+            other = site.url("/inner").replace("127.0.0.1", "localhost")
+            site.pages["/"] = (200, {}, f"<h1>Page</h1><iframe name=slow src='{other}'></iframe>")
+            async with await browser.open(site.url("/"), wait_until="domcontentloaded") as page:
+                assert (await page.frame(name="slow")).url != other, "still on its way"
+                asked.set()
+                frame = await page.frame(url="*/inner", timeout=10)
+                assert frame.url == other and frame.name == "slow"
+                assert await frame.text("#in") == "inside"
+
+    asyncio.run(scenario())
 
 
 def test_browser_pages_reach_frames_in_other_processes(files):

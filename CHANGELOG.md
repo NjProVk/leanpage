@@ -180,6 +180,9 @@
   `wait_for` matches in it or none is given, else after two seconds.
 - `transferred` and `max_bytes` left out some documents loaded in a tab used before, and on a
   busy machine `capture` some responses of such a page.
+- `page.frame(url=...)` of the interactive browser never found a frame that had no address yet
+  when it was first asked for, or that had moved to another process since, and waited until its
+  timeout.
 - After a crash of Chromium, a GET that waited for its proxy's place (`timezone`, `locale` or
   `geo` set to `"auto"`) was not repeated when another request had started the next browser
   already.

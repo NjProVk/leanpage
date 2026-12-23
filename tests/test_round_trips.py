@@ -75,7 +75,8 @@ def test_bytes_are_counted_without_network_events():
         assert reference.transferred > len(reference.content)
         # The page counts each file's body and, as Chrome reports it, 300 bytes of headers.
         assert len(counted.content) < counted.transferred <= 3 * reference.transferred
-        assert abs(again.transferred - reference.transferred) <= 0.2 * reference.transferred
+        # Of a file that Chrome says has ended only once the page is read, the headers lack.
+        assert abs(again.transferred - reference.transferred) <= 300
 
     run(scenario)
 

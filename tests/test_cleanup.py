@@ -562,5 +562,7 @@ def test_a_second_start_repeats_no_probe_and_no_sweep(monkeypatch, tmp_path):
                 assert (await session.get(origin.url("/"))).ok
 
         run(scenario)
-    assert len(probes) == 1 and len(sweeps) == 1
+    # One a build: a Chrome that updates itself between the two starts is another.
+    assert len(probes) == len(chromium_module._IDENTITIES), chromium_module._IDENTITIES.keys()
+    assert len(sweeps) == 1
     assert scans == ([1, 1] if os.getpid() == 1 else [])

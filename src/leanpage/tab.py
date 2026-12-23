@@ -779,7 +779,13 @@ class Tab:
         with contextlib.suppress(LeanpageError, TimeoutError):
             await self._send("Page.handleJavaScriptDialog", {"accept": True}, timeout=5)
 
-    async def _paused(self, event: dict) -> None:
+    def _paused(self, event: dict):
+        """A request or an answer stopped in Fetch. Whose it is, is told as it comes: it is let
+        on a moment later, and the page that asked may have given way to the next one by then."""
+        early = self.leftover and not self.sent  # The page before's: ours has not been asked for.
+        return self._let_on(event, self.plan if self.current else None, early)
+
+    async def _let_on(self, event: dict, whose: Plan | None, early: bool) -> None:
         params: dict = {"requestId": event["requestId"]}
         plan = self.plan
         if plan is None:  # Between requests: the old page is being dropped, and its wishes too.
@@ -791,7 +797,7 @@ class Tab:
         try:
             kind = event.get("resourceType")
             top = kind == "Document" and event.get("frameId") == self.frame
-            if top and self.leftover and not self.sent:  # The page before's: see _STAY.
+            if top and early:  # See _STAY.
                 await self._send("Fetch.failRequest", params | {"errorReason": "Aborted"})
                 return
             later = self.committed  # A page of this request's is there already.
@@ -847,7 +853,7 @@ class Tab:
                         if asks_for_login(event) and not self._answers_logins:
                             await as_sent(self._send, event, headers)
                             return
-                elif not top and status and self.current:
+                elif not top and status and whose is not None and whose is plan:
                     if plan.capture:
                         await self._capture(event, status)
                     if plan.static_cache is not None and kind in CACHED:

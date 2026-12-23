@@ -412,6 +412,38 @@ def test_a_tab_that_goes_straight_on_takes_nothing_from_the_page_before(tmp_path
     run(scenario)
 
 
+def test_an_answer_to_the_page_before_is_known_by_when_it_came(monkeypatch):
+    """When the loop is busy, it is let on only once the next page is there."""
+    real, held = Tab._paused, []
+
+    def late(self, event):
+        letting_on = real(self, event)
+        if not self.leftover or self.commits or "responseStatusCode" not in event:
+            return letting_on
+        if "/data.json" not in event["request"]["url"]:
+            return letting_on
+        held.append(event)
+
+        async def once_the_next_page_is_there():
+            while not self.commits:
+                await asyncio.sleep(0.01)
+            await letting_on
+
+        return once_the_next_page_is_there()
+
+    monkeypatch.setattr(Tab, "_paused", late)
+
+    async def scenario(origin):
+        async with AsyncSession(mode="full") as session:
+            await session.get(origin.url("/polling"))
+            # It asks on until the next page is there, which takes a moment to answer.
+            after = await session.get(origin.url("/delay/300/headers"), capture="*/data.json*")
+            assert after.timings["reused_tab"] and held
+            assert after.captured == [], "the page before was captured"
+
+    run(scenario)
+
+
 def test_what_a_page_asks_for_counts_before_the_reply_to_its_navigation_is_read(monkeypatch):
     """When the loop is busy, events of the new page may be handled ahead of that reply."""
     real = cdp_module.CDP.send
