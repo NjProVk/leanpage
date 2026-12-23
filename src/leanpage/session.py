@@ -1980,15 +1980,17 @@ class AsyncSession:
 
     async def _place_given(self, proxy: Proxy | None) -> dict:
         """The place the `geo` function gives for `proxy`: called in a thread unless it is
-        a coroutine function; {} when it gives none or fails, and the services are asked."""
+        a coroutine function; {} when it gives none, fails or takes longer than a service
+        may, and the services are asked."""
         label = proxy.label if proxy else "the direct connection"
         try:
-            if inspect.iscoroutinefunction(self._geo):
-                answer = await self._geo(proxy)
-            else:
-                answer = await asyncio.to_thread(self._geo, proxy)
-                if inspect.isawaitable(answer):
-                    answer = await answer
+            async with compat.timeout(_PLACE_TIMEOUT):
+                if inspect.iscoroutinefunction(self._geo):
+                    answer = await self._geo(proxy)
+                else:
+                    answer = await asyncio.to_thread(self._geo, proxy)
+                    if inspect.isawaitable(answer):
+                        answer = await answer
         except Exception as error:
             log.warning("The geo function failed for %s (%r): the services are asked", label, error)
             return {}
