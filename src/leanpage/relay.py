@@ -473,6 +473,8 @@ class Relay:
         # The last connection the proxy could not make, and when: Chromium's error says
         # less, so the session names the failure after this.
         self.failure: tuple[float, RelayError] | None = None
+        # The same for each (host, port) it was to: requests to several sites fail at once.
+        self.failures: dict[tuple[str, int], tuple[float, RelayError]] = {}
         self._server: asyncio.AbstractServer | None = None
         self._port = 0
         self._connections: set[asyncio.Task] = set()
@@ -569,6 +571,11 @@ class Relay:
         if where is not None and error.target is None:
             error.target = key(*where)
         self.failure = (time.monotonic(), error)
+        if error.target is not None:
+            self.failures.pop(error.target, None)
+            self.failures[error.target] = self.failure
+            while len(self.failures) > 256:
+                del self.failures[next(iter(self.failures))]
         return error
 
     @contextlib.asynccontextmanager

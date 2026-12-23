@@ -856,10 +856,13 @@ class AsyncSession:
                 )
             if proxy is None:
                 return NavigationError(f"net::ERR_CONNECTION_FAILED for {url}")
-        failure = relay.failure
-        if proxy is None or failure is None or failure[0] < since:
+        if proxy is None:
             return None
-        return None if _of_another(failure[1], url) else _proxy_failure(failure[1], url)
+        # This site's own failure; else the last one, should it hold for every site.
+        for failure in (relay.failures.get(_target_of(url)), relay.failure):
+            if failure is not None and failure[0] >= since and not _of_another(failure[1], url):
+                return _proxy_failure(failure[1], url)
+        return None
 
     def _refused_ahead(
         self, engine: Engine, cdp, proxy: Proxy | None, context: str | None, url: str, ahead
