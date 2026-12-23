@@ -21,7 +21,7 @@ from leanpage.httpmode import (
     impersonation,
     languages,
 )
-from servers import Origin, self_signed_certificate
+from servers import Origin, Pages, self_signed_certificate
 
 
 def _curl_version() -> tuple[int, ...]:
@@ -384,22 +384,37 @@ def test_a_request_that_outlives_its_browser_keeps_its_cookies_in_the_next(monke
     saved = engine_module.options()
     leanpage.configure(recycle_after=2)
 
-    async def scenario(origin):
-        async with AsyncSession(retry=0) as session:
-            await session.get(origin.url("/headers"), mode="http")  # Its headers are learnt.
+    async def scenario():
+        replaced = asyncio.Event()
+
+        async def cookie(writer):  # Answers only once there is another browser.
+            await replaced.wait()
+            head = "HTTP/1.1 200 OK\r\nSet-Cookie: sid=1; Path=/\r\nContent-Length: 2\r\n\r\n"
+            writer.write(f"{head}ok".encode())
+
+        async with (
+            Pages({"/page": (200, {}, "page"), "/cookie": cookie}) as site,
+            AsyncSession(retry=0) as session,
+        ):
+
+            def asked() -> int:
+                return [target for _, target, _, _ in site.seen].count("/cookie")
+
+            await session.get(site.url("/page"), mode="http")  # Its headers are learnt.
             engine = session._engine
             first = engine.generation
-            asking = asyncio.ensure_future(
-                session.get(origin.url("/delay/1500/cookie"), mode="http")
-            )
+            asking = asyncio.ensure_future(session.get(site.url("/cookie"), mode="http"))
+            while not asked():
+                await asyncio.sleep(0.01)
             while engine.generation == first:
-                await session.get(origin.url("/status/200"), mode="status")
+                await session.get(site.url("/page"), mode="status")
             assert not asking.done()
+            replaced.set()
             assert (await asking).status_code == 200
             assert [cookie["name"] for cookie in await session.get_cookies()] == ["sid"]
-        assert origin.paths().count("/delay/1500/cookie") == 1, "the site was asked once"
+            assert asked() == 1, "the site was asked once"
 
     try:
-        run(scenario)
+        asyncio.run(scenario())
     finally:
         engine_module._options = saved

@@ -32,7 +32,7 @@ def test_response_names_from_other_clients():
     assert Response("u", 299, {}, "", 0.0).reason == "", "no standard phrase for 299"
 
     latin = Response("u", 200, {"content-type": "text/html; charset=ISO-8859-1"}, "", 0.0, body=b"")
-    assert latin.encoding == "iso8859-1"
+    assert latin.encoding == "cp1252", "as browsers read Latin-1"
 
 
 def test_redirect_history_and_the_servers_reason():

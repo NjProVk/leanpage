@@ -39,7 +39,8 @@ def test_requests_come_back_as_scrapy_responses():
             raw = await handler.download_request(
                 Request(origin.url("/latin1"), meta={"leanpage": {"mode": "raw"}})
             )
-            assert isinstance(raw, HtmlResponse) and raw.encoding == "iso8859-1"
+            assert isinstance(raw, HtmlResponse)
+            assert raw.encoding == "cp1252", "as browsers read Latin-1"
             assert raw.body.endswith("über</body></html>".encode("iso-8859-1"))
             assert raw.css("body::text").get() == "café über"
 

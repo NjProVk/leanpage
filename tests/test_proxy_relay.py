@@ -507,7 +507,8 @@ def test_requests_of_a_new_session_at_once_share_one_relay(monkeypatch):
 
 def test_a_relay_whose_request_is_cancelled_as_it_starts_does_not_go_on_listening():
     def listening() -> list:
-        servers = [o for o in gc.get_objects() if isinstance(o, asyncio.base_events.Server)]
+        # Not isinstance(): it follows a weak reference, to something gone maybe.
+        servers = [o for o in gc.get_objects() if type(o) is asyncio.base_events.Server]
         return [server for server in servers if server.is_serving()]
 
     async def scenario():
