@@ -186,7 +186,7 @@ a `/fetch` answer. A line for an address that failed holds `index`, `url` as giv
 
 ```
 {"index":1,"status":200,"reason":"OK","url":"https://example.com/b","title":null,...}
-{"index":0,"url":"https://example.com/a","error":{"type":"RequestTimeout","message":"No document from https://example.com/a within 20 s"}}
+{"index":0,"url":"https://example.com/a","error":{"type":"RequestTimeout","message":"No document from https://example.com/a within 20 s: no answer had come from the site"}}
 ```
 
 Match lines to addresses by `index`: in a line with a page, `url` is the final address after
@@ -383,7 +383,7 @@ answered as for the other endpoints.
 Every error is JSON:
 
 ```json
-{"error": {"type": "RequestTimeout", "message": "No document from https://example.com/ within 30 s"}}
+{"error": {"type": "RequestTimeout", "message": "No document from https://example.com/ within 30 s: no answer had come from the site"}}
 ```
 
 | HTTP status | `type` | When |

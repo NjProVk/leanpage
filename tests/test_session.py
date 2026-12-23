@@ -1,6 +1,7 @@
 """AsyncSession: what a page load returns, and how sessions stay apart."""
 
 import asyncio
+import contextlib
 import tempfile
 import time
 from pathlib import Path
@@ -17,6 +18,7 @@ from leanpage import (
     ProxyError,
     RequestTimeout,
 )
+from leanpage.cdp import CDP
 from servers import AuthProxy, Origin, self_signed_certificate
 
 
@@ -206,6 +208,73 @@ def test_timeouts():
             assert 'id="late"' in idle.text
 
     run(scenario)
+
+
+def test_a_timeout_says_what_was_waited_for(monkeypatch):
+    held: dict[str, asyncio.Event] = {}  # Commands kept from Chromium until the event is set.
+    send = CDP.send
+
+    async def holding(self, method, *args, **options):
+        if method in held:
+            await held[method].wait()
+        return await send(self, method, *args, **options)
+
+    async def proxy(reader, writer):
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n"
+        with contextlib.suppress(OSError, asyncio.IncompleteReadError):
+            while True:
+                asked = await reader.readuntil(b"\r\n\r\n")
+                if b"/page" in asked:
+                    writer.write(head + b"Content-Length: 4\r\n\r\npage")
+                elif b"/half " in asked:
+                    writer.write(head + b"Content-Length: 8\r\n\r\nhalf")
+                elif b"/dropped " in asked:
+                    break
+        writer.close()
+
+    async def scenario():
+        server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+        address = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+        async def said(path: str, hold: str = "", **options) -> str:
+            # The tab this first page leaves is ready at once: starting one takes its time.
+            assert (await session.get("http://site.test/page")).text
+            if hold:
+                held[hold] = asyncio.Event()
+            with pytest.raises(RequestTimeout) as caught:
+                await session.get(f"http://site.test/{path}", timeout=2, **options)
+            if hold:
+                held.pop(hold).set()
+            start, _, end = str(caught.value).partition(" within 2 s: ")
+            assert start == f"No document from http://site.test/{path}"
+            return end
+
+        try:
+            async with AsyncSession(proxy=address, timeout=30) as session:
+                assert await said("silent") == "no answer had come through the proxy"
+                assert await said("half", mode="raw") == (
+                    "the answer had come, but not all of its body"
+                )
+                assert await said("page?again", "Fetch.continueRequest") == (
+                    "the answer (200) had come, but no page yet"
+                )
+                settings = "Emulation.setDeviceMetricsOverride"
+                assert await said("page", settings, viewport=(500, 400)) == (
+                    "its tab was not ready yet"
+                )
+                assert (await said("dropped", "Fetch.continueRequest")).startswith(
+                    "the connection had failed ("
+                )
+                held["Target.createTarget"] = asyncio.Event()
+                async with AsyncSession(proxy=address, timeout=1) as other:
+                    with pytest.raises(RequestTimeout, match="had not given it a tab"):
+                        await other.get("http://site.test/page")
+                    held.pop("Target.createTarget").set()
+        finally:
+            server.close()
+
+    monkeypatch.setattr(CDP, "send", holding)
+    asyncio.run(scenario())
 
 
 def test_invalid_certificate_needs_verify_false():

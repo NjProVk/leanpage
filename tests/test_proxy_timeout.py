@@ -80,6 +80,18 @@ def test_a_silent_proxy_ends_the_request_when_its_time_is_up(scheme):
     asyncio.run(scenario())
 
 
+def test_a_timeout_before_the_proxys_own_names_the_tunnel():
+    async def scenario():
+        async with silent_proxy() as address, AsyncSession() as keeper:
+            await keeper.start()
+            async with AsyncSession(proxy=f"http://{address}", proxy_timeout=20) as session:
+                # Long enough for a slow machine to have the tab ready meanwhile.
+                with pytest.raises(RequestTimeout, match="had not opened a tunnel to the site"):
+                    await session.get("https://site.test/", timeout=3)
+
+    asyncio.run(scenario())
+
+
 def test_a_socks_proxy_is_asked_for_an_http_page_and_a_live_one_too():
     async def scenario():
         async with silent_proxy() as address, AsyncSession() as keeper:

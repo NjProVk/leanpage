@@ -60,6 +60,9 @@
 
 ### Changed
 
+- `RequestTimeout` for a page that never came says what was still waited for (a tab, the
+  proxy's tunnel, an answer or the rest of it): "No document from https://example.com/ within
+  30 s: no answer had come from the site".
 - The relay gives a proxy one limit, 15 seconds unless `proxy_timeout` says otherwise, for the
   connection to it and its answer together; for a tunnel that was not opened ahead it was 15
   for each. With `timezone`, `locale` or `geo` set to `"auto"`, a refusal of the tunnel that

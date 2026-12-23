@@ -1737,7 +1737,15 @@ class AsyncSession:
                         timings["looking"], mark = clock() - mark, clock()
             except TimeoutError:
                 if tab is None or not tab.committed:
-                    message = f"No document from {plan.url} within {plan.timeout:g} s"
+                    if tab is None or "reused_tab" not in timings:
+                        missing = "the browser had not given it a tab"
+                    elif "tab" not in timings:
+                        missing = "its tab was not ready yet"
+                    elif not tab.sent:
+                        missing = "the proxy had not opened a tunnel to the site"
+                    else:
+                        missing = tab.awaited()
+                    message = f"No document from {plan.url} within {plan.timeout:g} s: {missing}"
                     raise RequestTimeout(message) from None
                 complete = False
                 await tab.stop()

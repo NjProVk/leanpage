@@ -416,6 +416,7 @@ class Tab:
         self.body: bytes | None = None
         self.first = True  # The request we were asked to send has not left yet.
         self.answered = False  # Its final, non-redirect response has arrived.
+        self.lost: str | None = None  # Why the network failed it, as Fetch says it.
         self.protocol = ""  # What Chrome spoke to the site, once the page is read.
         self.early = False  # `stop_when` matched before the page was done.
         self.read_ahead: dict | None = None  # The page, read with `wait_for` (see `_present`).
@@ -858,6 +859,8 @@ class Tab:
                         await self._capture(event, status)
                     if plan.static_cache is not None and kind in CACHED:
                         await self._keep(event, status)
+                elif top:
+                    self.lost = event.get("responseErrorReason")
             elif top and not self.answered:
                 if self.first and plan.document is not None:
                     if event["request"]["url"] == plan.url:
@@ -1146,6 +1149,18 @@ class Tab:
         self.ours = result.get("loaderId")
         # Usually our commit is the latest. If a script already navigated on, follow that.
         self.loader = self.commits[-1] if self.ours in self.commits else self.ours
+
+    def awaited(self) -> str:
+        """What a navigation that has brought no document still waits for, for the error."""
+        if self.stopped and not self.answered:
+            return "the answer had come, but not all of its body"
+        if self.answered:
+            return f"the answer ({self.status}) had come, but no page yet"
+        if self.lost:
+            return f"the connection had failed ({self.lost}), but the browser had not ended it"
+        if self.proxy is not None:
+            return "no answer had come through the proxy"
+        return "no answer had come from the site"
 
     async def wait(self) -> None:
         """Until the page is as the plan wants it; or, with `stop_when`, until that selector
