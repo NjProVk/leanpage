@@ -214,6 +214,100 @@ def test_requests_to_one_site_at_once_get_the_longest_of_their_limits():
     assert limits == [1, 2, 4, 4, 1, 4] and not session._asked
 
 
+@contextlib.asynccontextmanager
+async def proxy_of(client):
+    """The address, a login in it, of a proxy whose connections `client` serves."""
+    server = await asyncio.start_server(client, "127.0.0.1", 0)
+    try:
+        yield f"http://anna:pw@127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("way", ["closes", "far"])
+def test_a_proxy_that_fails_two_sites_at_once_fails_both(way, monkeypatch):
+    # The relay remembers the last failure alone: the other site's hides this one's.
+    asked, both = [], asyncio.Event()
+    connect = asyncio.open_connection
+
+    async def closes(reader, writer):  # Unanswered, both at once.
+        with contextlib.suppress(asyncio.IncompleteReadError):
+            asked.append(await reader.readuntil(b"\r\n\r\n"))
+            if len(asked) == 2:
+                both.set()
+            await both.wait()
+        writer.close()
+
+    async def scenario() -> None:
+        async with proxy_of(closes) as address:
+
+            async def far(host, port, **options):  # No connection to the proxy ever comes.
+                if way == "far" and str(port) == address.rpartition(":")[2]:
+                    await asyncio.sleep(60)
+                return await connect(host, port, **options)
+
+            monkeypatch.setattr(relay_module.asyncio, "open_connection", far)
+            async with AsyncSession(proxy=address, retry=0, timeout=10, proxy_timeout=1) as session:
+                pages = [session.get(f"http://{name}.test/") for name in ("one", "two")]
+                errors = await asyncio.gather(*pages, return_exceptions=True)
+        assert [type(error) for error in errors] == [ProxyError, ProxyError], errors
+
+    asyncio.run(scenario())
+
+
+def test_a_connection_chromium_gave_up_is_not_one_the_proxy_closed():
+    # The first request's time is over, and Chromium closes its connection; the proxy then
+    # closes its own. The second one is still waiting for the same slow site.
+    async def patient(reader, writer):
+        with contextlib.suppress(OSError):
+            while await reader.read(65536):
+                pass
+        writer.close()
+
+    async def scenario() -> None:
+        async with proxy_of(patient) as address:
+            async with AsyncSession(proxy=address, retry=0) as session:
+                pages = [session.get("http://slow.test/", timeout=seconds) for seconds in (1, 3)]
+                errors = await asyncio.gather(*pages, return_exceptions=True)
+        assert [type(error) for error in errors] == [RequestTimeout, RequestTimeout], errors
+
+    asyncio.run(scenario())
+
+
+def test_no_tunnel_is_opened_for_a_session_that_has_closed(monkeypatch):
+    # The browser is still starting: the tunnel waits for its User-Agent.
+    known = asyncio.Event()
+    identify = engine_module.Engine._identify
+
+    async def late(chromium):
+        await known.wait()
+        return await identify(chromium)
+
+    monkeypatch.setattr(engine_module.Engine, "_identify", staticmethod(late))
+
+    async def scenario() -> None:
+        proxy = await AuthProxy({"anna": "pw"}).start()
+        async with AsyncSession() as keeper:
+            starting = asyncio.ensure_future(keeper.start())
+            session = AsyncSession(proxy=proxy.url("anna"))
+            request = asyncio.ensure_future(session.get("https://127.0.0.1:9/"))
+            for _ in range(500):
+                if session._aheads:
+                    break
+                await asyncio.sleep(0.02)
+            assert session._aheads, "its context is there, and the tunnel is wanted"
+            request.cancel()
+            await asyncio.gather(request, return_exceptions=True)
+            await session.close()
+            known.set()
+            await starting
+            await asyncio.sleep(0.3)
+        await proxy.close()
+        assert not proxy.heads, f"asked of the proxy after close(): {proxy.heads[0][1:3]}"
+
+    asyncio.run(scenario())
+
+
 def test_a_spare_context_keeps_to_the_limit_of_the_session_that_takes_it():
     leanpage.configure(spare_contexts=1)
 

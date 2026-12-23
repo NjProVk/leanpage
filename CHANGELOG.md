@@ -25,7 +25,7 @@
   `longitude`, from a database of your own (GeoLite2 City, DB-IP's City Lite through the
   optional `maxminddb`; a recipe in docs/sessions.md). None, or an answer without a timezone,
   leaves it to the services. A plain function runs in a thread, a coroutine function is
-  awaited; answers are kept as the services' are. It holds only for proxies that send from
+  awaited, for 5 seconds at most, as a service is; answers are kept as the services' are. It holds only for proxies that send from
   their own address, not for gateways and residential proxies. On the checker of
   docs/scaling.md, 150 ms from its proxy, over HTTP/2: with 4 checks in flight the median
   check went from 1.42 to 1.08 s, 2.8 to 3.7 checks a second, 164 to 145 ms of CPU each (a
@@ -177,7 +177,9 @@
   went out as a GET, headers were not sent, the other page came back.
 - A page that starts a download, or an address with nothing to show (a 204, `tg://`), as it is
   parsed was waited for until the timeout: Chromium parses such a page no further and never
-  says that it is done. Nor did its status and headers stay its own.
+  says that it is done. It has a little over a second now to go on to another page, as one
+  does that tries an app's link before its web page; with `wait_for`, whatever comes next is
+  looked at as before. Nor did its status and headers stay its own.
 - A page whose connection broke off in the middle was waited for until the timeout, though
   Chromium says no more of it; now it is read as far as it came, `complete` False: at once when
   `wait_for` matches in it or none is given, else after two seconds.

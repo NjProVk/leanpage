@@ -802,7 +802,8 @@ wins. A language that does not fit the country of the address is a common sign o
 a service: a dict with `"timezone"`, `"country"` (two
 letters) and `"latitude"` and `"longitude"` (or `"loc"`, `"52.52,13.40"`), as
 `LEANPAGE_GEO_URL` answers. None, or an answer without a timezone, leaves it to the services as
-`geo="auto"` does. A plain function runs in a thread; a coroutine function is awaited. Its
+`geo="auto"` does, and so does one that has not answered within 5 seconds. A plain function
+runs in a thread; a coroutine function is awaited. Its
 answers are kept as the services' are, for that function: give every session the same one,
 not a new lambda each. With a local copy of GeoLite2 City (a free MaxMind
 account) or DB-IP's City Lite, and `pip install maxminddb`:

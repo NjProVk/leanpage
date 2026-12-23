@@ -260,12 +260,55 @@ def test_a_page_the_network_breaks_off_is_read_as_far_as_it_came():
         async with Pages(pages) as site, AsyncSession(timeout=20) as session:
             await session.start()
             for path in pages:
-                for options, most in (({}, 2), ({"wait_for": "#p"}, 2), ({"wait_for": "#q"}, 6)):
+                for options, most in (
+                    ({}, 2),
+                    ({"wait_for": "#p"}, 2),
+                    ({"wait_for": "#q"}, 6),
+                    ({"wait_for": "#q", "wait_until": "commit"}, 6),
+                    ({"wait_until": "networkidle"}, 4),
+                ):
                     started = time.perf_counter()
                     page = await session.get(site.url(path), **options)
                     assert time.perf_counter() - started < most, (path, options)
                     assert page.status_code == 200 and "text" in page.text
                     assert not page.complete, "it is not all of the page"
+
+    asyncio.run(scenario())
+
+
+def test_a_loaded_page_that_writes_itself_anew_is_not_one_the_network_broke_off():
+    # document.write() after the page has loaded, without document.close(): such a document
+    # says "loading" for ever, as one does whose connection broke off.
+    later = "setTimeout(() => { document.querySelector('#app').innerHTML = '<b id=late>' }, 3000)"
+    script = f"onload = () => document.write('<p id=app>app</p><script>{later}<\\/script>')"
+    script = script.replace("'#app'", "`#app`").replace("'<b id=late>'", "`<b id=late>`")
+
+    async def scenario() -> None:
+        async with Pages({"/": (200, {}, f"<title>x</title><script>{script}</script>")}) as site:
+            async with AsyncSession(timeout=15) as session:
+                page = await session.get(site.url("/"), wait_for="#late")
+        assert page.complete and 'id="late"' in page.text, page.text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("answers_after", [0, 1.6])
+def test_an_app_link_s_way_back_to_the_web_is_still_followed(answers_after):
+    # The page tries an app, and a moment later goes on to its web page, slow to come or not.
+    script = "setTimeout(() => { location.href = '/web' }, 300); location.href = 'tg://open?x=1'"
+
+    async def web(writer) -> None:
+        await asyncio.sleep(answers_after)
+        body = "<title>web</title>"
+        head = f"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {len(body)}"
+        writer.write(f"{head}\r\n\r\n{body}".encode())
+
+    pages = {"/": (200, {}, f"<title>opening</title><script>{script}</script><p>rest"), "/web": web}
+
+    async def scenario() -> None:
+        async with Pages(pages) as site, AsyncSession(timeout=10) as session:
+            page = await session.get(site.url("/"))
+        assert page.title == "web", (page.title, page.complete)
 
     asyncio.run(scenario())
 

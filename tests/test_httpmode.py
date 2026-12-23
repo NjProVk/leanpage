@@ -10,7 +10,7 @@ import pytest
 
 import leanpage
 from helpers import Served, closed_port, run
-from leanpage import AsyncSession, NavigationError, Session, httpmode
+from leanpage import AsyncSession, BrowserClosedError, NavigationError, Session, httpmode
 from leanpage import engine as engine_module
 from leanpage.httpmode import (
     _cookie_line,
@@ -376,6 +376,35 @@ def test_a_session_keeps_a_bounded_number_of_clients(monkeypatch):
         asyncio.run(scenario())
         asked = [user for user, _, target in proxy.served if target.endswith("/headers")]
         assert len(asked) == 8 and set(asked) == set(users)
+
+
+@needs_curl
+@pytest.mark.parametrize("path", ["/hang", "/half"])
+def test_an_http_mode_request_ends_with_its_session(path):
+    # curl_cffi ends what is under way when its client closes as if it had been answered.
+    asked = asyncio.Event()
+
+    async def hang(writer) -> None:
+        asked.set()
+        await asyncio.sleep(30)
+
+    async def half(writer) -> None:
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\nhalf of it")
+        await writer.drain()
+        await asyncio.sleep(0.3)
+        await hang(writer)
+
+    async def scenario() -> None:
+        async with Pages({"/hang": hang, "/half": half}) as site:
+            session = AsyncSession(mode="http", timeout=10)
+            request = asyncio.ensure_future(session.get(site.url(path)))
+            await asyncio.wait_for(asked.wait(), 20)
+            await session.close()
+            with pytest.raises(BrowserClosedError):
+                response = await request
+                pytest.fail(f"answered: {response!r} {response.text!r}")
+
+    asyncio.run(scenario())
 
 
 @needs_curl

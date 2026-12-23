@@ -9,6 +9,7 @@ import leanpage.persona as persona
 import leanpage.session as session_module
 from helpers import run
 from leanpage import AsyncSession
+from test_httpmode import needs_curl
 
 ZONE = "Intl.DateTimeFormat().resolvedOptions().timeZone"
 
@@ -164,3 +165,31 @@ def test_a_function_that_gives_nothing_or_fails_leaves_it_to_the_services(monkey
     run(scenario)
     with pytest.raises(ValueError, match="geo takes"):
         AsyncSession(geo="Europe/Berlin")
+
+
+@needs_curl
+def test_a_geo_function_that_never_answers_holds_no_request(monkeypatch):
+    # The request has its tab already, and its time stands still while the place is waited for.
+    monkeypatch.setattr(session_module, "_PLACE_TIMEOUT", 0.5)
+
+    async def scenario(origin) -> None:
+        monkeypatch.setenv("LEANPAGE_GEO_URL", origin.url("/geo"))
+        over = asyncio.Event()
+
+        async def never(proxy):
+            await over.wait()
+
+        async with AsyncSession() as keeper, AsyncSession(geo=never, timeout=2) as session:
+            await keeper.get(origin.url("/headers"), mode="http")  # Its headers are known.
+            request = asyncio.ensure_future(session.get(origin.url("/")))
+            done, _ = await asyncio.wait({request}, timeout=6)
+            ended = bool(done)
+            if not ended:  # Nor does it end with its session.
+                await session.close()
+                done, _ = await asyncio.wait({request}, timeout=2)
+                over.set()
+                await asyncio.wait({request}, timeout=5)
+                pytest.fail(f"timeout=2, and no end after 6 s; after close(): {bool(done)}")
+            assert request.result().status_code == 200
+
+    run(scenario)

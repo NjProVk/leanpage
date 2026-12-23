@@ -211,6 +211,9 @@ _MOMENTS = {
 _MOST_SCREENS = 250
 # At the bottom, scroll="end" waits this long for more before it takes the page as complete.
 _BOTTOM_PATIENCE = 2.0
+# A page that stopped itself as it was parsed has this long (seconds) to go on to another: one
+# that tries an app's link first does, a moment later, should the app not be there.
+_ONWARD = 1.2
 _MATCHES = "selector => [...document.querySelectorAll(selector)].map(e => e.outerHTML)"
 
 # The page before a request's, in the tab it goes straight on in (`refresh`), stays put: what
@@ -507,6 +510,7 @@ class Tab:
         self.session = session = attached["sessionId"]
         for method, callback in (
             ("Page.lifecycleEvent", self._lifecycle),
+            ("Page.frameStartedLoading", self._started_loading),
             ("Page.frameStoppedLoading", self._stopped_loading),
             ("Page.frameNavigated", self._navigated),
             ("Network.dataReceived", self._received),
@@ -744,6 +748,11 @@ class Tab:
     def _lifecycle(self, event: dict) -> None:
         if event.get("frameId") == self.frame:
             self.reached.setdefault(event.get("loaderId"), set()).add(event.get("name"))
+            self.changed.set()
+
+    def _started_loading(self, event: dict) -> None:
+        if event.get("frameId") == self.frame and self.halted is not None:
+            self.halted = None  # It goes on to another document, or tries to.
             self.changed.set()
 
     def _stopped_loading(self, event: dict) -> None:
@@ -1202,11 +1211,16 @@ class Tab:
             self._waiting()
             if name in self.reached.get(self.loader, ()):
                 break
-            if self.halted == self.loader and name != LIFECYCLE["networkidle"]:
+            if self.halted == self.loader:
                 self.broken = await self._broke_off()
                 if self.broken:  # What came of it may still be on its way through the parser.
                     await self._settled(0.1)
-                break  # All there will be of it.
+                    break  # All there will be of it.
+                if name != LIFECYCLE["networkidle"]:
+                    # A selector is looked for in whatever comes next as well.
+                    if self.plan.wait_for is not None or not await self._goes_on(name):
+                        break
+                    continue
             await self.changed.wait()
         if self.plan.wait_until == "settled":
             await self._settled()
@@ -1224,6 +1238,17 @@ class Tab:
             await self._present(plan.wait_for, 0.05, read, _MOMENTS[plan.wait_until])
         if self.plan.wait_for_response:
             await self._answered(self.plan.wait_for_response)
+
+    async def _goes_on(self, name: str) -> bool:
+        """Whether a page that has stopped before it came to `name` goes on within _ONWARD."""
+        with contextlib.suppress(TimeoutError):
+            async with compat.timeout(_ONWARD):
+                while self.halted == self.loader and name not in self.reached.get(self.loader, ()):
+                    self.changed.clear()
+                    self._waiting()
+                    await self.changed.wait()
+                return True
+        return False
 
     async def _answered(self, patterns: tuple[str, ...]) -> None:
         """Until each pattern has a recorded response, its body read."""
@@ -1296,7 +1321,7 @@ class Tab:
                 return
             if "SyntaxError" in str(reply.get("exceptionDetails", "")):
                 raise ValueError(f"Invalid CSS selector: {selector!r}")
-            if value is False and moment and await self._broke_off():
+            if value is False and await self._broke_off():
                 self.broken, broken = True, broken + 1
                 if broken > 1:  # Its scripts have had their time; the rest will not come.
                     raise TimeoutError(f"{self.plan.url} was broken off without {selector!r}")
