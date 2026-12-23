@@ -653,14 +653,21 @@ class HttpClients:
         key = (route, plan.verify)
         client = self._client(*key)
         self._working[key] = self._working.get(key, 0) + 1
+        times, limit = plan.timeout, plan.proxy_timeout
+        # Through the relay, which keeps the proxy's time itself, curl needs no limit of its own.
+        if limit and limit < times and proxy is not None and route == proxy.curl:
+            times = (limit, times - limit)
         try:
-            return await self._sent(client, navigations, store, engine, plan, proxy)
+            return await self._sent(client, navigations, store, engine, plan, proxy, times)
         finally:
             self._working[key] -= 1
             if not self._working[key]:
                 del self._working[key]
 
-    async def _sent(self, client, navigations, store: "Store", engine, plan, proxy) -> Response:
+    async def _sent(
+        self, client, navigations, store: "Store", engine, plan, proxy, times
+    ) -> Response:
+        """`times`: the seconds curl has, or (those for the connection, those for the rest)."""
         own = {key: value for key, (_, value) in plan.headers.items()}
         values: dict[str, str | None] = {}
         language = own.pop("accept-language", None) or (
@@ -738,7 +745,7 @@ class HttpClients:
                     h1 = url.startswith("http:") or _origin(url) in self._h1
                     if preflight is not None:
                         received += await self._preflight(
-                            client, preflight, values, url, proxy, plan, h1
+                            client, preflight, values, url, proxy, times, h1
                         )
                     headers, order = build(
                         template,
@@ -748,9 +755,7 @@ class HttpClients:
                         h1=h1,
                         priority="u=1, i" if script else "u=0, i",
                     )
-                    answer = await self._request(
-                        client, method, url, headers, order, body, plan.timeout
-                    )
+                    answer = await self._request(client, method, url, headers, order, body, times)
                     received += _size(answer)
                     await self._keep_cookies(store, answer, url)
                     folded = _fold(answer)
@@ -784,7 +789,7 @@ class HttpClients:
         except LeanpageError:
             raise
         except Exception as exc:
-            raise _translated(exc, plan.url, proxy) from exc
+            raise _translated(exc, plan.url, proxy, times) from exc
         if status == 407 and proxy is not None:
             raise ProxyError(f"The proxy refused the credentials (407) for {plan.url}")
         content = answer.content
@@ -822,7 +827,7 @@ class HttpClients:
                 self._h1.pop(_origin(url), None)
         return answer
 
-    async def _preflight(self, client, template, values, url, proxy, plan, h1) -> int:
+    async def _preflight(self, client, template, values, url, proxy, times, h1) -> int:
         """The OPTIONS request Chrome sends first for a cross-origin request that needs one.
         Returns the bytes it brought: none when a passed one is still remembered."""
         learnt = {name.lower(): value for name, value in template}
@@ -837,7 +842,7 @@ class HttpClients:
             if name in values:
                 sent[name] = values[name]
         headers, order = build(template, sent, [], frozenset(), h1=h1, priority="u=1, i")
-        answer = await self._request(client, "OPTIONS", url, headers, order, None, plan.timeout)
+        answer = await self._request(client, "OPTIONS", url, headers, order, None, times)
         folded = _fold(answer)
         methods = _names(folded.get("access-control-allow-methods", ""))
         allowed = _names(folded.get("access-control-allow-headers", ""))
@@ -881,7 +886,7 @@ def _size(answer) -> int:
     return answer.header_size + answer.download_size
 
 
-def _translated(exc: Exception, url: str, proxy) -> Exception:
+def _translated(exc: Exception, url: str, proxy, times=None) -> Exception:
     """A curl error as the error a browser load would raise; never with a password."""
     from curl_cffi.requests import exceptions as curl_errors
 
@@ -890,6 +895,10 @@ def _translated(exc: Exception, url: str, proxy) -> Exception:
         text = text.replace(proxy.password, "***")
     code = getattr(exc, "code", None)
     code = int(code) if isinstance(code, int) else None
+    if isinstance(times, tuple) and re.search(r"(Connection|Resolving) timed out", text):
+        return ProxyError(
+            f"The proxy {proxy.label} gave no connection to {url} within {times[0]:g} s"
+        )
     if isinstance(exc, curl_errors.Timeout) or code == 28:
         return RequestTimeout(f"No answer from {url}: {text}")
     if proxy is not None and (

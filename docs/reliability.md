@@ -42,6 +42,11 @@ With a [`ProxyPool`](proxies.md), each repeat goes through a proxy this request 
 The `timeout` applies to each attempt, not to all of them together. To bound the total, use
 `asyncio.timeout` around the call, or a deadline in your own code for the blocking API.
 
+A proxy that never answers would use up a whole attempt before the next proxy gets its turn.
+`proxy_timeout` bounds that wait alone: the attempt ends with `ProxyError` after so many
+seconds, and the page keeps its `timeout` (see
+[proxies.md](proxies.md#a-proxy-that-says-nothing)).
+
 ## Rate limits
 
 ```python

@@ -329,6 +329,8 @@ class Plan:
     expect_status: frozenset[int] | None = None
     # detect_blocks: a 429 is read the same way. It never turns into the page by itself.
     cut_rate_limited: bool = False
+    # Seconds the proxy may say nothing (see relay.py). None: not asked for.
+    proxy_timeout: float | None = None
 
 
 class Tab:

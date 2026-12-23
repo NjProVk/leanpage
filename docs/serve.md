@@ -89,7 +89,7 @@ The body is a JSON object. `url` is required; everything else is optional.
 | `text` | `false` leaves the page out of the answer: no `text`, no `content_base64`. Default `true`. |
 | `markdown` | `true` adds `markdown`, the page's main content as Markdown. An object of options sets how: `main` (`true`, `false` or `"auto"`), `max_chars`, `chunks`, `query`, `references`, `include`, `exclude`, and for a PDF `pdf_pages` and `pdf_bytes`; see [parsing.md](parsing.md). A PDF gives its text in raw and http mode, with `leanpage[pdf]` on the server. |
 | `links`, `meta`, `json_ld` | `true` adds the page's links, its metadata and its JSON-LD, as `response.links()`, `response.meta` and `response.json_ld()` give them. |
-| any other | A request option, given to `AsyncSession.request` as it is: `headers`, `params`, `data`, `json`, `cookies`, `timeout`, `mode`, `wait_until`, `wait_for`, `evaluate`, `screenshot`, `pdf`, `viewport`, `block_resources`, `block_urls`, `fresh`, `allow_redirects`, `retry`, `verify`, `extract`, `capture`. See [sessions.md](sessions.md) and [capture.md](capture.md). An unknown option is an error, not ignored. |
+| any other | A request option, given to `AsyncSession.request` as it is: `headers`, `params`, `data`, `json`, `cookies`, `timeout`, `proxy_timeout`, `mode`, `wait_until`, `wait_for`, `evaluate`, `screenshot`, `pdf`, `viewport`, `block_resources`, `block_urls`, `fresh`, `allow_redirects`, `retry`, `verify`, `extract`, `capture`. See [sessions.md](sessions.md) and [capture.md](capture.md). An unknown option is an error, not ignored. |
 
 ```bash
 curl -s 127.0.0.1:8000/fetch \

@@ -4,6 +4,22 @@
 
 ### Added
 
+- `proxy_timeout`, an option of a session and of a request: the seconds a proxy has to be
+  connected to, to take its login and to answer `CONNECT` or a SOCKS request, all together.
+  When they are over the request ends with `ProxyError`, which is retried and counts against
+  the proxy in a pool like any other; a page behind a proxy that answered in time keeps the
+  whole `timeout`. Before, a proxy that took the connection and said nothing held the request
+  until its `timeout`, or for 15 seconds. Of `timeout=(connect, read)`, as requests and
+  curl_cffi take it, the sum is one budget as before, and the first number is now this limit.
+  leanpage's relay keeps it, so a session with `proxy_timeout` sends HTTP and SOCKS proxies
+  without a login through the relay as well (on Windows and macOS with
+  `configure(proxy_relay=True)`). It does nothing for `https://` proxies, nor for an HTTP
+  proxy that has taken the connection for an `http://` page; in http mode it is curl's limit
+  for a connection, the site's TLS handshake included. On a checker on loopback with 7.5% of
+  its proxies silent (docs/scaling.md), 30 checks in flight, `timeout=10`: with proxies that
+  answer after half a second 13.7 to 13.8 checks with a page a second before, 19.4 and 19.5
+  with 3 seconds; after 50 ms 22.2 and 23.4 before, 29.6 and 31.5 with 5 seconds, 31.3 and
+  35.8 with 3. With 1% silent, 50 ms away, no gain: 36.0 and 36.0 before, 36.6 and 34.6 with 3.
 - `geo` takes a function of the proxy (a `leanpage.proxy.Proxy`, None for a direct
   connection) that gives its place, a dict with `timezone`, `country` and `latitude` and
   `longitude`, from a database of your own (GeoLite2 City, DB-IP's City Lite through the
@@ -44,6 +60,11 @@
 
 ### Changed
 
+- The relay gives a proxy one limit, 15 seconds unless `proxy_timeout` says otherwise, for the
+  connection to it and its answer together; for a tunnel that was not opened ahead it was 15
+  for each. With `timezone`, `locale` or `geo` set to `"auto"`, a refusal of the tunnel that
+  comes while the proxy's place is looked up ends the request at once; before, the lookup was
+  waited for.
 - The relay opens the tunnel to a new context's first page earlier: beside the proxy's place
   lookup when a tab is free, and, when the request waits for a tab, about a second before
   its turn, judged by how fast tabs came free lately; before, only once the request had its

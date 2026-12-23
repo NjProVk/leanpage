@@ -23,7 +23,8 @@ class RequestOptions(TypedDict, total=False):
     data: Mapping[str, Any] | str | bytes
     json: Any
     cookies: Mapping[str, str] | Sequence[Mapping[str, Any]]
-    timeout: float
+    timeout: float | tuple[float, float]
+    proxy_timeout: float
     mode: Mode
     wait_until: WaitUntil
     wait_for: str
@@ -72,7 +73,8 @@ class SessionOptions(TypedDict, total=False):
     proxy: Any
     proxies: Any
     headers: Mapping[str, str]
-    timeout: float
+    timeout: float | tuple[float, float]
+    proxy_timeout: float
     verify: bool
     mode: Mode
     wait_until: WaitUntil

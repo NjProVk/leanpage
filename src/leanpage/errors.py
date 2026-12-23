@@ -18,7 +18,8 @@ class NavigationError(LeanpageError):
 
 
 class ProxyError(NavigationError):
-    """The proxy refused the connection or the credentials; the site itself was not reached."""
+    """The proxy refused the connection or the credentials, or did not answer in time; the
+    site itself was not reached."""
 
 
 class HTTPError(NavigationError):

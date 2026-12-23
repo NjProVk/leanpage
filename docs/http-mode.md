@@ -89,6 +89,9 @@ contain a proxy's password.
 
 ## Limits
 
+- `proxy_timeout`, or the first number of `timeout=(connect, read)`, is curl's limit for a
+  new connection through the proxy: the TLS handshake with the site counts in it, which it
+  does not in the browser modes. Over it, the request raises `ProxyError`.
 - Nothing on the page runs. For content a script builds, use fast mode, or ask the API the
   script asks, with `fetch_from`.
 - Which protocol a site speaks is known after its first answer, or from a page of it loaded

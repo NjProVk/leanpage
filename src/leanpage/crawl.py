@@ -452,8 +452,8 @@ async def crawl(
     allowed = matcher(allow, "allow")
     denied = matcher(deny, "deny")
     agent = robots if isinstance(robots, str) else "*"
-    timeout = {"timeout": options["timeout"]} if options.get("timeout") is not None else {}
-    house = _Robots(session, agent, dict(timeout)) if robots else None
+    times = {name: options[name] for name in ("timeout", "proxy_timeout") if name in options}
+    house = _Robots(session, agent, times) if robots else None
     home = urlsplit(start).hostname or ""
     waiting: deque[tuple[str, int]] = deque([(start, 0)])
     seen = {start}
@@ -486,7 +486,7 @@ async def crawl(
 
         cap = None if max_pages is None else max(max_pages - given, 0) + len(seen)
         listed = await sitemap_urls(
-            session, base, keep=follows, limit=cap, options=timeout, since=since
+            session, base, keep=follows, limit=cap, options=times, since=since
         )
         for url in dict.fromkeys(normal(url, drop) for url in listed):
             if url not in seen:

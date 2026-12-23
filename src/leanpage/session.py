@@ -58,7 +58,7 @@ from .picture import pdf as pdf_params
 from .picture import shot
 from .proxy import Proxy
 from .proxypool import ProxyPool
-from .relay import Relay, RelayError, Resolver
+from .relay import PROXY_TIMEOUT, Relay, RelayError, Resolver
 from .relay import key as relay_key
 from .relay import needed as relay_needed
 from .response import Response, decode
@@ -121,6 +121,7 @@ _SESSION_OPTIONS = frozenset(
         "proxies",
         "headers",
         "timeout",
+        "proxy_timeout",
         "verify",
         "mode",
         "wait_until",
@@ -409,7 +410,7 @@ def _one_less(counter: Counter, key) -> None:
 
 
 def _relayable(proxy: Proxy | None) -> bool:
-    """Whether a spare context, behind leanpage's relay, can stand for this proxy."""
+    """Whether leanpage's relay can go through this proxy: for a spare context, say."""
     return proxy is not None and proxy.scheme in ("http", "socks4", "socks4a", "socks5", "socks5h")
 
 
@@ -444,11 +445,28 @@ def _site(url: str) -> str:
     return f"{parts.scheme}://{host}{port}/"
 
 
-def _seconds(timeout) -> float:
-    value = float(sum(timeout) if isinstance(timeout, (tuple, list)) else timeout)
+def _positive(name: str, value) -> float:
+    value = float(value)
     if value <= 0:
-        raise ValueError("timeout must be positive")
+        raise ValueError(f"{name} must be positive")
     return value
+
+
+def _seconds(timeout) -> float:
+    """The seconds of an attempt: requests' (connect, read) is one budget of both."""
+    if isinstance(timeout, (tuple, list)):
+        if len(timeout) != 2 or min(timeout) <= 0:
+            raise ValueError("timeout takes seconds, or (connect, read), both positive")
+        timeout = sum(timeout)
+    return _positive("timeout", timeout)
+
+
+def _proxy_seconds(proxy_timeout, timeout) -> float | None:
+    """How long a proxy may say nothing: `proxy_timeout`, or the first of requests'
+    (connect, read); None when neither is given."""
+    connect = timeout[0] if isinstance(timeout, (tuple, list)) else None
+    given = _one_of("proxy_timeout", proxy_timeout, "timeout=(connect, read)", connect)
+    return None if given is None else _positive("proxy_timeout", given)
 
 
 def _mode(value: str) -> str:
@@ -518,6 +536,16 @@ class AsyncSession:
                      `proxies={"https": ...}` also works. None means a direct connection.
     headers          sent with the page request itself, not with its subresources.
     timeout          seconds for one attempt. Waiting for a free tab is not counted.
+                     (connect, read), as in requests, is one budget of both, and its first
+                     number is `proxy_timeout`.
+    proxy_timeout    seconds the proxy may take to be connected to, to log in and to answer
+                     CONNECT, all together, before the request ends with `ProxyError`; a
+                     page behind a proxy that answered keeps the whole `timeout`. leanpage's
+                     relay keeps this limit, and with it HTTP and SOCKS proxies without a
+                     login go through the relay too, where it is on (Linux, or
+                     `leanpage.configure(proxy_relay=True)`). It does nothing for https://
+                     proxies; in http mode it is curl's limit for a connection, the site's
+                     TLS included. Default: 15 through the relay, else only `timeout`.
     verify           False accepts invalid TLS certificates.
     mode             how much of a browser each request uses ("auto": raw when the page
                      the server sends is complete, fast when a script must build it):
@@ -613,6 +641,7 @@ class AsyncSession:
         proxies=None,
         headers=None,
         timeout=30.0,
+        proxy_timeout: float | None = None,
         verify: bool = True,
         mode: str = "fast",
         wait_until: str | None = None,
@@ -699,6 +728,7 @@ class AsyncSession:
         self._proxy, self._pool = _proxies(proxy, proxies)
         self._headers = fold(headers)
         self._timeout = _seconds(timeout)
+        self._proxy_timeout = _proxy_seconds(proxy_timeout, timeout)
         self._verify = verify
         self._retry = Retry.of(_one_of("retry", retry, "retries", retries))
         follow = _one_of("allow_redirects", allow_redirects, "follow_redirects", follow_redirects)
@@ -767,6 +797,8 @@ class AsyncSession:
         self._ready: dict[str, asyncio.Future] = {}
         self._busy: Counter = Counter()  # Requests and pages at work in each proxy's context.
         self._going: Counter = Counter()  # Attempts and lookups through each proxy.
+        # The `proxy_timeout` of each attempt under way, by its proxy and its page's site.
+        self._asked: dict[tuple, list[float | None]] = {}
         self._bound = 0
         self._lock = asyncio.Lock()
         self._tabs: set[Tab] = set()
@@ -827,11 +859,12 @@ class AsyncSession:
         return None if _of_another(failure[1], url) else _proxy_failure(failure[1], url)
 
     def _refused_ahead(
-        self, engine: Engine, cdp, proxy: Proxy | None, context: str, url: str, ahead
+        self, engine: Engine, cdp, proxy: Proxy | None, context: str | None, url: str, ahead
     ) -> None:
         """Raise the proxy's refusal of the tunnel opened `ahead` for this context's first
         page, if it has come and holds for this page: Chromium never tries what the proxy
-        has just refused. The context goes, unless another request works in it."""
+        has just refused. The context, None before there is one, goes, unless another request
+        works in it."""
         if ahead is None or not ahead.done() or ahead.cancelled():
             return
         failure = ahead.exception()
@@ -844,9 +877,21 @@ class AsyncSession:
         relay = self._relays.get(proxy)
         if relay is not None:
             relay.discard(ahead)  # A retry asks the proxy again.
-        if self._busy[proxy] <= 1 and self._contexts.get(proxy) == context:
+        if context and self._busy[proxy] <= 1 and self._contexts.get(proxy) == context:
             self._drop(engine, cdp, proxy)
         raise error
+
+    async def _place_known(
+        self, placing, engine: Engine, cdp, proxy: Proxy | None, context, url: str, ahead
+    ) -> Plan:
+        """The plan with the place of `proxy`, which is asked through the proxy too: should
+        its refusal of the tunnel opened `ahead` come first, that ends the request (see
+        _refused_ahead)."""
+        while not placing.done():
+            first = {placing} if ahead is None or ahead.done() else {placing, ahead}
+            await asyncio.wait(first, return_when=asyncio.FIRST_COMPLETED)
+            self._refused_ahead(engine, cdp, proxy, context, url, ahead)
+        return placing.result()
 
     async def _early_tunnel(self, engine: Engine, plan: Plan, proxy: Proxy | None):
         """For a proxy whose context is still to be made, what opens the tunnel to the page's
@@ -901,7 +946,8 @@ class AsyncSession:
         async with self._relaying:
             relay = self._relays.get(proxy)
             if relay is None:
-                relay = Relay(proxy, self._resolver)
+                limit = functools.partial(self._limit_for, proxy) if proxy else None
+                relay = Relay(proxy, self._resolver, limit)
                 try:
                     await relay.start()
                     self._check_open()
@@ -913,8 +959,8 @@ class AsyncSession:
 
     async def _server_for(self, proxy: Proxy | None) -> str | None:
         """The proxy Chromium is given: the real one, or the relay that does for it what
-        Chromium cannot (a SOCKS login, SOCKS4a, the caller's DNS) or does a round trip
-        later (an HTTP proxy's login, which Chromium sends only once the proxy asks)."""
+        Chromium cannot (a SOCKS login, SOCKS4a, the caller's DNS, a `proxy_timeout`) or does
+        a round trip later (an HTTP proxy's login, which Chromium sends only once asked)."""
         if relay_needed(proxy, self._resolver):
             if self._attach().options.browser_url:
                 raise LeanpageError(
@@ -923,14 +969,11 @@ class AsyncSession:
                 )
             return (await self._relay(proxy)).address
         options = self._attach().options
-        if (
-            options.proxy_relay
-            and proxy is not None
-            and proxy.scheme == "http"
-            and proxy.username is not None
-            and not options.browser_url
-        ):
-            return (await self._relay(proxy)).http_address
+        if options.proxy_relay and _relayable(proxy) and not options.browser_url:
+            http = proxy.scheme == "http"
+            if self._proxy_timeout or (http and proxy.username is not None):
+                relay = await self._relay(proxy)
+                return relay.http_address if http else relay.address
         return proxy.server if proxy else None
 
     async def _curl_route(self, proxy: Proxy | None) -> str | None:
@@ -976,6 +1019,7 @@ class AsyncSession:
             if ready_made is not None:  # With its tab: the relay is told where to go.
                 relay, context, tab = ready_made
                 relay.upstream, relay.resolver = proxy, self._resolver
+                relay.limit = functools.partial(self._limit_for, proxy)
                 self._relays[proxy] = relay
                 ahead = self._ahead(engine, proxy, plan)
                 if ahead is not None:
@@ -1091,17 +1135,32 @@ class AsyncSession:
             spawn(relay.close())
 
     @contextlib.contextmanager
-    def _through(self, proxy: Proxy | None):
+    def _through(self, proxy: Proxy | None, plan: Plan | None = None):
         """An attempt or a lookup goes through `proxy`: its relay stays for as long, context
         or not. With the last of them goes a relay that has none: none was made in the end,
-        or the browser it was in has been replaced."""
+        or the browser it was in has been replaced. The `proxy_timeout` of an attempt at
+        `plan` holds as long, for the connections to its site (_limit_for)."""
         self._going[proxy] += 1
+        site = (proxy, _target_of(plan.url)) if plan is not None else None
+        if site is not None:
+            self._asked.setdefault(site, []).append(plan.proxy_timeout)
         try:
             yield
         finally:
+            if site is not None:
+                self._asked[site].remove(plan.proxy_timeout)
+                if not self._asked[site]:
+                    del self._asked[site]
             _one_less(self._going, proxy)
             if proxy not in self._contexts and not self._going[proxy]:
                 self._close_relay(proxy)
+
+    def _limit_for(self, proxy: Proxy, where: tuple[str, int] | None) -> float:
+        """Seconds `proxy` may say nothing for a connection to `where`, (host, port): the
+        longest that the requests to that site ask for, as Chromium does not say whose a
+        connection is; the session's for other hosts."""
+        asked = self._asked.get((proxy, where)) or [self._proxy_timeout]
+        return max(PROXY_TIMEOUT if limit is None else limit for limit in asked)
 
     def _forget(self, context: str) -> None:
         """A context of this session's goes, or has gone: so does what was noted of it."""
@@ -1137,6 +1196,7 @@ class AsyncSession:
         data = options.pop("data", None)
         json = options.pop("json", None)
         timeout = options.pop("timeout", None)
+        proxy_timeout = options.pop("proxy_timeout", None)
         mode = _mode(options.pop("mode", None) or self._mode)
         wait_until = _wait_until(options.pop("wait_until", None)) or self._wait_until
         wait_for = options.pop("wait_for", None)
@@ -1282,6 +1342,8 @@ class AsyncSession:
                 raise ValueError('fetch_from is for mode="http"')
             if urlsplit(fetch_from).scheme not in ("http", "https"):
                 raise ValueError("fetch_from must be the http(s) address of a page")
+        seconds = self._timeout if timeout is None else _seconds(timeout)
+        proxy_timeout = _proxy_seconds(proxy_timeout, timeout)
         return Plan(
             method=method,
             url=url,
@@ -1289,7 +1351,8 @@ class AsyncSession:
             body=body,
             referer=referer[1] if referer else None,
             verify=self._verify if verify is None else bool(verify),
-            timeout=self._timeout if timeout is None else _seconds(timeout),
+            timeout=seconds,
+            proxy_timeout=self._proxy_timeout if proxy_timeout is None else proxy_timeout,
             mode=mode,
             follow_redirects=follow_redirects,
             cookies=tuple(
@@ -1352,8 +1415,9 @@ class AsyncSession:
         allow_redirects  False: a redirect is returned as it is (status 3xx, `location` header)
                          instead of being followed. Also accepted as `follow_redirects`.
         retry            extra attempts for this request; also accepted as `retries`.
-        mode, timeout, wait_until, verify, block_resources, block_urls, fresh, viewport,
-        retry                         override the session's setting for this request.
+        mode, timeout, proxy_timeout, wait_until, verify, block_resources, block_urls,
+        fresh, viewport, retry        override the session's setting for this request.
+                    A request's `proxy_timeout` is for the connections to its page's site.
         wait_for    a CSS selector that must appear after `wait_until` was reached.
         stop_when   a CSS selector: the page is read as soon as it matches, even before
                     `wait_until`, and the rest of its loading is stopped: scripts, images and
@@ -1386,7 +1450,8 @@ class AsyncSession:
         Screenshots and PDFs load images and fonts unless `block_resources` says otherwise.
         Those last six need a rendered page and are rejected in raw, status and http mode.
 
-        Raises `RequestTimeout` when no document arrives in time. When it has arrived but
+        Raises `ProxyError` when the proxy fails or does not answer within `proxy_timeout`,
+        and `RequestTimeout` when no document arrives in time. When it has arrived but
         the page did not finish (`wait_until`, `wait_for`), what is rendered so far is
         returned with `response.complete == False`.
         """
@@ -1440,7 +1505,7 @@ class AsyncSession:
             began = time.monotonic()
             generation = engine.generation
             try:
-                with self._through(proxy):
+                with self._through(proxy, plan):
                     response = await self._attempt(engine, plan, proxy)
             except BrowserClosedError:
                 # Chromium itself died (crash, OOM kill). The next connect() starts a new
@@ -1531,6 +1596,7 @@ class AsyncSession:
         try:
             return await self._load(engine, plan, proxy, placing)
         finally:
+            placing.cancel()  # Not waited for any more. The lookup goes on: others may.
             engine.placing -= 1
 
     async def _load(
@@ -1551,11 +1617,17 @@ class AsyncSession:
             # place up as this one does): a tab taken now would wait for the answer while
             # others wait for a tab. Nor before this browser's headers are known: learning
             # them takes a tab. The place first, then the tab, as without the lookup.
+            opened = None
             if early is not None and engine.slots._value > engine.waiting:
-                early()
-                early = None
+                opened, early = early(), None
+            elif early is not None and plan.proxy_timeout is not None:
+                opened = early()  # No tab for it yet, but a silent proxy ends the wait.
+            ahead = opened[1] if opened else None
             mark = clock()
-            plan, placing = await placing, None
+            plan = await self._place_known(
+                placing, engine, engine.cdp, proxy, None, plan.url, ahead
+            )
+            placing = None
             placed = clock() - mark
         mark = clock()
         await engine.take_slot((id(self), proxy), near=early)
@@ -1624,7 +1696,9 @@ class AsyncSession:
                     inside = 0.0  # The place, waited for here: no request time, not the tab's.
                     if placing is not None:
                         inside = clock()
-                        plan = await placing
+                        plan = await self._place_known(
+                            placing, engine, cdp, proxy, context, plan.url, ahead
+                        )
                         inside = clock() - inside
                         timings["place"] += inside
                     budget.reschedule(loop_clock() + left)
@@ -1919,7 +1993,9 @@ class AsyncSession:
 
         async def ask(service: str) -> dict:
             plan = self._plan("GET", service, {"mode": mode, "timeout": _PLACE_TIMEOUT})
-            plan = replace(plan, persona=None)
+            # curl has one limit for a connection, with the site's TLS in it: not here, where
+            # the tunnel to the page says whether the proxy is silent.
+            plan = replace(plan, persona=None, proxy_timeout=None)
             if mode == "http":  # No browser context: the session's cookies stay out of it.
                 answer = await self._load_http(engine, plan, proxy, jar=False)
             else:

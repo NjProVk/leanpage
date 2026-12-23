@@ -53,6 +53,7 @@ Session(
     proxy=None,
     headers=None,
     timeout=30.0,
+    proxy_timeout=None,
     verify=True,
     mode="fast",
     wait_until=None,
@@ -96,7 +97,8 @@ Session(
 | --- | --- |
 | `proxy` | One proxy, a list of proxies, or a `ProxyPool`. See [proxies.md](proxies.md). `None` is a direct connection; system proxy settings are ignored. `proxies={"https": ...}` is accepted for code written for `requests` or `curl_cffi`. |
 | `headers` | Sent with the page request and its redirects. Not sent with scripts, images or XHR the page loads. |
-| `timeout` | Seconds for one attempt. Time spent waiting for a free tab is not counted. |
+| `timeout` | Seconds for one attempt. Time spent waiting for a free tab is not counted. A pair `(connect, read)`, as in `requests`, is one budget of both, its first number `proxy_timeout`. |
+| `proxy_timeout` | Seconds the proxy may take to be connected to, to log in and to answer before the request ends with `ProxyError`. Default: 15 where leanpage's relay carries the proxy, else only `timeout`. See [proxies.md](proxies.md#a-proxy-that-says-nothing) for which proxies it holds. |
 | `verify` | `False` accepts invalid TLS certificates. |
 | `mode` | `"fast"` (default), `"full"`, `"raw"`, `"status"`, `"http"` or `"auto"`: how much of a browser each request uses. `"auto"` reads the page without rendering first and renders only when a script must build it. See [speed.md](speed.md). |
 | `wait_until` | When the page counts as loaded. Default: `"domcontentloaded"` in fast mode, `"load"` in full mode. See [Waiting](#waiting). |
@@ -156,7 +158,7 @@ response = session.request("GET", url, ...)
 | `fetch_from` | `mode="http"` only: the address of the page whose script sends this request with `fetch()`. See [http-mode.md](http-mode.md). |
 | `cookies` | `{"name": "value"}` set for this address before it is loaded. They stay in the session afterwards, as a browser keeps them. |
 | `allow_redirects` | `False`: a redirect is returned as it is (status 3xx, `location` header) and its target is never requested. Also accepted as `follow_redirects`. |
-| `mode`, `timeout`, `wait_until`, `verify`, `block_resources`, `block_urls`, `fresh`, `viewport`, `retry` (or `retries`) | Override the session's setting for this request. |
+| `mode`, `timeout`, `proxy_timeout`, `wait_until`, `verify`, `block_resources`, `block_urls`, `fresh`, `viewport`, `retry` (or `retries`) | Override the session's setting for this request. |
 | `evaluate`, `screenshot`, `pdf` | See [capture.md](capture.md). |
 | `capture` | URL patterns (`*` wildcards) of the page's own requests whose responses to keep in `response.captured`. See [The page's own API calls](#the-pages-own-api-calls). |
 | `wait_for_response` | URL patterns: the page is read once each has been answered; those responses are in `response.captured`. |
@@ -696,6 +698,8 @@ element, still pass.
 - **The document arrived, the page did not finish**: no error. You get what is rendered so far,
   with `response.complete == False`. A slow tracker should not cost you a page that was
   readable after one second.
+- **The proxy did not answer within `proxy_timeout`**: `ProxyError` is raised, long before
+  `timeout` if you like. See [proxies.md](proxies.md#a-proxy-that-says-nothing).
 
 ```python
 response = session.get(url, wait_for=".price", timeout=20)
@@ -870,7 +874,7 @@ be asked under either name; giving both with different values is a `TypeError`.
 | `retries=3` | `retry=3` |
 | `cookies={...}`, `base_url=...` (httpx, curl_cffi) | the same |
 | `proxies={"https": ...}` (requests) | `proxy=...` |
-| `timeout=(5, 30)` (requests) | one budget of 35 seconds |
+| `timeout=(5, 30)` (requests, curl_cffi) | one budget of 35 seconds, of which a silent proxy gets 5: `timeout=35, proxy_timeout=5` |
 | `impersonate="chrome"` (curl_cffi) | accepted and ignored: this is a real Chrome |
 
 Not provided: streaming bodies, `auth=`, `elapsed` as a `timedelta` (it is a number of seconds),
@@ -884,7 +888,7 @@ All exceptions derive from `LeanpageError`.
 | --- | --- |
 | `RequestTimeout` | No document arrived in time. Also a `TimeoutError`. |
 | `NavigationError` | The page could not be loaded: DNS, TLS, connection. The message carries Chromium's `net::ERR_...` code. |
-| `ProxyError` | The proxy refused the connection or the credentials. A `NavigationError`. |
+| `ProxyError` | The proxy refused the connection or the credentials, or did not answer in time. A `NavigationError`. |
 | `HTTPError` | `raise_for_status()` on a 4xx or 5xx. A `NavigationError`; `.response` holds the response. |
 | `JavaScriptError` | The `evaluate` script threw or did not compile. |
 | `BrowserClosedError` | The session is closed, or Chromium died and the request could not be repeated. |

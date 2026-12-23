@@ -262,6 +262,36 @@ for a tab, but the browser is busier: the context took 45 to 110 ms and the tab 
 ms. Making contexts or tabs at most two or four at a time changed neither the checks a second
 (16.1 and 15.9 without a limit, 16.0 to 16.5 with one) nor the slowest tenth (1.87 to 1.96 s).
 
+A proxy that takes the connection and never answers holds its check until the `timeout`: as
+long as ten good ones, or more. `proxy_timeout` lets go of it sooner (see
+[proxies.md](proxies.md#a-proxy-that-says-nothing)). A checker on loopback that never stops,
+`browsers=4`, 30 checks in flight, `timeout=10`, three proxies in ten bad and a quarter of
+those silent, one page in ten an `http://` one, for which a silent proxy still takes the whole
+`timeout`; runs of a minute, every one given:
+
+| Proxy answers after | `proxy_timeout` | Checks with a page per second | Time spent on silent proxies |
+| --- | --- | --- | --- |
+| 0.5 s | none | 13.7, 13.8, 13.7 | 48, 49, 48% |
+| 0.5 s | 5 | 16.9 | 34% |
+| 0.5 s | 3 | 19.4, 19.5 | 27, 27% |
+| 50 ms | none | 22.2, 23.4 | 76, 80% |
+| 50 ms | 5 | 29.6, 31.5 | 56, 60% |
+| 50 ms | 3 | 31.3, 35.8 | 40, 47% |
+
+Half a second away the checks wait for the network, and a good one took 1.03 to 1.06 s at
+the median with a limit and without. Near by, the more good checks the time set free lets in,
+the longer each takes: the median one 0.18 to 0.34 s without a limit, 0.37 to 0.62 s with 3
+seconds. About 36 a second was the most these four browsers did, so where only one near proxy
+in a hundred was silent a limit gained nothing: 36.0 and 36.0 without, 36.6 and 34.6 with 3.
+
+Those checks did not ask where the proxy is. With `timezone` and `geo` set to `"auto"` that
+goes through the proxy too and is not counted in `timeout`: with `timeout=10` a silent proxy
+held its check for 15 to 20 s, with `proxy_timeout=3` for 3.0 to 3.1 s (120 checks each).
+
+To choose the limit, look at good checks through your slowest proxies: the proxy had answered
+within the `place`, `context`, `tab` and `navigate` of `response.timings` together, so a limit
+above that sum cuts none of them off.
+
 `LEANPAGE_EXPERIMENTAL_SPREAD=1` turns on `browsers="auto"`, `linger=5` and `imageless`
 together, to try on a server; whatever is set explicitly wins.
 

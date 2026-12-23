@@ -33,7 +33,7 @@ from .proxy import Proxy
 log = logging.getLogger(__name__)
 
 _CHUNK = 65536
-_TIMEOUT = 15.0  # For one connection to the next hop, its login and its answer.
+PROXY_TIMEOUT = 15.0  # For one connection to the next hop, its login and its answer.
 _HANDSHAKE = 10.0  # For a client to say where it wants to go; Chromium does at once.
 # How long a tunnel opened ahead waits for Chromium. A site may close a connection that
 # says nothing for long; Chromium normally comes within a fraction of a second.
@@ -454,11 +454,15 @@ class Relay:
     Chromium speaks SOCKS5 to it, or, in front of an HTTP proxy, HTTP: then every request
     goes on as Chromium sent it, with the login added, so the proxy never has to ask for it.
     `ahead()` opens the tunnel for a page before Chromium asks for it.
+
+    `limit(where)` gives the seconds the proxy has for a connection to `where`, (host, port):
+    to be connected to, to log in and to answer, all together. PROXY_TIMEOUT without it.
     """
 
-    def __init__(self, upstream: Proxy | None, resolver: Resolver | None = None):
+    def __init__(self, upstream: Proxy | None, resolver: Resolver | None = None, limit=None):
         self.upstream = upstream
         self.resolver = resolver
+        self.limit = limit
         self.address = ""
         # The User-Agent of a CONNECT to an HTTP proxy, as the page's requests carry it;
         # None keeps the one Chromium sends.
@@ -519,13 +523,10 @@ class Relay:
 
     async def _open_ahead(self, where: tuple[str, int]):
         try:
-            async with compat.timeout(_TIMEOUT):
-                return await self._connect(*where)
+            return await self._open(*where)
         except RelayError as error:
             self._failed(error, where)
             raise
-        except (*_TIMEOUTS, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
-            raise self._failed(self._silent(error), where) from None
 
     def _opened_ahead(self, where: tuple[str, int], task: asyncio.Task) -> None:
         if not task.cancelled():
@@ -570,9 +571,21 @@ class Relay:
         self.failure = (time.monotonic(), error)
         return error
 
-    def _silent(self, error: BaseException) -> "RelayError":
-        label = self.upstream.label if self.upstream else "the site"
-        return RelayError(f"{label} did not answer: {error!r}", reached=False)
+    @contextlib.asynccontextmanager
+    async def _in_time(self, where: tuple[str, int] | None):
+        """What the next hop does for a connection to `where`, in the time it has for that;
+        RelayError when it is over, or the next hop closed the connection."""
+        seconds = PROXY_TIMEOUT
+        if self.limit is not None:
+            seconds = self.limit(key(*where) if where else None)
+        try:
+            async with compat.timeout(seconds):
+                yield
+        except (*_TIMEOUTS, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
+            label = self.upstream.label if self.upstream else "the site"
+            over = isinstance(error, TimeoutError) and not error.args  # Not the system's own.
+            why = f" within {seconds:g} s" if over else f": {error!r}"
+            raise RelayError(f"{label} did not answer{why}", reached=False) from None
 
     async def _accepted(self, reader, writer) -> None:
         task = asyncio.current_task()
@@ -622,20 +635,13 @@ class Relay:
         try:
             remote = await self._claim(host, port)
             if remote is None:
-                async with compat.timeout(_TIMEOUT):
-                    remote = await self._connect(host, port)
+                remote = await self._open(host, port)
         except RelayError as error:
             log.info("Relay could not reach %s:%s: %s", host, port, error)
             self._failed(error, (host, port))
             if error.streams:
                 error.streams[1].close()
             writer.write(bytes([5, error.reply, 0, 1, 0, 0, 0, 0, 0, 0]))
-            await writer.drain()
-            return
-        except (*_TIMEOUTS, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
-            log.info("Relay could not reach %s:%s: %r", host, port, error)
-            self._failed(self._silent(error), (host, port))
-            writer.write(bytes([5, _FAILED, 0, 1, 0, 0, 0, 0, 0, 0]))
             await writer.drain()
             return
         try:
@@ -676,10 +682,9 @@ class Relay:
             if claimed is not None:
                 held.append(claimed)
             else:
-                if not held:
-                    async with compat.timeout(_TIMEOUT):
+                async with self._in_time((host, port)):
+                    if not held:
                         held.append(await self._reach())
-                async with compat.timeout(_TIMEOUT):
                     await self._http(*held[0], host, port, lines)
         except RelayError as error:
             log.info("Relay could not reach %s:%s: %s", host, port, error)
@@ -693,15 +698,6 @@ class Relay:
             writer.write(_BAD_GATEWAY if error.login else (error.answer or _BAD_GATEWAY))
             await writer.drain()
             return False
-        except (*_TIMEOUTS, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as error:
-            log.info("Relay could not reach %s:%s: %r", host, port, error)
-            self._failed(self._silent(error), (host, port))
-            for streams in held:
-                streams[1].close()
-            held.clear()
-            writer.write(_BAD_GATEWAY)
-            await writer.drain()
-            return False
         writer.write(_ESTABLISHED)
         await writer.drain()
         return True
@@ -711,19 +707,15 @@ class Relay:
         over the connection to the proxy in `held` if there is one. A proxy that cannot be
         reached, or closes the connection in place of an answer, leaves Chromium's unanswered,
         as no proxy there would."""
+        where = _site_of_request(_request(head)[1])
         try:
             if not held:
-                async with compat.timeout(_TIMEOUT):
+                async with self._in_time(where):
                     held.append(await self._reach())
         except RelayError as error:
-            self._failed(error, _site_of_request(_request(head)[1]))
-            return
-        except _TIMEOUTS as error:
-            self._failed(self._silent(error), _site_of_request(_request(head)[1]))
+            self._failed(error, where)
             return
         remote_reader, remote_writer = held[0]
-
-        where = _site_of_request(_request(head)[1])
         begun: list[bool] = []  # That something of an answer has come.
 
         def unanswered() -> None:  # Noted before Chromium can say so.
@@ -814,6 +806,13 @@ class Relay:
             while len(self.unresolved) > 256:
                 del self.unresolved[next(iter(self.unresolved))]
             raise RelayError(f"cannot look up {host}: {error}", _UNREACHABLE) from None
+
+    async def _open(self, host: str, port: int):
+        """A connection to host:port, through the proxy if there is one, in the time it has."""
+        if self.resolver is not None and self.upstream and self.upstream.scheme != "http":
+            await self._addresses(host)  # The caller's DNS servers have a time of their own.
+        async with self._in_time((host, port)):
+            return await self._connect(host, port)
 
     async def _connect(self, host: str, port: int):
         upstream = self.upstream

@@ -297,9 +297,10 @@ def configure(**changes) -> None:
                 the proxy closes the connection as it asks), and the relay opens the tunnel
                 to a new context's first https:// page while the context and its tab are
                 made. A proxy that cannot be reached or refuses the login then ends the
-                request before the page loads. False: Chromium logs in to HTTP proxies
-                itself, and the relay (still used for a SOCKS login, SOCKS4a and dns=) opens
-                nothing ahead. Default True on Linux, where the relay turns away other
+                request before the page loads. A session with proxy_timeout goes through
+                it with HTTP and SOCKS proxies without a login too. False: Chromium logs in
+                to HTTP proxies itself, and the relay (still used for a SOCKS login, SOCKS4a
+                and dns=) opens nothing ahead. Default True on Linux, where it turns away other
                 users' connections; False elsewhere. Environment: LEANPAGE_PROXY_RELAY.
     recycle_after   page loads after which a browser is replaced by a new one, at a moment
                 when none of its tabs is in use. Cookies are carried over. Default None: never.

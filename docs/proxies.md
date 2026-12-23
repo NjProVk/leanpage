@@ -85,6 +85,59 @@ ms, and checks a second from 7.1 to 7.3 up to 7.6 to 8.3. A dead proxy took 6 ms
 73 ms instead of 132 to 136 ms and 1.2 s; a refused login 74 ms of CPU and 1.0 s instead of 95
 to 97 ms and 1.2 to 1.4 s.
 
+## A proxy that says nothing
+
+A proxy that is down usually refuses the connection, and the request ends at once. A silent
+one takes the connection, or lets it hang, and never answers: the request waits for it until
+its `timeout`, or for 15 seconds where the relay carries the proxy. `proxy_timeout` ends that
+wait sooner, and leaves the page the time it had:
+
+```python
+AsyncSession(proxy=proxy, timeout=30, proxy_timeout=3)
+AsyncSession(proxy=proxy, timeout=(3, 27))        # the same, as requests and curl_cffi take it
+await session.get(url, proxy_timeout=5)           # for this request
+```
+
+These are the seconds the proxy has to be connected to, to take the login and to answer
+`CONNECT` (or a SOCKS request), all together. When they are over the request raises
+`ProxyError`, which is retried, and counts against the proxy in a `ProxyPool`, like any other.
+Once the proxy has answered, only `timeout` counts: a slow page behind it is not cut off. Of
+`timeout=(connect, read)` the whole budget is the sum of the two, and the first is this limit.
+
+Give a slow proxy room: it answers `CONNECT` only after it has reached the site itself, so a
+site far from it, or one that does not take its connection, looks like a silent proxy. Names
+that leanpage looks up through [`dns`](#dns-servers-of-your-own) are not in its time.
+
+The relay keeps this limit, as Chromium has no setting for it. So it depends on the proxy:
+
+| Proxy | `proxy_timeout` |
+| --- | --- |
+| HTTP with a login, SOCKS with a login, SOCKS4a, SOCKS with `dns` | They go through the relay anyway. It holds for a session or for one request. |
+| HTTP and SOCKS without a login | Chromium connects to them itself. A session with `proxy_timeout` sends them through the relay instead; given to a request alone, it does nothing. |
+| `https://` proxies, and any proxy with `browser_url` | Nothing: Chromium connects to them itself, and only `timeout` ends the wait for a silent one. |
+| any, with `mode="http"` | It is curl's limit for a connection, and curl counts the TLS handshake with the site in it: a proxy that answered in time still fails when the handshake ends too late. |
+
+On Windows and macOS the relay carries HTTP proxies, and SOCKS ones without a login, only with
+`leanpage.configure(proxy_relay=True)`; without it the limit does nothing for them there
+(see [A proxy far away](#a-proxy-far-away)).
+
+More to know:
+
+- An `http://` page through an HTTP proxy needs no `CONNECT`. The limit is for the connection
+  to the proxy; when the proxy has taken that and says nothing, it cannot be told from a slow
+  site, and the request waits for its `timeout`.
+- Every connection of a page has this limit, not only the first. A file whose connection the
+  proxy does not open in time is missing from the page, as when its server is down.
+- Given to a request, the limit holds for connections to the site of its page. Connections to
+  other hosts, for the page's files or after a redirect, keep the session's, and so do pages
+  from `open()`.
+- `timezone`, `locale` and `geo` set to `"auto"` ask for the proxy's place through the proxy
+  too. The tunnel to an `https://` page opens beside that, so a silent proxy ends both. For an
+  `http://` page, or where the relay does not open the tunnel ahead, the lookup comes first and
+  has its own 5 seconds.
+
+How much a proxy checker gains is in [scaling.md](scaling.md#choosing-the-numbers).
+
 ## DNS servers of your own
 
 ```python
