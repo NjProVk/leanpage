@@ -939,7 +939,10 @@ class AsyncSession:
             return relay_key(host, port), relay.ahead(host, port)
 
         async def opened():  # The browser is still starting: its User-Agent first.
-            relay.agent = _connect_agent(plan, await engine.identity())
+            identity = await engine.identity()
+            if self._relays.get(proxy) is not relay:  # Closed meanwhile, and nobody waits.
+                raise asyncio.CancelledError
+            relay.agent = _connect_agent(plan, identity)
             return await relay.ahead(host, port)
 
         task = asyncio.ensure_future(opened())
