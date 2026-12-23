@@ -2338,9 +2338,15 @@ class AsyncSession:
             self._check_open()
             store = Store(cdp, context, functools.partial(self._moved, engine, proxy))
             response = await self._http.send(store, engine, plan, proxy, route)
+            self._check_open()  # curl ends what it has under way as if it had been answered.
         except (LeanpageError, TimeoutError) as error:
+            cause = error
+            if self._closed and not isinstance(error, BrowserClosedError):
+                cause = BrowserClosedError("Session was closed during the request")
             if self._debug_dir:
-                await keep_evidence(self._debug_dir, plan.url, plan.mode, None, error)
+                await keep_evidence(self._debug_dir, plan.url, plan.mode, None, cause)
+            if cause is not error:
+                raise cause from error
             raise
         finally:
             if jar:
