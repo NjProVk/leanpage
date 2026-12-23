@@ -1260,8 +1260,12 @@ class Tab:
 
     async def _broke_off(self) -> bool:
         """Whether the network broke off the document shown: it has stopped loading, and says
-        for ever that it is loading. One stopped by its own script says it is complete."""
+        for ever that it is loading. One stopped by its own script says it is complete. One
+        that came to DOMContentLoaded was all there: it says so once document.write() has
+        begun it anew."""
         if self.halted is None or self.halted != self.loader:
+            return False
+        if LIFECYCLE["domcontentloaded"] in self.reached.get(self.loader, ()):
             return False
         return await self._value("document.readyState") == "loading"
 
