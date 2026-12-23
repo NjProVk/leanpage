@@ -187,13 +187,22 @@ class Served:
         self._shutdown()
 
 
+_held = []
+
+
 def closed_port() -> int:
-    """A loopback port where nothing listens: a proxy that is down."""
+    """A loopback port where nothing listens: a proxy that is down.
+
+    It stays bound for as long as the tests run. A free one could be given to somebody else,
+    or to the very connection made to it: that socket is then connected to itself, and an
+    http:// request to a proxy, read back as its answer, never ends.
+    """
     import socket
 
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    _held.append(probe)
+    return probe.getsockname()[1]
 
 
 def child_path() -> str:
