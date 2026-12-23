@@ -73,6 +73,23 @@ def test_one_shot_get_and_post():
     assert leanpage.stats() == []  # Each call stopped the Chromium it started.
 
 
+def test_one_shot_calls_take_the_options_of_a_session_too():
+    from leanpage import RequestOptions, SessionOptions
+    from leanpage.session import _SESSION_OPTIONS
+
+    taken = _SESSION_OPTIONS | set(RequestOptions.__annotations__)
+    assert set(SessionOptions.__annotations__) <= taken, "each goes to the session or the request"
+    with Served() as origin:
+        page = leanpage.get(
+            origin.url("/headers"),
+            mobile=True,
+            geo=lambda proxy: {"timezone": "Asia/Tokyo", "country": "JP"},
+            evaluate="Intl.DateTimeFormat().resolvedOptions().timeZone",
+        )
+        assert page.result == "Asia/Tokyo"
+        assert "Mobile" in page.json()["headers"]["user-agent"]
+
+
 BLOCKING_CHILD = """
 from leanpage import Session
 

@@ -143,6 +143,8 @@
 
 ### Fixed
 
+- `leanpage.get()` and `leanpage.post()` refused the session options `geo`, `geolocation` and
+  `mobile` with `TypeError: Unknown request option(s)`.
 - A raw or status read's tab, which has no window, kept running with its renderer process
   after its session closed: disposing a context closes only the tabs in a window. Such tabs
   are closed with their session again.

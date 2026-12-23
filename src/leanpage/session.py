@@ -149,6 +149,9 @@ _SESSION_OPTIONS = frozenset(
         "impersonate",
         "auto_first",
         "consent",
+        "geo",
+        "geolocation",
+        "mobile",
     }
 )
 _RENDER_ONLY = (
