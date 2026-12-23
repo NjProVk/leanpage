@@ -719,12 +719,17 @@ class Relay:
         begun: list[bool] = []  # That something of an answer has come.
 
         def unanswered() -> None:  # Noted before Chromium can say so.
-            if not begun:
+            left = reader.at_eof() or reader.exception() is not None
+            if not begun and not left:  # Chromium's going first is no fault of the proxy's.
                 closed = f"the proxy {self.upstream.label} closed the connection unanswered"
                 self._failed(RelayError(closed, reached=False), where)
 
         async def answers() -> None:
-            await _pipe(remote_reader, writer, begun)
+            try:
+                await _pipe(remote_reader, writer, begun)
+            except OSError:
+                unanswered()
+                raise
             unanswered()
 
         back = asyncio.ensure_future(answers())
