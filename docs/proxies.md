@@ -214,7 +214,7 @@ ProxyPool(proxies, strategy="round_robin", max_failures=3, cooldown=60.0, name=N
 
 | Outcome | Counts against the proxy |
 | --- | --- |
-| `ProxyError`: connection refused, tunnel failed, credentials rejected | yes |
+| `ProxyError`: connection refused, no answer in time, tunnel failed, credentials rejected or missing | yes |
 | `RequestTimeout`: no document in time | yes |
 | Connection errors such as a reset | yes |
 | Status 403, 407 or 429 | yes: this identity was refused |

@@ -175,6 +175,31 @@ def test_without_retry_a_bad_proxy_is_an_error_and_is_counted():
     run(scenario)
 
 
+def test_a_proxy_that_wants_a_login_nobody_gave_is_left_for_the_next_one():
+    async def scenario(origin):
+        proxy = await AuthProxy({"anna": "pw"}).start()
+        try:
+            pool = ProxyPool([proxy.url(), proxy.url("anna")], max_failures=1)
+            async with AsyncSession(proxy=pool, retry=1) as session:
+                page = await session.get(origin.url("/headers"))
+                assert page.status_code == 200 and page.attempts == 2
+            unknown, anna = pool.stats()
+            assert unknown.failed == 1 and unknown.resting > 0
+            assert unknown.last_error.startswith("ProxyError") and "407" in unknown.last_error
+            assert (anna.succeeded, anna.failed) == (1, 0)
+            for mode in ("fast", "full", "raw", "status"):  # The same whatever is loaded.
+                async with AsyncSession(proxy=proxy.url(), mode=mode) as session:
+                    with pytest.raises(ProxyError, match=r"wants a login \(407\)"):
+                        await session.get(origin.url("/headers"))
+            async with AsyncSession(proxy=proxy.url("anna")) as session:
+                page = await session.get(origin.url("/login"))
+                assert page.status_code == 401, "a site that wants one is a page all the same"
+        finally:
+            await proxy.close()
+
+    run(scenario)
+
+
 def test_large_pool_keeps_a_bounded_number_of_contexts(monkeypatch):
     monkeypatch.setattr(session_module, "_MAX_CONTEXTS", 2)
 

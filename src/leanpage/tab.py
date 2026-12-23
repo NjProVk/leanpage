@@ -1128,7 +1128,10 @@ class Tab:
                 self.dirty = self.dirty or error != "net::ERR_ABORTED"
                 self.bodyless = self.committed = True
                 return
-            if self.answered and error in _BODYLESS:
+            # A proxy that wants a login nobody gave: Chrome shows no page for that answer, and
+            # its error, ERR_INVALID_AUTH_CREDENTIALS, does not say whose login is missing.
+            refused = self.proxy is not None and self.status == 407
+            if self.answered and (error in _BODYLESS or refused):
                 self.bodyless = self.committed = True
                 return
             kind = ProxyError if any(mark in error for mark in _PROXY_FAILURES) else NavigationError

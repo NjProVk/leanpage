@@ -271,8 +271,8 @@ def test_a_proxy_that_wants_a_login_nobody_gave_ends_the_same_through_the_relay(
         for options in ({}, {"proxy_timeout": 5}):
             async with AsyncSession(proxy=proxy.url(), verify=False, **options) as session:
                 for site in (secure, plain):
-                    with pytest.raises(NavigationError, match="ERR_INVALID_AUTH_CREDENTIALS"):
-                        await session.get(site.url("/headers"))
+                    said, _ = await refused(session.get(site.url("/headers")))
+                    assert "wants a login (407)" in said
 
     scenario_with(test)
 

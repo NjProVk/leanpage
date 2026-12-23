@@ -143,6 +143,10 @@
 
 ### Fixed
 
+- A proxy that wants a login when none was given ended a request in fast and full mode with
+  `NavigationError: net::ERR_INVALID_AUTH_CREDENTIALS`, which is not retried and does not
+  count against the proxy. It is a `ProxyError`, as in the other modes, and a `ProxyPool` goes
+  on to the next proxy.
 - `leanpage.get()` and `leanpage.post()` refused the session options `geo`, `geolocation` and
   `mobile` with `TypeError: Unknown request option(s)`.
 - A raw or status read's tab, which has no window, kept running with its renderer process

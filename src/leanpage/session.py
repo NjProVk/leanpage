@@ -1742,7 +1742,8 @@ class AsyncSession:
                 complete = False
                 await tab.stop()
             if tab.status == 407 and proxy:
-                raise ProxyError(f"The proxy rejected the credentials (407) for {plan.url}")
+                said = "wants a login" if proxy.username is None else "rejected the credentials"
+                raise ProxyError(f"The proxy {said} (407) for {plan.url}")
             elapsed = time.perf_counter() - started
             status, headers = tab.status, tab.response_headers
             final = tab.final_url or plan.url
